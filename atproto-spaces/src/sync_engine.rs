@@ -770,7 +770,9 @@ fn decode_ops_page(body: &[u8]) -> Result<ListRepoOpsOutput> {
             for op in ops {
                 if let Value::Object(fields) = op {
                     for key in ["cid", "prev"] {
-                        fields.entry(key.to_owned()).or_insert(Value::Null);
+                        if !fields.contains_key(key) {
+                            fields.insert(key.to_owned(), Value::Null);
+                        }
                     }
                 }
             }
