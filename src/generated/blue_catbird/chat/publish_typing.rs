@@ -141,6 +141,12 @@ pub enum PublishTypingError {
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
+    /// The operator has taken this account down. Only deleting the account's own data is still allowed.
+    #[serde(rename = "AccountTakedown")]
+    AccountTakedown(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
     #[serde(rename = "DeviceBindingMismatch")]
     DeviceBindingMismatch(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
@@ -270,6 +276,13 @@ impl core::fmt::Display for PublishTypingError {
             }
             Self::NotAuthorized(msg) => {
                 write!(f, "NotAuthorized")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::AccountTakedown(msg) => {
+                write!(f, "AccountTakedown")?;
                 if let Some(msg) = msg {
                     write!(f, ": {}", msg)?;
                 }

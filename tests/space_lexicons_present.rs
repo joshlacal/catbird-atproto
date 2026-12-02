@@ -12,9 +12,9 @@ use catbird_atproto::blue_catbird::circle::encrypted as circle_encrypted;
 use catbird_atproto::blue_catbird::labyrinth::{
     attachment_manifest::AttachmentManifest, author_redaction::AuthorRedaction, batch::Batch,
     circle_owner_state::CircleOwnerState, conversation, conversation_policy::ConversationPolicy,
-    device::Device, epoch::Epoch, epoch_member::EpochMember, mailbox, otc_session::OtcSession,
-    read_state::ReadState, virtual_device::VirtualDevice, DeviceRevocation, EpochPublic,
-    OriginalSenderArchiveAttestation, SealedMessage,
+    device::Device, epoch::Epoch, epoch_member::EpochMember, invite_link_secret::InviteLinkSecret,
+    mailbox, otc_session::OtcSession, read_state::ReadState, virtual_device::VirtualDevice,
+    DeviceRevocation, EpochPublic, OriginalSenderArchiveAttestation, SealedMessage,
 };
 use catbird_atproto::blue_catbird::push::{deliver::Deliver, register_key::RegisterKey};
 use catbird_atproto::com_atproto::space::{
@@ -53,6 +53,7 @@ fn atproto_space_and_labyrinth_space_declarations_are_present() {
             "blue.catbird.labyrinth.attachmentManifest",
             "blue.catbird.labyrinth.readState",
             "blue.catbird.labyrinth.circleOwnerState",
+            "blue.catbird.labyrinth.inviteLinkSecret",
         ]
     );
 
@@ -113,9 +114,11 @@ fn clean_slate_labyrinth_chat_and_push_types_roundtrip() {
     let _ = core::mem::size_of::<Epoch>();
     let _ = core::mem::size_of::<ReadState>();
     let _ = core::mem::size_of::<CircleOwnerState>();
+    let _ = core::mem::size_of::<InviteLinkSecret>();
     let _check_multi_device_fields = |dv: &DeviceView,
                                       rs: &ReadState,
                                       cos: &CircleOwnerState,
+                                      ils: &InviteLinkSecret,
                                       dev: &Device,
                                       ep: &Epoch,
                                       vd: &VirtualDevice| {
@@ -124,6 +127,7 @@ fn clean_slate_labyrinth_chat_and_push_types_roundtrip() {
         let _ = &dv.dormant_at;
         let _: i64 = rs.epoch;
         let _: i64 = cos.epoch;
+        let _: i64 = ils.epoch;
         let _ = &dev.revocation;
         let _ = &ep.revocations;
         let _ = &ep.revocations_sig;

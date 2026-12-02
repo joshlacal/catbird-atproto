@@ -17,6 +17,7 @@ pub mod cancel_leaf_recovery;
 pub mod cancel_leave;
 pub mod close_conversation;
 pub mod create_conversation;
+pub mod create_invite_link;
 pub mod declaration;
 pub mod device;
 pub mod device_revocation;
@@ -27,14 +28,19 @@ pub mod get_device_key;
 pub mod get_devices;
 pub mod get_direct_request_outcome;
 pub mod get_entries;
+pub mod get_invite_link_preview;
 pub mod get_leaf_recovery_inbox;
 pub mod get_own_devices;
 pub mod get_pending_welcomes;
 pub mod get_subscription_ticket;
+pub mod list_invite_links;
+pub mod list_join_requests;
+pub mod list_own_join_requests;
 pub mod prepare_direct_request;
 pub mod publish_direct_request;
 pub mod publish_direct_request_keys;
 pub mod publish_typing;
+pub mod redeem_invite_link;
 pub mod register_push_gateway;
 pub mod reject_welcome;
 pub mod relay_space_credential;
@@ -43,12 +49,15 @@ pub mod replenish_key_packages;
 pub mod request_leaf_recovery;
 pub mod request_leave;
 pub mod request_reset;
+pub mod resolve_join_request;
 pub mod revoke_device;
+pub mod revoke_invite_link;
 pub mod send_message;
 pub mod submit_transition;
 
 #[cfg(feature = "streaming")]
 pub mod subscribe_events;
+pub mod withdraw_join_request;
 
 /// Frozen-audience notice closing one exact device-leaf interval inclusively; another device of the same DID does not extend it.
 
@@ -1140,7 +1149,7 @@ pub enum ConversationCreationResult<S: jacquard_common::BosStr = jacquard_common
     ),
 }
 
-///The union is closed. For each of its signed-request non-application variants, the immutable control outer-entry fingerprint is raw SHA-256 of UTF8(CATBIRD-CHAT-CONTROL-ENTRY-FINGERPRINT\0) followed by canonical DAG-CBOR of exactly {entryKind,entryId:bytes16,conversationId:bytes16,seq:positive-safe-integer,requestDigest:bytes32,signature:bytes64,serverFields,receivedAt:canonical-text}. entryKind is the exact full type ID of the selected conversationEntry variant. requestDigest is raw SHA-256 of the exact variant domain-prefixed canonical unsigned signing transcript. signature is the exact 64-byte signedRequest signature. serverFields is always present: {} for an ordinary five-field control row, {recovery: exact #leafRecoveryView} for participantAcceptanceEntry, or {tombstone: exact #conversationCloseTombstone} for conversationCloseEntry. Unknown, missing, or extra fields reject at the row, selected variant, serverFields, and fingerprint-projection levels. Every nested closed-union value in an unsigned signing projection carries its exact full $type. Missing, wrong, or unknown nested tags reject before signature acceptance. Exact row/body conversation binding, closed variant consistency, canonical transcript reconstruction, and historical Ed25519 signature verification all succeed before fingerprinting. Raw JSON, generated DTO bytes, and signature-containing wrapper bytes are forbidden fingerprint inputs. accountDeletedEntry is sequencer-recorded under #mls-receipt-1.
+///The union is closed. For each of its signed-request non-application variants, the immutable control outer-entry fingerprint is raw SHA-256 of UTF8(CATBIRD-CHAT-CONTROL-ENTRY-FINGERPRINT\0) followed by canonical DAG-CBOR of exactly {entryKind,entryId:bytes16,conversationId:bytes16,seq:positive-safe-integer,requestDigest:bytes32,signature:bytes64,serverFields,receivedAt:canonical-text}. entryKind is the exact full type ID of the selected conversationEntry variant. requestDigest is raw SHA-256 of the exact variant domain-prefixed canonical unsigned signing transcript. signature is the exact 64-byte signedRequest signature. serverFields is always present: {} for an ordinary five-field control row (including inviteLinkCreatedEntry, inviteLinkRevokedEntry, and joinRequestApprovedEntry when recovery is absent), {recovery: exact #leafRecoveryView} for participantAcceptanceEntry and joinRequestApprovedEntry when recovery is present, {next: exact #conversationCoordinates, recovery: exact #leafRecoveryView} for inviteLinkRedemptionEntry, or {tombstone: exact #conversationCloseTombstone} for conversationCloseEntry. For inviteLinkRedemptionEntry, sequencerReceipt.archiveCommitment is SHA256(UTF8(CATBIRD-CHAT-INVITE-REDEEM-COMMITMENT\0) || requestDigest || canonical-DAG-CBOR(serverFields.next)); for inviteLinkCreatedEntry, inviteLinkRevokedEntry, and joinRequestApprovedEntry, archiveCommitment is requestDigest. Unknown, missing, or extra fields reject at the row, selected variant, serverFields, and fingerprint-projection levels. Every nested closed-union value in an unsigned signing projection carries its exact full $type. Missing, wrong, or unknown nested tags reject before signature acceptance. Exact row/body conversation binding, closed variant consistency, canonical transcript reconstruction, and historical Ed25519 signature verification all succeed before fingerprinting. Raw JSON, generated DTO bytes, and signature-containing wrapper bytes are forbidden fingerprint inputs. accountDeletedEntry is sequencer-recorded under #mls-receipt-1.
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
@@ -1192,6 +1201,18 @@ pub enum ConversationEntry<S: jacquard_common::BosStr = jacquard_common::Default
     ),
     #[serde(rename = "blue.catbird.chat.defs#accountDeletedEntry")]
     AccountDeletedEntry(Box<crate::generated::blue_catbird::chat::AccountDeletedEntry<S>>),
+    #[serde(rename = "blue.catbird.chat.defs#inviteLinkCreatedEntry")]
+    InviteLinkCreatedEntry(Box<crate::generated::blue_catbird::chat::InviteLinkCreatedEntry<S>>),
+    #[serde(rename = "blue.catbird.chat.defs#inviteLinkRevokedEntry")]
+    InviteLinkRevokedEntry(Box<crate::generated::blue_catbird::chat::InviteLinkRevokedEntry<S>>),
+    #[serde(rename = "blue.catbird.chat.defs#inviteLinkRedemptionEntry")]
+    InviteLinkRedemptionEntry(
+        Box<crate::generated::blue_catbird::chat::InviteLinkRedemptionEntry<S>>,
+    ),
+    #[serde(rename = "blue.catbird.chat.defs#joinRequestApprovedEntry")]
+    JoinRequestApprovedEntry(
+        Box<crate::generated::blue_catbird::chat::JoinRequestApprovedEntry<S>>,
+    ),
 }
 
 #[derive(
@@ -1301,6 +1322,39 @@ pub struct ConversationState<S: jacquard_common::BosStr = jacquard_common::Defau
         flatten,
         default,
         deserialize_with = "deserialize_conversation_state_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Inline conversation state snapshot matching blue.catbird.chat.getConversationState output, returned by getEntries when includeState is true.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct ConversationStateSnapshot<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub account_deletions: Vec<crate::generated::blue_catbird::chat::AccountDeletedEntry<S>>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub deletions_cursor: core::option::Option<i64>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub pending_leaf_recovery_requests:
+        core::option::Option<Vec<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>>,
+    pub pending_leave_requests: Vec<crate::generated::blue_catbird::chat::LeaveRequestView<S>>,
+    pub pending_reset_requests: Vec<crate::generated::blue_catbird::chat::ResetRequestView<S>>,
+    pub state: crate::generated::blue_catbird::chat::ConversationState<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_conversation_state_snapshot_extra_data",
         skip_serializing_if = "core::option::Option::is_none"
     )]
     pub extra_data: core::option::Option<
@@ -1440,7 +1494,7 @@ pub struct DeviceApprovalBody<S: jacquard_common::BosStr = jacquard_common::Defa
     >,
 }
 
-/// Protocol v1 exact capability profile: suite 0x004D, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures. This exact profile, including the empty KeyPackage, LeafNode and GroupContext extension lists, is fixed for protocol versions 1 and 2. A later protocol version may define optional LeafNode extensions in the RFC 9420 private-use range; such leaves appear only in conversations of that version, which the service never returns to a session whose supportedProtocolVersions does not list it. GroupContext extensions, GroupContextExtensions proposals and RequiredCapabilities stay unused. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon.
+/// Protocol v1 exact capability profile: suite 0x0010, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures. This exact profile, including the empty KeyPackage, LeafNode and GroupContext extension lists, is fixed for protocol versions 1 and 2. A later protocol version may define optional LeafNode extensions in the RFC 9420 private-use range; such leaves appear only in conversations of that version, which the service never returns to a session whose supportedProtocolVersions does not list it. GroupContext extensions, GroupContextExtensions proposals and RequiredCapabilities stay unused. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon.
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
@@ -3817,6 +3871,515 @@ pub struct InvitationProvenance<S: jacquard_common::BosStr = jacquard_common::De
     >,
 }
 
+/// Group-only active-admin invite link creation. Commits pk_inv, policy, and previewSha256/previewNonce onto the signed control log without storing raw encryptedPreview in the immutable control log (I14/O7). next equals prior except stateVersion = prior.stateVersion + 1. Maximum 10 active links per group; replaceInviteLinkId atomically revokes and purges the replaced link.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct InviteLinkCreateBody<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub actor_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub actor_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    /// Optional allowlist of canonical bare DIDs permitted to redeem this link. Must be strictly increasing by exact UTF-8 bytes and duplicate-free.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub allowed_dids: core::option::Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    pub auth_generation: i64,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub expires_at: core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    pub idempotency_key: crate::generated::blue_catbird::chat::OperationId<S>,
+    /// 43-character base64url-without-padding SHA-256 thumbprint of raw 32-byte invitePublicKey.
+    pub invite_key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    pub invite_link_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    /// Raw 32-byte Ed25519 public key pk_inv derived from the client-only 32-byte inviteSecret via HKDF-SHA256 with empty salt and info CATBIRD-CHAT-INVITE-LINK-SIGNING-KEY-V1.
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub invite_public_key: jacquard_common::deps::bytes::Bytes,
+    pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub max_uses: core::option::Option<i64>,
+    pub mode: crate::generated::blue_catbird::chat::InviteLinkMode<S>,
+    pub next: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    /// Fresh 12-byte CSPRNG AES-256-GCM nonce for sibling encryptedPreview.
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub preview_nonce: jacquard_common::deps::bytes::Bytes,
+    /// Raw 32-byte SHA-256 digest of sibling encryptedPreview bytes (ciphertext + 16-byte AES-256-GCM tag, excluding previewNonce).
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub preview_sha256: jacquard_common::deps::bytes::Bytes,
+    pub prior: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    /// Optional existing active inviteLinkId in this conversation to revoke and purge atomically within the same stateVersion + 1 transition.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub replace_invite_link_id:
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    pub signature_domain: S,
+    pub signed_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub transition_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_invite_link_create_body_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Control-log entry recording active-admin creation of an invite link (and optional atomic replacement of replaceInviteLinkId). serverFields is {}; sequencerReceipt.archiveCommitment is requestDigest.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct InviteLinkCreatedEntry<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub entry_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub received_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub seq: i64,
+    pub sequencer_receipt: crate::generated::blue_catbird::chat::SequencerReceipt<S>,
+    pub signed_request: crate::generated::blue_catbird::chat::SignedInviteLinkCreate<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_invite_link_created_entry_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Public inactive reason returned by getInviteLinkPreview. Unknown inviteLinkIds and terminally closed conversations both map to unavailable to prevent existence oracles.
+pub type InviteLinkInactiveReason<S = jacquard_common::DefaultStr> = S;
+/// open admits authorized redeemers directly to active status with a generation-scoped joinAdd recovery fulfilled by any active leaf. approvalRequired holds knocks off-coordinate in chat_join_requests until an active admin approves.
+pub type InviteLinkMode<S = jacquard_common::DefaultStr> = S;
+/// Redeemer device-signed invite-link redemption carrying sk_inv proof-of-possession. Deliberately omits prior and next coordinates so simultaneous open-link redemptions serialize cleanly under the sequencer lock without StaleCoordinates races, and approvalRequired knocks stay strictly off-coordinate until an active admin approves.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct InviteLinkRedemptionBody<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub actor_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub actor_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub auth_generation: i64,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub idempotency_key: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub invite_link_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    /// RFC 9420 MakeKeyPackageRef over the inner TLS KeyPackage bound to this redemption.
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub key_package_ref: jacquard_common::deps::bytes::Bytes,
+    /// Ed25519 signature under sk_inv over UTF8(CATBIRD-CHAT-INVITE-LINK-PROOF\0) || canonical-DAG-CBOR({actorDeviceId:bytes16, actorDid:text, conversationId:bytes16, inviteLinkId:bytes16, keyPackageRef:bytes32, recoveryRequestId:bytes16, sequencerDid:text, transitionId:bytes16}).
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub link_proof_signature: jacquard_common::deps::bytes::Bytes,
+    pub recovery_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub sequencer_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub signature_domain: S,
+    pub signed_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub transition_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_invite_link_redemption_body_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Control-log entry recording an open-mode invite-link redemption (or existing pending invitee self-admission via any active link). Advances stateVersion by 1 without changing MLS epoch and opens a generation-scoped joinAdd leafRecoveryView. serverFields in the control-entry fingerprint is {next, recovery}. sequencerReceipt.archiveCommitment is SHA256(UTF8(CATBIRD-CHAT-INVITE-REDEEM-COMMITMENT\0) || requestDigest || canonical-DAG-CBOR(next)), binding server-sequenced next coordinates under the frozen I13 receipt schema.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct InviteLinkRedemptionEntry<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub entry_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub next: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    pub received_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub recovery: crate::generated::blue_catbird::chat::LeafRecoveryView<S>,
+    pub seq: i64,
+    pub sequencer_receipt: crate::generated::blue_catbird::chat::SequencerReceipt<S>,
+    pub signed_request: crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_invite_link_redemption_entry_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Group-only active-admin invite link revocation. Marks the link revoked, atomically purges encryptedPreview and previewNonce (I14/O7), cancels pending approvalRequired requests on that link as linkRevoked, releases their reserved KeyPackages, and emits joinRequestEvent(linkRevoked). next equals prior except stateVersion = prior.stateVersion + 1.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct InviteLinkRevokeBody<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub actor_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub actor_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub auth_generation: i64,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub idempotency_key: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub invite_link_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    pub next: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    pub prior: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    pub signature_domain: S,
+    pub signed_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub transition_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_invite_link_revoke_body_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Control-log entry recording active-admin revocation of an invite link. serverFields is {}; sequencerReceipt.archiveCommitment is requestDigest.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct InviteLinkRevokedEntry<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub entry_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub received_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub seq: i64,
+    pub sequencer_receipt: crate::generated::blue_catbird::chat::SequencerReceipt<S>,
+    pub signed_request: crate::generated::blue_catbird::chat::SignedInviteLinkRevoke<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_invite_link_revoked_entry_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+pub type InviteLinkStatus<S = jacquard_common::DefaultStr> = S;
+/// Active-admin view of a group invite link. Never contains inviteSecret or plaintext metadata.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct InviteLinkView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub allowed_dids: core::option::Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub created_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub created_by_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub created_by_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub created_seq: i64,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub expires_at: core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    pub generation: i64,
+    pub invite_key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    pub invite_link_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub invite_public_key: jacquard_common::deps::bytes::Bytes,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub max_uses: core::option::Option<i64>,
+    pub mode: crate::generated::blue_catbird::chat::InviteLinkMode<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub preview_sha256: jacquard_common::deps::bytes::Bytes,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub replaced_by_invite_link_id:
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub revoked_at: core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub revoked_by_did: core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub revoked_seq: core::option::Option<i64>,
+    pub status: crate::generated::blue_catbird::chat::InviteLinkStatus<S>,
+    pub use_count: i64,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_invite_link_view_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Active-admin approval of an off-coordinate approvalRequired join request. Commits #joinRequestApprovedEntry at stateVersion = prior.stateVersion + 1, binding joinRequestDigest (the canonical requestDigest of the requester's signedInviteLinkRedemption).
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct JoinRequestApproveBody<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub actor_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub actor_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub auth_generation: i64,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub decision: S,
+    pub idempotency_key: crate::generated::blue_catbird::chat::OperationId<S>,
+    /// Raw 32-byte canonical requestDigest of the requester's verified CATBIRD-CHAT-INVITE-LINK-REDEEM\0 signing transcript.
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub join_request_digest: jacquard_common::deps::bytes::Bytes,
+    pub join_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    pub next: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    pub prior: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    pub signature_domain: S,
+    pub signed_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub transition_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_join_request_approve_body_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Control-log entry recording active-admin approval of an approvalRequired join request. serverFields in the control-entry fingerprint is {recovery} when recovery is present or {} when absent. sequencerReceipt.archiveCommitment is requestDigest (which commits joinRequestDigest inside signedRequest.body).
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct JoinRequestApprovedEntry<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub entry_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub received_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    /// Present iff the requester's pre-signed KeyPackage remained unexpired and their device remained active at approval time; omitted otherwise (requester enters active zero-leaf and opens requestLeafRecovery on next sync).
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub recovery: core::option::Option<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>,
+    /// The requester's exact verified signedInviteLinkRedemption whose canonical CATBIRD-CHAT-INVITE-LINK-REDEEM\0 requestDigest MUST equal signedRequest.body.joinRequestDigest.
+    pub redemption_request: crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>,
+    pub seq: i64,
+    pub sequencer_receipt: crate::generated::blue_catbird::chat::SequencerReceipt<S>,
+    pub signed_request: crate::generated::blue_catbird::chat::SignedJoinRequestApprove<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_join_request_approved_entry_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+pub type JoinRequestDecision<S = jacquard_common::DefaultStr> = S;
+/// Durable event delivered to active admins (on requested/withdrawn) and to all active devices of requesterDid (on approved/rejected/linkRevoked), keeping approvalRequired knocks strictly off the conversation coordinate chain.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct JoinRequestEvent<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub invite_link_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub join_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub kind: crate::generated::blue_catbird::chat::JoinRequestEventKind<S>,
+    pub requester_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub sequencer_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_join_request_event_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+pub type JoinRequestEventKind<S = jacquard_common::DefaultStr> = S;
+/// Active-admin rejection of a pending approvalRequired join request. Deliberately omits prior and next coordinates: rejections stay off-coordinate, do not increment stateVersion, release the reserved KeyPackage, and emit joinRequestEvent(rejected).
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct JoinRequestRejectBody<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub actor_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub actor_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub auth_generation: i64,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub decision: S,
+    pub idempotency_key: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub join_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    pub signature_domain: S,
+    pub signed_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub transition_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_join_request_reject_body_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+pub type JoinRequestStatus<S = jacquard_common::DefaultStr> = S;
+/// Off-coordinate approvalRequired join request view carrying the requester's verified signedInviteLinkRedemption so active admins can independently verify device and pk_inv signatures before approving.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct JoinRequestView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub expires_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub invite_link_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub join_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub key_package_ref: jacquard_common::deps::bytes::Bytes,
+    pub recovery_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    /// Raw 32-byte canonical requestDigest of signedRedemption, committed as joinRequestDigest when approving.
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub redemption_digest: jacquard_common::deps::bytes::Bytes,
+    pub requested_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub requester_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub requester_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub resolved_at: core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub resolved_by_did: core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    pub signed_redemption: crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>,
+    pub status: crate::generated::blue_catbird::chat::JoinRequestStatus<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_join_request_view_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Requester or active sibling device withdrawal of a pending approvalRequired join request. Always submitted to the caller's home DS (D1) and relayed S2S if cross-home. Stays off-coordinate (zero stateVersion increment), releases the reserved KeyPackage, and emits joinRequestEvent(withdrawn).
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct JoinRequestWithdrawBody<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub actor_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub actor_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub auth_generation: i64,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub idempotency_key: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub join_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    pub sequencer_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub signature_domain: S,
+    pub signed_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub transition_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_join_request_withdraw_body_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
 /// Base64url without padding SHA-256 thumbprint of the exact raw 32-byte Ed25519 public key.
 pub type KeyId<S = jacquard_common::DefaultStr> = S;
 /// Exactly one MLS 1.0 MLSMessage wire-format 5 wrapper. KeyPackageRef is RefHash over the exact inner KeyPackage TLS bytes, never the wrapper or a plain SHA-256.
@@ -4081,6 +4644,7 @@ pub enum LeafRecoveryInboxItem<S: jacquard_common::BosStr = jacquard_common::Def
     ),
 }
 
+/// add and replace are exact-coordinate recoveries bound to boundCoordinate with min(receivedAt + 300s, not_after) expiry. joinAdd is a generation-scoped initial-join recovery created by open invite-link redemption or admin join-request approval, bound to (conversationId, boundGeneration) with min(receivedAt + 7 days, not_after) expiry, and is not superseded by sibling stateVersion or epoch increments within the same generation.
 pub type LeafRecoveryKind<S = jacquard_common::DefaultStr> = S;
 /// The requester must be a registered device of an active current participant; pending participants must first use acceptConversation. At most one request/reservation is open for exact (conversationId,generation,actorDid,actorDeviceId): exact replay is idempotent and a changed concurrent request rejects LeafRecoveryAlreadyOpen. Every coordinate-changing transaction supersedes and releases every open request at its prior coordinate. Relationship block policy is rechecked under lock before reserving. add requires actorDeviceId to be absent from the prior MLS tree. replace requires actorDeviceId to identify its exact existing prior leaf; fulfillment removes and re-adds that same (actorDid, actorDeviceId) using the request-bound package. A poisoned honest client can sign replace outside MLS with a fresh package; poison is not server-visible and structural Commit validation cannot prove decryptability.
 
@@ -4165,15 +4729,24 @@ pub type LeafRecoveryStatus<S = jacquard_common::DefaultStr> = S;
 )]
 pub struct LeafRecoveryView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub bound_coordinate: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
+    /// Present iff recoveryKind is joinAdd. Equals boundCoordinate.generation and scopes this recovery to (conversationId, generation) so sibling stateVersion and epoch increments within the same generation do not supersede it.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub bound_generation: core::option::Option<i64>,
     pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
     pub expires_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    /// Present iff recoveryKind is joinAdd. Identifies the active invite link whose redemption or approval authorized this recovery.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub invite_link_id: core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    /// Present iff this joinAdd recovery was promoted from an approvalRequired join request via resolveJoinRequest(approve).
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub join_request_id: core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
     pub recovery_kind: crate::generated::blue_catbird::chat::LeafRecoveryKind<S>,
     pub recovery_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
     pub requested_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
     pub requester_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
     pub requester_did: crate::generated::blue_catbird::chat::BareDid<S>,
     pub reservation: crate::generated::blue_catbird::chat::LeafRecoveryReservation<S>,
-    /// The requester device's exact signed requestLeafRecovery, present exactly when that request created this recovery. An acceptance-created recovery carries none; its participantAcceptanceEntry carries the signed acceptance. A fulfiller verifies it under the PDS-authorized key of exactly requesterDid#requesterDeviceId and binds every view and reservation field to it before any Commit.
+    /// The requester device's exact signed requestLeafRecovery, present exactly when that request created this recovery. An acceptance-created recovery carries none (its participantAcceptanceEntry carries the signed acceptance); a joinAdd recovery carries none (its inviteLinkRedemptionEntry or joinRequestApprovedEntry carries the signed redemption). A fulfiller verifies it under the PDS-authorized key of exactly requesterDid#requesterDeviceId and binds every view and reservation field to it before any Commit.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub signed_request:
         core::option::Option<crate::generated::blue_catbird::chat::SignedLeafRecoveryRequest<S>>,
@@ -4497,7 +5070,12 @@ pub type MemberRole<S = jacquard_common::DefaultStr> = S;
 )]
 pub struct MessageAvailableEvent<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub entry: core::option::Option<crate::generated::blue_catbird::chat::ApplicationEntry<S>>,
     pub seq: i64,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub sequencer_receipt:
+        core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
     #[serde(
         flatten,
         default,
@@ -5208,6 +5786,38 @@ pub struct OwnDeviceView<S: jacquard_common::BosStr = jacquard_common::DefaultSt
     >,
 }
 
+/// Requester's home-DS view of their own approvalRequired join request, enabling cross-device withdrawal, web reload continuity, and pending-request badges without altering getConversations inventory budgets.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct OwnJoinRequestView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub invite_link_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub join_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub requested_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub resolved_at: core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    pub sequencer_did: crate::generated::blue_catbird::chat::BareDid<S>,
+    pub status: crate::generated::blue_catbird::chat::JoinRequestStatus<S>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_own_join_request_view_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
 pub type PackageStatus<S = jacquard_common::DefaultStr> = S;
 /// The creator is active/admin and has no invitationProvenance. A group invitation is pending/member/zero-leaf. The one direct invitee is pending/admin/zero-leaf, but pending status grants no authority; acceptance changes only status to active and preserves role and provenance. Every pending participant requires immutable invitationProvenance and can never be an MLS leaf.
 
@@ -5359,6 +5969,39 @@ pub struct ParticipantView<S: jacquard_common::BosStr = jacquard_common::Default
     >,
 }
 
+/// Device-signed entry acknowledgment piggybacked onto sendMessage, carrying the exact fields and Ed25519 signature of blue.catbird.chat.acknowledgeEntries.
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct PiggybackedEntryAck<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub actor_device_id: crate::generated::blue_catbird::chat::DeviceId<S>,
+    pub auth_generation: i64,
+    pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
+    pub generation: i64,
+    pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub signature: jacquard_common::deps::bytes::Bytes,
+    pub signed_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    pub up_to_seq: i64,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_piggybacked_entry_ack_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
 )]
@@ -5482,6 +6125,8 @@ pub enum ProtocolEventPayload<S: jacquard_common::BosStr = jacquard_common::Defa
     AccessEndedEvent(Box<crate::generated::blue_catbird::chat::AccessEndedEvent<S>>),
     #[serde(rename = "blue.catbird.chat.defs#watermarkEvent")]
     WatermarkEvent(Box<crate::generated::blue_catbird::chat::WatermarkEvent<S>>),
+    #[serde(rename = "blue.catbird.chat.defs#joinRequestEvent")]
+    JoinRequestEvent(Box<crate::generated::blue_catbird::chat::JoinRequestEvent<S>>),
 }
 
 pub type ProtocolVersion<S = jacquard_common::DefaultStr> = S;
@@ -6120,6 +6765,8 @@ pub enum RecoveryWorkView<S: jacquard_common::BosStr = jacquard_common::DefaultS
         Box<crate::generated::blue_catbird::chat::RecoveryWorkSupersededByRevocationView<S>>,
     ),
 }
+
+pub type RedeemInviteLinkOutcome<S = jacquard_common::DefaultStr> = S;
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
@@ -6937,6 +7584,172 @@ pub struct SignedDirectRequestReceipt<S: jacquard_common::BosStr = jacquard_comm
         flatten,
         default,
         deserialize_with = "deserialize_signed_direct_request_receipt_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct SignedInviteLinkCreate<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub body: crate::generated::blue_catbird::chat::InviteLinkCreateBody<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub signature: jacquard_common::deps::bytes::Bytes,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_signed_invite_link_create_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct SignedInviteLinkRedemption<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub body: crate::generated::blue_catbird::chat::InviteLinkRedemptionBody<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub signature: jacquard_common::deps::bytes::Bytes,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_signed_invite_link_redemption_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct SignedInviteLinkRevoke<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub body: crate::generated::blue_catbird::chat::InviteLinkRevokeBody<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub signature: jacquard_common::deps::bytes::Bytes,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_signed_invite_link_revoke_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct SignedJoinRequestApprove<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub body: crate::generated::blue_catbird::chat::JoinRequestApproveBody<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub signature: jacquard_common::deps::bytes::Bytes,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_signed_join_request_approve_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct SignedJoinRequestReject<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub body: crate::generated::blue_catbird::chat::JoinRequestRejectBody<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub signature: jacquard_common::deps::bytes::Bytes,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_signed_join_request_reject_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    tag = "$type",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub enum SignedJoinRequestResolution<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(rename = "blue.catbird.chat.defs#signedJoinRequestApprove")]
+    SignedJoinRequestApprove(
+        Box<crate::generated::blue_catbird::chat::SignedJoinRequestApprove<S>>,
+    ),
+    #[serde(rename = "blue.catbird.chat.defs#signedJoinRequestReject")]
+    SignedJoinRequestReject(Box<crate::generated::blue_catbird::chat::SignedJoinRequestReject<S>>),
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct SignedJoinRequestWithdraw<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    pub body: crate::generated::blue_catbird::chat::JoinRequestWithdrawBody<S>,
+    #[serde(with = "jacquard_common::serde_bytes_helper")]
+    pub signature: jacquard_common::deps::bytes::Bytes,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_signed_join_request_withdraw_extra_data",
         skip_serializing_if = "core::option::Option::is_none"
     )]
     pub extra_data: core::option::Option<
@@ -10836,6 +11649,147 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Con
                     path: jacquard_lexicon::validation::ValidationPath::from_field("snapshot_seq"),
                     min: 0i64,
                     actual: *value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for ConversationStateSnapshot<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "conversationStateSnapshot"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.account_deletions;
+            #[allow(unused_comparisons)]
+            if value.len() > 100usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "account_deletions",
+                    ),
+                    max: 100usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        {
+            let value = &self.account_deletions;
+            #[allow(unused_comparisons)]
+            if value.len() < 0usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "account_deletions",
+                    ),
+                    min: 0usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        if let Some(ref value) = self.deletions_cursor {
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "deletions_cursor",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.deletions_cursor {
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "deletions_cursor",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.pending_leaf_recovery_requests {
+            #[allow(unused_comparisons)]
+            if value.len() > 100usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_leaf_recovery_requests",
+                    ),
+                    max: 100usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        if let Some(ref value) = self.pending_leaf_recovery_requests {
+            #[allow(unused_comparisons)]
+            if value.len() < 0usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_leaf_recovery_requests",
+                    ),
+                    min: 0usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        {
+            let value = &self.pending_leave_requests;
+            #[allow(unused_comparisons)]
+            if value.len() > 100usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_leave_requests",
+                    ),
+                    max: 100usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        {
+            let value = &self.pending_leave_requests;
+            #[allow(unused_comparisons)]
+            if value.len() < 0usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_leave_requests",
+                    ),
+                    min: 0usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        {
+            let value = &self.pending_reset_requests;
+            #[allow(unused_comparisons)]
+            if value.len() > 100usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_reset_requests",
+                    ),
+                    max: 100usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        {
+            let value = &self.pending_reset_requests;
+            #[allow(unused_comparisons)]
+            if value.len() < 0usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_reset_requests",
+                    ),
+                    min: 0usize,
+                    actual: value.len(),
                 });
             }
         }
@@ -16858,6 +17812,2455 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
     }
 }
 
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for InviteLinkCreateBody<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "inviteLinkCreateBody"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.allowed_dids {
+            #[allow(unused_comparisons)]
+            if value.len() > 99usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("allowed_dids"),
+                    max: 99usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        if let Some(ref value) = self.allowed_dids {
+            #[allow(unused_comparisons)]
+            if value.len() < 1usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("allowed_dids"),
+                    min: 1usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        if let Some(values) = &self.allowed_dids {
+            for value in values {
+                #[allow(unused_comparisons)]
+                if <str>::len(value.as_ref()) > 261usize {
+                    return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                        path: jacquard_lexicon::validation::ValidationPath::from_field(
+                            "allowed_dids",
+                        ),
+                        max: 261usize,
+                        actual: <str>::len(value.as_ref()),
+                    });
+                }
+            }
+        }
+        if let Some(values) = &self.allowed_dids {
+            for value in values {
+                #[allow(unused_comparisons)]
+                if <str>::len(value.as_ref()) < 12usize {
+                    return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                        path: jacquard_lexicon::validation::ValidationPath::from_field(
+                            "allowed_dids",
+                        ),
+                        min: 12usize,
+                        actual: <str>::len(value.as_ref()),
+                    });
+                }
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("invite_key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("invite_key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.max_uses {
+            if *value > 100i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("max_uses"),
+                    max: 100i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.max_uses {
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("max_uses"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.replace_invite_link_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "replace_invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.replace_invite_link_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "replace_invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for InviteLinkCreatedEntry<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "inviteLinkCreatedEntry"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for InviteLinkRedemptionBody<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "inviteLinkRedemptionBody"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.recovery_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "recovery_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.recovery_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "recovery_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for InviteLinkRedemptionEntry<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "inviteLinkRedemptionEntry"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for InviteLinkRevokeBody<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "inviteLinkRevokeBody"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for InviteLinkRevokedEntry<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "inviteLinkRevokedEntry"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for InviteLinkView<S> {
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "inviteLinkView"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.allowed_dids {
+            #[allow(unused_comparisons)]
+            if value.len() > 99usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("allowed_dids"),
+                    max: 99usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        if let Some(ref value) = self.allowed_dids {
+            #[allow(unused_comparisons)]
+            if value.len() < 1usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("allowed_dids"),
+                    min: 1usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        if let Some(values) = &self.allowed_dids {
+            for value in values {
+                #[allow(unused_comparisons)]
+                if <str>::len(value.as_ref()) > 261usize {
+                    return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                        path: jacquard_lexicon::validation::ValidationPath::from_field(
+                            "allowed_dids",
+                        ),
+                        max: 261usize,
+                        actual: <str>::len(value.as_ref()),
+                    });
+                }
+            }
+        }
+        if let Some(values) = &self.allowed_dids {
+            for value in values {
+                #[allow(unused_comparisons)]
+                if <str>::len(value.as_ref()) < 12usize {
+                    return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                        path: jacquard_lexicon::validation::ValidationPath::from_field(
+                            "allowed_dids",
+                        ),
+                        min: 12usize,
+                        actual: <str>::len(value.as_ref()),
+                    });
+                }
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.created_by_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "created_by_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.created_by_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "created_by_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.created_by_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "created_by_did",
+                    ),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.created_by_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "created_by_did",
+                    ),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.created_seq;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("created_seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.created_seq;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("created_seq"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("generation"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.generation;
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("generation"),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.invite_key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("invite_key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("invite_key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.max_uses {
+            if *value > 100i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("max_uses"),
+                    max: 100i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.max_uses {
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("max_uses"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.replaced_by_invite_link_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "replaced_by_invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.replaced_by_invite_link_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "replaced_by_invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.revoked_by_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "revoked_by_did",
+                    ),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.revoked_by_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "revoked_by_did",
+                    ),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.revoked_seq {
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("revoked_seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.revoked_seq {
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("revoked_seq"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.use_count;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("use_count"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.use_count;
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("use_count"),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for JoinRequestApproveBody<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "joinRequestApproveBody"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for JoinRequestApprovedEntry<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "joinRequestApprovedEntry"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.entry_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("entry_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.seq;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("seq"),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for JoinRequestEvent<S> {
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "joinRequestEvent"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.requester_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("requester_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.requester_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("requester_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for JoinRequestRejectBody<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "joinRequestRejectBody"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for JoinRequestView<S> {
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "joinRequestView"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.recovery_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "recovery_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.recovery_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "recovery_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.requester_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "requester_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.requester_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "requester_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.requester_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("requester_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.requester_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("requester_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.resolved_by_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "resolved_by_did",
+                    ),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.resolved_by_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "resolved_by_did",
+                    ),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for JoinRequestWithdrawBody<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "joinRequestWithdrawBody"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("actor_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.idempotency_key;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "idempotency_key",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.transition_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("transition_id"),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for KeyPackageArtifact<S> {
     fn nsid() -> &'static str {
         "blue.catbird.chat.defs"
@@ -17921,6 +21324,28 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Lea
         lexicon_doc_blue_catbird_chat_defs()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.bound_generation {
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "bound_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.bound_generation {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "bound_generation",
+                    ),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
         {
             let value = &self.conversation_id;
             #[allow(unused_comparisons)]
@@ -17941,6 +21366,54 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Lea
                 return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
                     path: jacquard_lexicon::validation::ValidationPath::from_field(
                         "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.invite_link_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.invite_link_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.join_request_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.join_request_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
                     ),
                     min: 36usize,
                     actual: <str>::len(value.as_ref()),
@@ -20487,6 +23960,121 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Own
     }
 }
 
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for OwnJoinRequestView<S> {
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "ownJoinRequestView"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.invite_link_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "invite_link_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.join_request_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "join_request_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.sequencer_did;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("sequencer_did"),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Participant<S> {
     fn nsid() -> &'static str {
         "blue.catbird.chat.defs"
@@ -20844,6 +24432,161 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Par
                     path: jacquard_lexicon::validation::ValidationPath::from_field("user_did"),
                     min: 12usize,
                     actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for PiggybackedEntryAck<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "piggybackedEntryAck"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.actor_device_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "actor_device_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.auth_generation;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "auth_generation",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    max: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.conversation_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 36usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "conversation_id",
+                    ),
+                    min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.generation;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("generation"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.generation;
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("generation"),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    max: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.key_id;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 43usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("key_id"),
+                    min: 43usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.up_to_seq;
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("up_to_seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        {
+            let value = &self.up_to_seq;
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("up_to_seq"),
+                    min: 1i64,
+                    actual: *value,
                 });
             }
         }
@@ -23505,6 +27248,108 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
     }
     fn def_name() -> &'static str {
         "signedDirectRequestReceipt"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for SignedInviteLinkCreate<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "signedInviteLinkCreate"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for SignedInviteLinkRedemption<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "signedInviteLinkRedemption"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for SignedInviteLinkRevoke<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "signedInviteLinkRevoke"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for SignedJoinRequestApprove<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "signedJoinRequestApprove"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for SignedJoinRequestReject<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "signedJoinRequestReject"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_blue_catbird_chat_defs()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for SignedJoinRequestWithdraw<S>
+{
+    fn nsid() -> &'static str {
+        "blue.catbird.chat.defs"
+    }
+    fn def_name() -> &'static str {
+        "signedJoinRequestWithdraw"
     }
     fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
         lexicon_doc_blue_catbird_chat_defs()
@@ -28551,6 +32396,10 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                             ::jacquard_common::CowStr::new_static("#directRequestEntry"),
                             ::jacquard_common::CowStr::new_static("#directRequestAcceptanceEntry"),
                             ::jacquard_common::CowStr::new_static("#accountDeletedEntry"),
+                            ::jacquard_common::CowStr::new_static("#inviteLinkCreatedEntry"),
+                            ::jacquard_common::CowStr::new_static("#inviteLinkRevokedEntry"),
+                            ::jacquard_common::CowStr::new_static("#inviteLinkRedemptionEntry"),
+                            ::jacquard_common::CowStr::new_static("#joinRequestApprovedEntry"),
                         ],
                         closed: Some(true),
                         ..Default::default()
@@ -28847,6 +32696,117 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                             ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
                                 minimum: Some(0i64),
                                 maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "conversationStateSnapshot",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Inline conversation state snapshot matching blue.catbird.chat.getConversationState output, returned by getEntries when includeState is true.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("state"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("pendingResetRequests"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("pendingLeaveRequests"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("accountDeletions")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "accountDeletions",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "#accountDeletedEntry",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                min_length: Some(0usize),
+                                max_length: Some(100usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "deletionsCursor",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "pendingLeafRecoveryRequests",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "#leafRecoveryView",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                min_length: Some(0usize),
+                                max_length: Some(100usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "pendingLeaveRequests",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "#leaveRequestView",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                min_length: Some(0usize),
+                                max_length: Some(100usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "pendingResetRequests",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "#resetRequestView",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                min_length: Some(0usize),
+                                max_length: Some(100usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "state",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationState",
+                                ),
                                 ..Default::default()
                             }),
                         );
@@ -29352,7 +33312,7 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                 ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
                     description: Some(
                         ::jacquard_common::CowStr::new_static(
-                            "Protocol v1 exact capability profile: suite 0x004D, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures. This exact profile, including the empty KeyPackage, LeafNode and GroupContext extension lists, is fixed for protocol versions 1 and 2. A later protocol version may define optional LeafNode extensions in the RFC 9420 private-use range; such leaves appear only in conversations of that version, which the service never returns to a session whose supportedProtocolVersions does not list it. GroupContext extensions, GroupContextExtensions proposals and RequiredCapabilities stay unused. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon.",
+                            "Protocol v1 exact capability profile: suite 0x0010, BasicCredential, by-value Add/Remove and ordinary sender Update path. KeyPackage, LeafNode, and GroupContext extensions are empty; GroupInfo has exactly [ratchet_tree, external_pub]. External commits remain forbidden by protocol policy. Version 2 with directRequestProfile advertises parser support only; admission additionally requires active revisioned exact-package DirectRequestGrant signatures. This exact profile, including the empty KeyPackage, LeafNode and GroupContext extension lists, is fixed for protocol versions 1 and 2. A later protocol version may define optional LeafNode extensions in the RFC 9420 private-use range; such leaves appear only in conversations of that version, which the service never returns to a session whose supportedProtocolVersions does not list it. GroupContext extensions, GroupContextExtensions proposals and RequiredCapabilities stay unused. Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon.",
                         ),
                     ),
                     required: Some(
@@ -35372,6 +39332,2045 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                 }),
             );
             map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "inviteLinkCreateBody",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Group-only active-admin invite link creation. Commits pk_inv, policy, and previewSha256/previewNonce onto the signed control log without storing raw encryptedPreview in the immutable control log (I14/O7). next equals prior except stateVersion = prior.stateVersion + 1. Maximum 10 active links per group; replaceInviteLinkId atomically revokes and purges the replaced link.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signatureDomain"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("transitionId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("authGeneration"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("prior"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("next"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("invitePublicKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteKeyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("mode"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("previewSha256"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("previewNonce"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("idempotencyKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "allowedDids",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Optional allowlist of canonical bare DIDs permitted to redeem this link. Must be strictly increasing by exact UTF-8 bytes and duplicate-free.",
+                                    ),
+                                ),
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                    ..Default::default()
+                                }),
+                                min_length: Some(1usize),
+                                max_length: Some(99usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "authGeneration",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "expiresAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "idempotencyKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteKeyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "invitePublicKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "maxUses",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(100i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "mode",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#inviteLinkMode",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "next",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationCoordinates",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "previewNonce",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(12usize),
+                                min_length: Some(12usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "previewSha256",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "prior",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationCoordinates",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "replaceInviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signatureDomain",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "transitionId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "inviteLinkCreatedEntry",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Control-log entry recording active-admin creation of an invite link (and optional atomic replacement of replaceInviteLinkId). serverFields is {}; sequencerReceipt.archiveCommitment is requestDigest.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("entryId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("seq"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedRequest"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerReceipt"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("receivedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "entryId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "receivedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "seq",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerReceipt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#sequencerReceipt",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedRequest",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#signedInviteLinkCreate",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "inviteLinkInactiveReason",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::String(::jacquard_lexicon::lexicon::LexString {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Public inactive reason returned by getInviteLinkPreview. Unknown inviteLinkIds and terminally closed conversations both map to unavailable to prevent existence oracles.",
+                        ),
+                    ),
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkMode"),
+                ::jacquard_lexicon::lexicon::LexUserType::String(::jacquard_lexicon::lexicon::LexString {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "open admits authorized redeemers directly to active status with a generation-scoped joinAdd recovery fulfilled by any active leaf. approvalRequired holds knocks off-coordinate in chat_join_requests until an active admin approves.",
+                        ),
+                    ),
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "inviteLinkRedemptionBody",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Redeemer device-signed invite-link redemption carrying sk_inv proof-of-possession. Deliberately omits prior and next coordinates so simultaneous open-link redemptions serialize cleanly under the sequencer lock without StaleCoordinates races, and approvalRequired knocks stay strictly off-coordinate until an active admin approves.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signatureDomain"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("transitionId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("authGeneration"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("recoveryRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyPackageRef"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("linkProofSignature"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("idempotencyKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "authGeneration",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "idempotencyKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyPackageRef",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "linkProofSignature",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(64usize),
+                                min_length: Some(64usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "recoveryRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signatureDomain",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "transitionId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "inviteLinkRedemptionEntry",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Control-log entry recording an open-mode invite-link redemption (or existing pending invitee self-admission via any active link). Advances stateVersion by 1 without changing MLS epoch and opens a generation-scoped joinAdd leafRecoveryView. serverFields in the control-entry fingerprint is {next, recovery}. sequencerReceipt.archiveCommitment is SHA256(UTF8(CATBIRD-CHAT-INVITE-REDEEM-COMMITMENT\\0) || requestDigest || canonical-DAG-CBOR(next)), binding server-sequenced next coordinates under the frozen I13 receipt schema.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("entryId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("seq"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedRequest"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("next"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("recovery"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerReceipt"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("receivedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "entryId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "next",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationCoordinates",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "receivedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "recovery",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#leafRecoveryView",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "seq",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerReceipt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#sequencerReceipt",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedRequest",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#signedInviteLinkRedemption",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "inviteLinkRevokeBody",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Group-only active-admin invite link revocation. Marks the link revoked, atomically purges encryptedPreview and previewNonce (I14/O7), cancels pending approvalRequired requests on that link as linkRevoked, releases their reserved KeyPackages, and emits joinRequestEvent(linkRevoked). next equals prior except stateVersion = prior.stateVersion + 1.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signatureDomain"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("transitionId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("authGeneration"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("prior"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("next"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("idempotencyKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "authGeneration",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "idempotencyKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "next",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationCoordinates",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "prior",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationCoordinates",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signatureDomain",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "transitionId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "inviteLinkRevokedEntry",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Control-log entry recording active-admin revocation of an invite link. serverFields is {}; sequencerReceipt.archiveCommitment is requestDigest.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("entryId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("seq"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedRequest"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerReceipt"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("receivedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "entryId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "receivedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "seq",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerReceipt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#sequencerReceipt",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedRequest",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#signedInviteLinkRevoke",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkStatus"),
+                ::jacquard_lexicon::lexicon::LexUserType::String(
+                    ::jacquard_lexicon::lexicon::LexString {
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkView"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Active-admin view of a group invite link. Never contains inviteSecret or plaintext metadata.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("generation"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("createdSeq"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("createdByDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("createdByDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("invitePublicKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteKeyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("mode"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("status"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("useCount"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("previewSha256"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("createdAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "allowedDids",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                    ..Default::default()
+                                }),
+                                min_length: Some(1usize),
+                                max_length: Some(99usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "createdAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "createdByDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "createdByDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "createdSeq",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "expiresAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "generation",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteKeyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "invitePublicKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "maxUses",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(100i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "mode",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#inviteLinkMode",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "previewSha256",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "replacedByInviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "revokedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "revokedByDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "revokedSeq",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "status",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#inviteLinkStatus",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "useCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "joinRequestApproveBody",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Active-admin approval of an off-coordinate approvalRequired join request. Commits #joinRequestApprovedEntry at stateVersion = prior.stateVersion + 1, binding joinRequestDigest (the canonical requestDigest of the requester's signedInviteLinkRedemption).",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signatureDomain"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestDigest"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("decision"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("transitionId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("authGeneration"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("prior"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("next"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("idempotencyKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "authGeneration",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "decision",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "idempotencyKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "joinRequestDigest",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "joinRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "next",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationCoordinates",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "prior",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#conversationCoordinates",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signatureDomain",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "transitionId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "joinRequestApprovedEntry",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Control-log entry recording active-admin approval of an approvalRequired join request. serverFields in the control-entry fingerprint is {recovery} when recovery is present or {} when absent. sequencerReceipt.archiveCommitment is requestDigest (which commits joinRequestDigest inside signedRequest.body).",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("entryId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("seq"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedRequest"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("redemptionRequest"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerReceipt"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("receivedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "entryId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "receivedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "recovery",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#leafRecoveryView",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "redemptionRequest",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#signedInviteLinkRedemption",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "seq",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerReceipt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#sequencerReceipt",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedRequest",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#signedJoinRequestApprove",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestDecision"),
+                ::jacquard_lexicon::lexicon::LexUserType::String(
+                    ::jacquard_lexicon::lexicon::LexString {
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "joinRequestEvent",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Durable event delivered to active admins (on requested/withdrawn) and to all active devices of requesterDid (on approved/rejected/linkRevoked), keeping approvalRequired knocks strictly off the conversation coordinate chain.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("kind"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("requesterDid")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "joinRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "kind",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#joinRequestEventKind",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "requesterDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestEventKind"),
+                ::jacquard_lexicon::lexicon::LexUserType::String(
+                    ::jacquard_lexicon::lexicon::LexString {
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "joinRequestRejectBody",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Active-admin rejection of a pending approvalRequired join request. Deliberately omits prior and next coordinates: rejections stay off-coordinate, do not increment stateVersion, release the reserved KeyPackage, and emit joinRequestEvent(rejected).",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signatureDomain"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("decision"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("transitionId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("authGeneration"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("idempotencyKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "authGeneration",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "decision",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "idempotencyKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "joinRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signatureDomain",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "transitionId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestStatus"),
+                ::jacquard_lexicon::lexicon::LexUserType::String(
+                    ::jacquard_lexicon::lexicon::LexString {
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "joinRequestView",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Off-coordinate approvalRequired join request view carrying the requester's verified signedInviteLinkRedemption so active admins can independently verify device and pk_inv signatures before approving.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("requesterDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("requesterDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("recoveryRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyPackageRef"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("redemptionDigest"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedRedemption"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("status"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("requestedAt"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("expiresAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "expiresAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "joinRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyPackageRef",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "recoveryRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "redemptionDigest",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(32usize),
+                                min_length: Some(32usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "requestedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "requesterDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "requesterDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "resolvedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "resolvedByDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedRedemption",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#signedInviteLinkRedemption",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "status",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#joinRequestStatus",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "joinRequestWithdrawBody",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Requester or active sibling device withdrawal of a pending approvalRequired join request. Always submitted to the caller's home DS (D1) and relayed S2S if cross-home. Stays off-coordinate (zero stateVersion increment), releases the reserved KeyPackage, and emits joinRequestEvent(withdrawn).",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signatureDomain"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("transitionId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("authGeneration"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("idempotencyKey"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "authGeneration",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "idempotencyKey",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "joinRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signatureDomain",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "transitionId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
                 ::jacquard_lexicon::lexicon::LexUserType::String(::jacquard_lexicon::lexicon::LexString {
                     description: Some(
@@ -36144,12 +42143,17 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                 ),
             );
             map.insert(
-                ::jacquard_common::deps::smol_str::SmolStr::new_static("leafRecoveryKind"),
-                ::jacquard_lexicon::lexicon::LexUserType::String(
-                    ::jacquard_lexicon::lexicon::LexString {
-                        ..Default::default()
-                    },
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "leafRecoveryKind",
                 ),
+                ::jacquard_lexicon::lexicon::LexUserType::String(::jacquard_lexicon::lexicon::LexString {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "add and replace are exact-coordinate recoveries bound to boundCoordinate with min(receivedAt + 300s, not_after) expiry. joinAdd is a generation-scoped initial-join recovery created by open invite-link redemption or admin join-request approval, bound to (conversationId, boundGeneration) with min(receivedAt + 7 days, not_after) expiry, and is not superseded by sibling stateVersion or epoch increments within the same generation.",
+                        ),
+                    ),
+                    ..Default::default()
+                }),
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static(
@@ -36500,6 +42504,18 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                             );
                             map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "boundGeneration",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
+                                    ::jacquard_lexicon::lexicon::LexInteger {
+                                        minimum: Some(0i64),
+                                        maximum: Some(9007199254740991i64),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                     "conversationId",
                                 ),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
@@ -36517,6 +42533,32 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                                     ::jacquard_lexicon::lexicon::LexRef {
                                         r#ref: ::jacquard_common::CowStr::new_static(
                                             "#canonicalDatetime",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "inviteLinkId",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "#operationId",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "joinRequestId",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "#operationId",
                                         ),
                                         ..Default::default()
                                     },
@@ -37634,11 +43676,35 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                                 ),
                             );
                             map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("entry"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "#applicationEntry",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static("seq"),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
                                     ::jacquard_lexicon::lexicon::LexInteger {
                                         minimum: Some(1i64),
                                         maximum: Some(9007199254740991i64),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "sequencerReceipt",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "#sequencerReceipt",
+                                        ),
                                         ..Default::default()
                                     },
                                 ),
@@ -39303,6 +45369,109 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                 ),
             );
             map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "ownJoinRequestView",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Requester's home-DS view of their own approvalRequired join request, enabling cross-device withdrawal, web reload continuity, and pending-request badges without altering getConversations inventory budgets.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("joinRequestId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("sequencerDid"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("inviteLinkId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("status"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("requestedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "inviteLinkId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "joinRequestId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "requestedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "resolvedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "sequencerDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "status",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#joinRequestStatus",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("packageStatus"),
                 ::jacquard_lexicon::lexicon::LexUserType::String(
                     ::jacquard_lexicon::lexicon::LexString {
@@ -39743,6 +45912,116 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                 }),
             );
             map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "piggybackedEntryAck",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Device-signed entry acknowledgment piggybacked onto sendMessage, carrying the exact fields and Ed25519 signature of blue.catbird.chat.acknowledgeEntries.",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("conversationId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("generation"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("actorDeviceId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("keyId"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("authGeneration"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("upToSeq"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signedAt"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signature")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actorDeviceId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#deviceId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "authGeneration",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "conversationId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#operationId",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "generation",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "keyId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#keyId"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signature",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                max_length: Some(64usize),
+                                min_length: Some(64usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "signedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#canonicalDatetime",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "upToSeq",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("policyEntry"),
                 ::jacquard_lexicon::lexicon::LexUserType::Object(
                     ::jacquard_lexicon::lexicon::LexObject {
@@ -40058,6 +46337,7 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                             ::jacquard_common::CowStr::new_static("#leaveRequestEvent"),
                             ::jacquard_common::CowStr::new_static("#accessEndedEvent"),
                             ::jacquard_common::CowStr::new_static("#watermarkEvent"),
+                            ::jacquard_common::CowStr::new_static("#joinRequestEvent"),
                         ],
                         closed: Some(true),
                         ..Default::default()
@@ -41137,6 +47417,14 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                             ),
                         ],
                         closed: Some(true),
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("redeemInviteLinkOutcome"),
+                ::jacquard_lexicon::lexicon::LexUserType::String(
+                    ::jacquard_lexicon::lexicon::LexString {
                         ..Default::default()
                     },
                 ),
@@ -42802,6 +49090,257 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                                     ::jacquard_lexicon::lexicon::LexRefUnion {
                                         refs: vec![::jacquard_common::CowStr::new_static(
                                             "#directRequestReceiptBody",
+                                        )],
+                                        closed: Some(true),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(
+                                    ::jacquard_lexicon::lexicon::LexBytes {
+                                        max_length: Some(64usize),
+                                        min_length: Some(64usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("signedInviteLinkCreate"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Union(
+                                    ::jacquard_lexicon::lexicon::LexRefUnion {
+                                        refs: vec![::jacquard_common::CowStr::new_static(
+                                            "#inviteLinkCreateBody",
+                                        )],
+                                        closed: Some(true),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(
+                                    ::jacquard_lexicon::lexicon::LexBytes {
+                                        max_length: Some(64usize),
+                                        min_length: Some(64usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "signedInviteLinkRedemption",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Union(
+                                    ::jacquard_lexicon::lexicon::LexRefUnion {
+                                        refs: vec![::jacquard_common::CowStr::new_static(
+                                            "#inviteLinkRedemptionBody",
+                                        )],
+                                        closed: Some(true),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(
+                                    ::jacquard_lexicon::lexicon::LexBytes {
+                                        max_length: Some(64usize),
+                                        min_length: Some(64usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("signedInviteLinkRevoke"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Union(
+                                    ::jacquard_lexicon::lexicon::LexRefUnion {
+                                        refs: vec![::jacquard_common::CowStr::new_static(
+                                            "#inviteLinkRevokeBody",
+                                        )],
+                                        closed: Some(true),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(
+                                    ::jacquard_lexicon::lexicon::LexBytes {
+                                        max_length: Some(64usize),
+                                        min_length: Some(64usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("signedJoinRequestApprove"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Union(
+                                    ::jacquard_lexicon::lexicon::LexRefUnion {
+                                        refs: vec![::jacquard_common::CowStr::new_static(
+                                            "#joinRequestApproveBody",
+                                        )],
+                                        closed: Some(true),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(
+                                    ::jacquard_lexicon::lexicon::LexBytes {
+                                        max_length: Some(64usize),
+                                        min_length: Some(64usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("signedJoinRequestReject"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Union(
+                                    ::jacquard_lexicon::lexicon::LexRefUnion {
+                                        refs: vec![::jacquard_common::CowStr::new_static(
+                                            "#joinRequestRejectBody",
+                                        )],
+                                        closed: Some(true),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(
+                                    ::jacquard_lexicon::lexicon::LexBytes {
+                                        max_length: Some(64usize),
+                                        min_length: Some(64usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "signedJoinRequestResolution",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Union(
+                    ::jacquard_lexicon::lexicon::LexRefUnion {
+                        refs: vec![
+                            ::jacquard_common::CowStr::new_static("#signedJoinRequestApprove"),
+                            ::jacquard_common::CowStr::new_static("#signedJoinRequestReject"),
+                        ],
+                        closed: Some(true),
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("signedJoinRequestWithdraw"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("signature"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("body"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Union(
+                                    ::jacquard_lexicon::lexicon::LexRefUnion {
+                                        refs: vec![::jacquard_common::CowStr::new_static(
+                                            "#joinRequestWithdrawBody",
                                         )],
                                         closed: Some(true),
                                         ..Default::default()
@@ -57337,6 +63876,329 @@ where
             sequencer_did: self._fields.7,
             sequencer_term: self._fields.8,
             snapshot_seq: self._fields.9.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_conversation_state_snapshot_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod conversation_state_snapshot_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type AccountDeletions;
+        type PendingLeaveRequests;
+        type PendingResetRequests;
+        type State;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type AccountDeletions = Unset;
+        type PendingLeaveRequests = Unset;
+        type PendingResetRequests = Unset;
+        type State = Unset;
+    }
+    ///State transition - sets the `account_deletions` field to Set
+    pub struct SetAccountDeletions<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAccountDeletions<St> {}
+    impl<St: State> State for SetAccountDeletions<St> {
+        type AccountDeletions = Set<members::account_deletions>;
+        type PendingLeaveRequests = St::PendingLeaveRequests;
+        type PendingResetRequests = St::PendingResetRequests;
+        type State = St::State;
+    }
+    ///State transition - sets the `pending_leave_requests` field to Set
+    pub struct SetPendingLeaveRequests<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPendingLeaveRequests<St> {}
+    impl<St: State> State for SetPendingLeaveRequests<St> {
+        type AccountDeletions = St::AccountDeletions;
+        type PendingLeaveRequests = Set<members::pending_leave_requests>;
+        type PendingResetRequests = St::PendingResetRequests;
+        type State = St::State;
+    }
+    ///State transition - sets the `pending_reset_requests` field to Set
+    pub struct SetPendingResetRequests<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPendingResetRequests<St> {}
+    impl<St: State> State for SetPendingResetRequests<St> {
+        type AccountDeletions = St::AccountDeletions;
+        type PendingLeaveRequests = St::PendingLeaveRequests;
+        type PendingResetRequests = Set<members::pending_reset_requests>;
+        type State = St::State;
+    }
+    ///State transition - sets the `state` field to Set
+    pub struct SetState<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetState<St> {}
+    impl<St: State> State for SetState<St> {
+        type AccountDeletions = St::AccountDeletions;
+        type PendingLeaveRequests = St::PendingLeaveRequests;
+        type PendingResetRequests = St::PendingResetRequests;
+        type State = Set<members::state>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `account_deletions` field
+        pub struct account_deletions(());
+        ///Marker type for the `pending_leave_requests` field
+        pub struct pending_leave_requests(());
+        ///Marker type for the `pending_reset_requests` field
+        pub struct pending_reset_requests(());
+        ///Marker type for the `state` field
+        pub struct state(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct ConversationStateSnapshotBuilder<
+    St: conversation_state_snapshot_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<Vec<crate::generated::blue_catbird::chat::AccountDeletedEntry<S>>>,
+        core::option::Option<i64>,
+        core::option::Option<Vec<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>>,
+        core::option::Option<Vec<crate::generated::blue_catbird::chat::LeaveRequestView<S>>>,
+        core::option::Option<Vec<crate::generated::blue_catbird::chat::ResetRequestView<S>>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationState<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl ConversationStateSnapshot<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> ConversationStateSnapshotBuilder<
+        conversation_state_snapshot_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        ConversationStateSnapshotBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> ConversationStateSnapshot<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> ConversationStateSnapshotBuilder<conversation_state_snapshot_state::Empty, S>
+    {
+        ConversationStateSnapshotBuilder::builder()
+    }
+}
+
+impl
+    ConversationStateSnapshotBuilder<
+        conversation_state_snapshot_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        ConversationStateSnapshotBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    ConversationStateSnapshotBuilder<conversation_state_snapshot_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        ConversationStateSnapshotBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> ConversationStateSnapshotBuilder<St, S>
+where
+    St: conversation_state_snapshot_state::State,
+    St::AccountDeletions: conversation_state_snapshot_state::IsUnset,
+{
+    /// Set the `accountDeletions` field (required)
+    pub fn account_deletions(
+        mut self,
+        value: impl Into<Vec<crate::generated::blue_catbird::chat::AccountDeletedEntry<S>>>,
+    ) -> ConversationStateSnapshotBuilder<
+        conversation_state_snapshot_state::SetAccountDeletions<St>,
+        S,
+    > {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        ConversationStateSnapshotBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: conversation_state_snapshot_state::State, S: jacquard_common::BosStr>
+    ConversationStateSnapshotBuilder<St, S>
+{
+    /// Set the `deletionsCursor` field (optional)
+    pub fn deletions_cursor(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.1 = value.into();
+        self
+    }
+    /// Set the `deletionsCursor` field to an Option value (optional)
+    pub fn maybe_deletions_cursor(mut self, value: Option<i64>) -> Self {
+        self._fields.1 = value;
+        self
+    }
+}
+
+impl<St: conversation_state_snapshot_state::State, S: jacquard_common::BosStr>
+    ConversationStateSnapshotBuilder<St, S>
+{
+    /// Set the `pendingLeafRecoveryRequests` field (optional)
+    pub fn pending_leaf_recovery_requests(
+        mut self,
+        value: impl Into<Option<Vec<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>>>,
+    ) -> Self {
+        self._fields.2 = value.into();
+        self
+    }
+    /// Set the `pendingLeafRecoveryRequests` field to an Option value (optional)
+    pub fn maybe_pending_leaf_recovery_requests(
+        mut self,
+        value: Option<Vec<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>>,
+    ) -> Self {
+        self._fields.2 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> ConversationStateSnapshotBuilder<St, S>
+where
+    St: conversation_state_snapshot_state::State,
+    St::PendingLeaveRequests: conversation_state_snapshot_state::IsUnset,
+{
+    /// Set the `pendingLeaveRequests` field (required)
+    pub fn pending_leave_requests(
+        mut self,
+        value: impl Into<Vec<crate::generated::blue_catbird::chat::LeaveRequestView<S>>>,
+    ) -> ConversationStateSnapshotBuilder<
+        conversation_state_snapshot_state::SetPendingLeaveRequests<St>,
+        S,
+    > {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        ConversationStateSnapshotBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> ConversationStateSnapshotBuilder<St, S>
+where
+    St: conversation_state_snapshot_state::State,
+    St::PendingResetRequests: conversation_state_snapshot_state::IsUnset,
+{
+    /// Set the `pendingResetRequests` field (required)
+    pub fn pending_reset_requests(
+        mut self,
+        value: impl Into<Vec<crate::generated::blue_catbird::chat::ResetRequestView<S>>>,
+    ) -> ConversationStateSnapshotBuilder<
+        conversation_state_snapshot_state::SetPendingResetRequests<St>,
+        S,
+    > {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        ConversationStateSnapshotBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> ConversationStateSnapshotBuilder<St, S>
+where
+    St: conversation_state_snapshot_state::State,
+    St::State: conversation_state_snapshot_state::IsUnset,
+{
+    /// Set the `state` field (required)
+    pub fn state(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationState<S>>,
+    ) -> ConversationStateSnapshotBuilder<conversation_state_snapshot_state::SetState<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        ConversationStateSnapshotBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> ConversationStateSnapshotBuilder<St, S>
+where
+    St: conversation_state_snapshot_state::State,
+    St::AccountDeletions: conversation_state_snapshot_state::IsSet,
+    St::PendingLeaveRequests: conversation_state_snapshot_state::IsSet,
+    St::PendingResetRequests: conversation_state_snapshot_state::IsSet,
+    St::State: conversation_state_snapshot_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> ConversationStateSnapshot<S> {
+        ConversationStateSnapshot {
+            account_deletions: self._fields.0.unwrap(),
+            deletions_cursor: self._fields.1,
+            pending_leaf_recovery_requests: self._fields.2,
+            pending_leave_requests: self._fields.3.unwrap(),
+            pending_reset_requests: self._fields.4.unwrap(),
+            state: self._fields.5.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> ConversationStateSnapshot<S> {
+        ConversationStateSnapshot {
+            account_deletions: self._fields.0.unwrap(),
+            deletions_cursor: self._fields.1,
+            pending_leaf_recovery_requests: self._fields.2,
+            pending_leave_requests: self._fields.3.unwrap(),
+            pending_reset_requests: self._fields.4.unwrap(),
+            state: self._fields.5.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -83672,6 +90534,8007 @@ where
     }
 }
 
+fn deserialize_invite_link_create_body_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod invite_link_create_body_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ActorDeviceId;
+        type ActorDid;
+        type AuthGeneration;
+        type ConversationId;
+        type IdempotencyKey;
+        type InviteKeyId;
+        type InviteLinkId;
+        type InvitePublicKey;
+        type KeyId;
+        type Mode;
+        type Next;
+        type PreviewNonce;
+        type PreviewSha256;
+        type Prior;
+        type SignatureDomain;
+        type SignedAt;
+        type TransitionId;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ActorDeviceId = Unset;
+        type ActorDid = Unset;
+        type AuthGeneration = Unset;
+        type ConversationId = Unset;
+        type IdempotencyKey = Unset;
+        type InviteKeyId = Unset;
+        type InviteLinkId = Unset;
+        type InvitePublicKey = Unset;
+        type KeyId = Unset;
+        type Mode = Unset;
+        type Next = Unset;
+        type PreviewNonce = Unset;
+        type PreviewSha256 = Unset;
+        type Prior = Unset;
+        type SignatureDomain = Unset;
+        type SignedAt = Unset;
+        type TransitionId = Unset;
+    }
+    ///State transition - sets the `actor_device_id` field to Set
+    pub struct SetActorDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDeviceId<St> {}
+    impl<St: State> State for SetActorDeviceId<St> {
+        type ActorDeviceId = Set<members::actor_device_id>;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `actor_did` field to Set
+    pub struct SetActorDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDid<St> {}
+    impl<St: State> State for SetActorDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = Set<members::actor_did>;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `auth_generation` field to Set
+    pub struct SetAuthGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAuthGeneration<St> {}
+    impl<St: State> State for SetAuthGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = Set<members::auth_generation>;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = Set<members::conversation_id>;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `idempotency_key` field to Set
+    pub struct SetIdempotencyKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetIdempotencyKey<St> {}
+    impl<St: State> State for SetIdempotencyKey<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = Set<members::idempotency_key>;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `invite_key_id` field to Set
+    pub struct SetInviteKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteKeyId<St> {}
+    impl<St: State> State for SetInviteKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = Set<members::invite_key_id>;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `invite_link_id` field to Set
+    pub struct SetInviteLinkId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteLinkId<St> {}
+    impl<St: State> State for SetInviteLinkId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = Set<members::invite_link_id>;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `invite_public_key` field to Set
+    pub struct SetInvitePublicKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInvitePublicKey<St> {}
+    impl<St: State> State for SetInvitePublicKey<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = Set<members::invite_public_key>;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `key_id` field to Set
+    pub struct SetKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyId<St> {}
+    impl<St: State> State for SetKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = Set<members::key_id>;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `mode` field to Set
+    pub struct SetMode<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetMode<St> {}
+    impl<St: State> State for SetMode<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = Set<members::mode>;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `next` field to Set
+    pub struct SetNext<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetNext<St> {}
+    impl<St: State> State for SetNext<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = Set<members::next>;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `preview_nonce` field to Set
+    pub struct SetPreviewNonce<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPreviewNonce<St> {}
+    impl<St: State> State for SetPreviewNonce<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = Set<members::preview_nonce>;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `preview_sha256` field to Set
+    pub struct SetPreviewSha256<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPreviewSha256<St> {}
+    impl<St: State> State for SetPreviewSha256<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = Set<members::preview_sha256>;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `prior` field to Set
+    pub struct SetPrior<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPrior<St> {}
+    impl<St: State> State for SetPrior<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = Set<members::prior>;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signature_domain` field to Set
+    pub struct SetSignatureDomain<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignatureDomain<St> {}
+    impl<St: State> State for SetSignatureDomain<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = Set<members::signature_domain>;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signed_at` field to Set
+    pub struct SetSignedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedAt<St> {}
+    impl<St: State> State for SetSignedAt<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = Set<members::signed_at>;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `transition_id` field to Set
+    pub struct SetTransitionId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetTransitionId<St> {}
+    impl<St: State> State for SetTransitionId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type KeyId = St::KeyId;
+        type Mode = St::Mode;
+        type Next = St::Next;
+        type PreviewNonce = St::PreviewNonce;
+        type PreviewSha256 = St::PreviewSha256;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = Set<members::transition_id>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `actor_device_id` field
+        pub struct actor_device_id(());
+        ///Marker type for the `actor_did` field
+        pub struct actor_did(());
+        ///Marker type for the `auth_generation` field
+        pub struct auth_generation(());
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `idempotency_key` field
+        pub struct idempotency_key(());
+        ///Marker type for the `invite_key_id` field
+        pub struct invite_key_id(());
+        ///Marker type for the `invite_link_id` field
+        pub struct invite_link_id(());
+        ///Marker type for the `invite_public_key` field
+        pub struct invite_public_key(());
+        ///Marker type for the `key_id` field
+        pub struct key_id(());
+        ///Marker type for the `mode` field
+        pub struct mode(());
+        ///Marker type for the `next` field
+        pub struct next(());
+        ///Marker type for the `preview_nonce` field
+        pub struct preview_nonce(());
+        ///Marker type for the `preview_sha256` field
+        pub struct preview_sha256(());
+        ///Marker type for the `prior` field
+        pub struct prior(());
+        ///Marker type for the `signature_domain` field
+        pub struct signature_domain(());
+        ///Marker type for the `signed_at` field
+        pub struct signed_at(());
+        ///Marker type for the `transition_id` field
+        pub struct transition_id(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct InviteLinkCreateBodyBuilder<
+    St: invite_link_create_body_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::InviteLinkMode<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl InviteLinkCreateBody<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> InviteLinkCreateBodyBuilder<
+        invite_link_create_body_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        InviteLinkCreateBodyBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkCreateBody<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::Empty, S> {
+        InviteLinkCreateBodyBuilder::builder()
+    }
+}
+
+impl
+    InviteLinkCreateBodyBuilder<invite_link_create_body_state::Empty, jacquard_common::DefaultStr>
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    InviteLinkCreateBodyBuilder<invite_link_create_body_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::ActorDeviceId: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `actorDeviceId` field (required)
+    pub fn actor_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetActorDeviceId<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::ActorDid: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `actorDid` field (required)
+    pub fn actor_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetActorDid<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_create_body_state::State, S: jacquard_common::BosStr>
+    InviteLinkCreateBodyBuilder<St, S>
+{
+    /// Set the `allowedDids` field (optional)
+    pub fn allowed_dids(
+        mut self,
+        value: impl Into<Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>>,
+    ) -> Self {
+        self._fields.2 = value.into();
+        self
+    }
+    /// Set the `allowedDids` field to an Option value (optional)
+    pub fn maybe_allowed_dids(
+        mut self,
+        value: Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    ) -> Self {
+        self._fields.2 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::AuthGeneration: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `authGeneration` field (required)
+    pub fn auth_generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetAuthGeneration<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::ConversationId: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetConversationId<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_create_body_state::State, S: jacquard_common::BosStr>
+    InviteLinkCreateBodyBuilder<St, S>
+{
+    /// Set the `expiresAt` field (optional)
+    pub fn expires_at(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::CanonicalDatetime>>,
+    ) -> Self {
+        self._fields.5 = value.into();
+        self
+    }
+    /// Set the `expiresAt` field to an Option value (optional)
+    pub fn maybe_expires_at(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> Self {
+        self._fields.5 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::IdempotencyKey: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `idempotencyKey` field (required)
+    pub fn idempotency_key(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetIdempotencyKey<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::InviteKeyId: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `inviteKeyId` field (required)
+    pub fn invite_key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetInviteKeyId<St>, S> {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::InviteLinkId: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `inviteLinkId` field (required)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetInviteLinkId<St>, S> {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::InvitePublicKey: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `invitePublicKey` field (required)
+    pub fn invite_public_key(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetInvitePublicKey<St>, S> {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::KeyId: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `keyId` field (required)
+    pub fn key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetKeyId<St>, S> {
+        self._fields.10 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_create_body_state::State, S: jacquard_common::BosStr>
+    InviteLinkCreateBodyBuilder<St, S>
+{
+    /// Set the `maxUses` field (optional)
+    pub fn max_uses(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.11 = value.into();
+        self
+    }
+    /// Set the `maxUses` field to an Option value (optional)
+    pub fn maybe_max_uses(mut self, value: Option<i64>) -> Self {
+        self._fields.11 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::Mode: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `mode` field (required)
+    pub fn mode(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::InviteLinkMode<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetMode<St>, S> {
+        self._fields.12 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::Next: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `next` field (required)
+    pub fn next(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetNext<St>, S> {
+        self._fields.13 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::PreviewNonce: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `previewNonce` field (required)
+    pub fn preview_nonce(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetPreviewNonce<St>, S> {
+        self._fields.14 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::PreviewSha256: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `previewSha256` field (required)
+    pub fn preview_sha256(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetPreviewSha256<St>, S> {
+        self._fields.15 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::Prior: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `prior` field (required)
+    pub fn prior(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetPrior<St>, S> {
+        self._fields.16 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_create_body_state::State, S: jacquard_common::BosStr>
+    InviteLinkCreateBodyBuilder<St, S>
+{
+    /// Set the `replaceInviteLinkId` field (optional)
+    pub fn replace_invite_link_id(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::OperationId<S>>>,
+    ) -> Self {
+        self._fields.17 = value.into();
+        self
+    }
+    /// Set the `replaceInviteLinkId` field to an Option value (optional)
+    pub fn maybe_replace_invite_link_id(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> Self {
+        self._fields.17 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::SignatureDomain: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `signatureDomain` field (required)
+    pub fn signature_domain(
+        mut self,
+        value: impl Into<S>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetSignatureDomain<St>, S> {
+        self._fields.18 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::SignedAt: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `signedAt` field (required)
+    pub fn signed_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetSignedAt<St>, S> {
+        self._fields.19 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::TransitionId: invite_link_create_body_state::IsUnset,
+{
+    /// Set the `transitionId` field (required)
+    pub fn transition_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkCreateBodyBuilder<invite_link_create_body_state::SetTransitionId<St>, S> {
+        self._fields.20 = ::core::option::Option::Some(value.into());
+        InviteLinkCreateBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreateBodyBuilder<St, S>
+where
+    St: invite_link_create_body_state::State,
+    St::ActorDeviceId: invite_link_create_body_state::IsSet,
+    St::ActorDid: invite_link_create_body_state::IsSet,
+    St::AuthGeneration: invite_link_create_body_state::IsSet,
+    St::ConversationId: invite_link_create_body_state::IsSet,
+    St::IdempotencyKey: invite_link_create_body_state::IsSet,
+    St::InviteKeyId: invite_link_create_body_state::IsSet,
+    St::InviteLinkId: invite_link_create_body_state::IsSet,
+    St::InvitePublicKey: invite_link_create_body_state::IsSet,
+    St::KeyId: invite_link_create_body_state::IsSet,
+    St::Mode: invite_link_create_body_state::IsSet,
+    St::Next: invite_link_create_body_state::IsSet,
+    St::PreviewNonce: invite_link_create_body_state::IsSet,
+    St::PreviewSha256: invite_link_create_body_state::IsSet,
+    St::Prior: invite_link_create_body_state::IsSet,
+    St::SignatureDomain: invite_link_create_body_state::IsSet,
+    St::SignedAt: invite_link_create_body_state::IsSet,
+    St::TransitionId: invite_link_create_body_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> InviteLinkCreateBody<S> {
+        InviteLinkCreateBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            allowed_dids: self._fields.2,
+            auth_generation: self._fields.3.unwrap(),
+            conversation_id: self._fields.4.unwrap(),
+            expires_at: self._fields.5,
+            idempotency_key: self._fields.6.unwrap(),
+            invite_key_id: self._fields.7.unwrap(),
+            invite_link_id: self._fields.8.unwrap(),
+            invite_public_key: self._fields.9.unwrap(),
+            key_id: self._fields.10.unwrap(),
+            max_uses: self._fields.11,
+            mode: self._fields.12.unwrap(),
+            next: self._fields.13.unwrap(),
+            preview_nonce: self._fields.14.unwrap(),
+            preview_sha256: self._fields.15.unwrap(),
+            prior: self._fields.16.unwrap(),
+            replace_invite_link_id: self._fields.17,
+            signature_domain: self._fields.18.unwrap(),
+            signed_at: self._fields.19.unwrap(),
+            transition_id: self._fields.20.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> InviteLinkCreateBody<S> {
+        InviteLinkCreateBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            allowed_dids: self._fields.2,
+            auth_generation: self._fields.3.unwrap(),
+            conversation_id: self._fields.4.unwrap(),
+            expires_at: self._fields.5,
+            idempotency_key: self._fields.6.unwrap(),
+            invite_key_id: self._fields.7.unwrap(),
+            invite_link_id: self._fields.8.unwrap(),
+            invite_public_key: self._fields.9.unwrap(),
+            key_id: self._fields.10.unwrap(),
+            max_uses: self._fields.11,
+            mode: self._fields.12.unwrap(),
+            next: self._fields.13.unwrap(),
+            preview_nonce: self._fields.14.unwrap(),
+            preview_sha256: self._fields.15.unwrap(),
+            prior: self._fields.16.unwrap(),
+            replace_invite_link_id: self._fields.17,
+            signature_domain: self._fields.18.unwrap(),
+            signed_at: self._fields.19.unwrap(),
+            transition_id: self._fields.20.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_invite_link_created_entry_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod invite_link_created_entry_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type EntryId;
+        type ReceivedAt;
+        type Seq;
+        type SequencerReceipt;
+        type SignedRequest;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type EntryId = Unset;
+        type ReceivedAt = Unset;
+        type Seq = Unset;
+        type SequencerReceipt = Unset;
+        type SignedRequest = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `entry_id` field to Set
+    pub struct SetEntryId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetEntryId<St> {}
+    impl<St: State> State for SetEntryId<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = Set<members::entry_id>;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `received_at` field to Set
+    pub struct SetReceivedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetReceivedAt<St> {}
+    impl<St: State> State for SetReceivedAt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = Set<members::received_at>;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `seq` field to Set
+    pub struct SetSeq<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSeq<St> {}
+    impl<St: State> State for SetSeq<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = Set<members::seq>;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `sequencer_receipt` field to Set
+    pub struct SetSequencerReceipt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerReceipt<St> {}
+    impl<St: State> State for SetSequencerReceipt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = Set<members::sequencer_receipt>;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `signed_request` field to Set
+    pub struct SetSignedRequest<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedRequest<St> {}
+    impl<St: State> State for SetSignedRequest<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = Set<members::signed_request>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `entry_id` field
+        pub struct entry_id(());
+        ///Marker type for the `received_at` field
+        pub struct received_at(());
+        ///Marker type for the `seq` field
+        pub struct seq(());
+        ///Marker type for the `sequencer_receipt` field
+        pub struct sequencer_receipt(());
+        ///Marker type for the `signed_request` field
+        pub struct signed_request(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct InviteLinkCreatedEntryBuilder<
+    St: invite_link_created_entry_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedInviteLinkCreate<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl InviteLinkCreatedEntry<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> InviteLinkCreatedEntryBuilder<
+        invite_link_created_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        InviteLinkCreatedEntryBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkCreatedEntry<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::Empty, S> {
+        InviteLinkCreatedEntryBuilder::builder()
+    }
+}
+
+impl
+    InviteLinkCreatedEntryBuilder<
+        invite_link_created_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreatedEntryBuilder<St, S>
+where
+    St: invite_link_created_entry_state::State,
+    St::ConversationId: invite_link_created_entry_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::SetConversationId<St>, S>
+    {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreatedEntryBuilder<St, S>
+where
+    St: invite_link_created_entry_state::State,
+    St::EntryId: invite_link_created_entry_state::IsUnset,
+{
+    /// Set the `entryId` field (required)
+    pub fn entry_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::SetEntryId<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreatedEntryBuilder<St, S>
+where
+    St: invite_link_created_entry_state::State,
+    St::ReceivedAt: invite_link_created_entry_state::IsUnset,
+{
+    /// Set the `receivedAt` field (required)
+    pub fn received_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::SetReceivedAt<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreatedEntryBuilder<St, S>
+where
+    St: invite_link_created_entry_state::State,
+    St::Seq: invite_link_created_entry_state::IsUnset,
+{
+    /// Set the `seq` field (required)
+    pub fn seq(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::SetSeq<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreatedEntryBuilder<St, S>
+where
+    St: invite_link_created_entry_state::State,
+    St::SequencerReceipt: invite_link_created_entry_state::IsUnset,
+{
+    /// Set the `sequencerReceipt` field (required)
+    pub fn sequencer_receipt(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+    ) -> InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::SetSequencerReceipt<St>, S>
+    {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreatedEntryBuilder<St, S>
+where
+    St: invite_link_created_entry_state::State,
+    St::SignedRequest: invite_link_created_entry_state::IsUnset,
+{
+    /// Set the `signedRequest` field (required)
+    pub fn signed_request(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SignedInviteLinkCreate<S>>,
+    ) -> InviteLinkCreatedEntryBuilder<invite_link_created_entry_state::SetSignedRequest<St>, S>
+    {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        InviteLinkCreatedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkCreatedEntryBuilder<St, S>
+where
+    St: invite_link_created_entry_state::State,
+    St::ConversationId: invite_link_created_entry_state::IsSet,
+    St::EntryId: invite_link_created_entry_state::IsSet,
+    St::ReceivedAt: invite_link_created_entry_state::IsSet,
+    St::Seq: invite_link_created_entry_state::IsSet,
+    St::SequencerReceipt: invite_link_created_entry_state::IsSet,
+    St::SignedRequest: invite_link_created_entry_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> InviteLinkCreatedEntry<S> {
+        InviteLinkCreatedEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            received_at: self._fields.2.unwrap(),
+            seq: self._fields.3.unwrap(),
+            sequencer_receipt: self._fields.4.unwrap(),
+            signed_request: self._fields.5.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> InviteLinkCreatedEntry<S> {
+        InviteLinkCreatedEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            received_at: self._fields.2.unwrap(),
+            seq: self._fields.3.unwrap(),
+            sequencer_receipt: self._fields.4.unwrap(),
+            signed_request: self._fields.5.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_invite_link_redemption_body_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod invite_link_redemption_body_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ActorDeviceId;
+        type ActorDid;
+        type AuthGeneration;
+        type ConversationId;
+        type IdempotencyKey;
+        type InviteLinkId;
+        type KeyId;
+        type KeyPackageRef;
+        type LinkProofSignature;
+        type RecoveryRequestId;
+        type SequencerDid;
+        type SignatureDomain;
+        type SignedAt;
+        type TransitionId;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ActorDeviceId = Unset;
+        type ActorDid = Unset;
+        type AuthGeneration = Unset;
+        type ConversationId = Unset;
+        type IdempotencyKey = Unset;
+        type InviteLinkId = Unset;
+        type KeyId = Unset;
+        type KeyPackageRef = Unset;
+        type LinkProofSignature = Unset;
+        type RecoveryRequestId = Unset;
+        type SequencerDid = Unset;
+        type SignatureDomain = Unset;
+        type SignedAt = Unset;
+        type TransitionId = Unset;
+    }
+    ///State transition - sets the `actor_device_id` field to Set
+    pub struct SetActorDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDeviceId<St> {}
+    impl<St: State> State for SetActorDeviceId<St> {
+        type ActorDeviceId = Set<members::actor_device_id>;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `actor_did` field to Set
+    pub struct SetActorDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDid<St> {}
+    impl<St: State> State for SetActorDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = Set<members::actor_did>;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `auth_generation` field to Set
+    pub struct SetAuthGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAuthGeneration<St> {}
+    impl<St: State> State for SetAuthGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = Set<members::auth_generation>;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = Set<members::conversation_id>;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `idempotency_key` field to Set
+    pub struct SetIdempotencyKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetIdempotencyKey<St> {}
+    impl<St: State> State for SetIdempotencyKey<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = Set<members::idempotency_key>;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `invite_link_id` field to Set
+    pub struct SetInviteLinkId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteLinkId<St> {}
+    impl<St: State> State for SetInviteLinkId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = Set<members::invite_link_id>;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `key_id` field to Set
+    pub struct SetKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyId<St> {}
+    impl<St: State> State for SetKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = Set<members::key_id>;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `key_package_ref` field to Set
+    pub struct SetKeyPackageRef<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyPackageRef<St> {}
+    impl<St: State> State for SetKeyPackageRef<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = Set<members::key_package_ref>;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `link_proof_signature` field to Set
+    pub struct SetLinkProofSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetLinkProofSignature<St> {}
+    impl<St: State> State for SetLinkProofSignature<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = Set<members::link_proof_signature>;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `recovery_request_id` field to Set
+    pub struct SetRecoveryRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRecoveryRequestId<St> {}
+    impl<St: State> State for SetRecoveryRequestId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = Set<members::recovery_request_id>;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `sequencer_did` field to Set
+    pub struct SetSequencerDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerDid<St> {}
+    impl<St: State> State for SetSequencerDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = Set<members::sequencer_did>;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signature_domain` field to Set
+    pub struct SetSignatureDomain<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignatureDomain<St> {}
+    impl<St: State> State for SetSignatureDomain<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = Set<members::signature_domain>;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signed_at` field to Set
+    pub struct SetSignedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedAt<St> {}
+    impl<St: State> State for SetSignedAt<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = Set<members::signed_at>;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `transition_id` field to Set
+    pub struct SetTransitionId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetTransitionId<St> {}
+    impl<St: State> State for SetTransitionId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type LinkProofSignature = St::LinkProofSignature;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = Set<members::transition_id>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `actor_device_id` field
+        pub struct actor_device_id(());
+        ///Marker type for the `actor_did` field
+        pub struct actor_did(());
+        ///Marker type for the `auth_generation` field
+        pub struct auth_generation(());
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `idempotency_key` field
+        pub struct idempotency_key(());
+        ///Marker type for the `invite_link_id` field
+        pub struct invite_link_id(());
+        ///Marker type for the `key_id` field
+        pub struct key_id(());
+        ///Marker type for the `key_package_ref` field
+        pub struct key_package_ref(());
+        ///Marker type for the `link_proof_signature` field
+        pub struct link_proof_signature(());
+        ///Marker type for the `recovery_request_id` field
+        pub struct recovery_request_id(());
+        ///Marker type for the `sequencer_did` field
+        pub struct sequencer_did(());
+        ///Marker type for the `signature_domain` field
+        pub struct signature_domain(());
+        ///Marker type for the `signed_at` field
+        pub struct signed_at(());
+        ///Marker type for the `transition_id` field
+        pub struct transition_id(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct InviteLinkRedemptionBodyBuilder<
+    St: invite_link_redemption_body_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl InviteLinkRedemptionBody<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> InviteLinkRedemptionBodyBuilder<
+        invite_link_redemption_body_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        InviteLinkRedemptionBodyBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkRedemptionBody<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::Empty, S>
+    {
+        InviteLinkRedemptionBodyBuilder::builder()
+    }
+}
+
+impl
+    InviteLinkRedemptionBodyBuilder<
+        invite_link_redemption_body_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::ActorDeviceId: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `actorDeviceId` field (required)
+    pub fn actor_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetActorDeviceId<St>, S>
+    {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::ActorDid: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `actorDid` field (required)
+    pub fn actor_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetActorDid<St>, S>
+    {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::AuthGeneration: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `authGeneration` field (required)
+    pub fn auth_generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetAuthGeneration<St>, S>
+    {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::ConversationId: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetConversationId<St>, S>
+    {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::IdempotencyKey: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `idempotencyKey` field (required)
+    pub fn idempotency_key(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetIdempotencyKey<St>, S>
+    {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::InviteLinkId: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `inviteLinkId` field (required)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetInviteLinkId<St>, S>
+    {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::KeyId: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `keyId` field (required)
+    pub fn key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetKeyId<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::KeyPackageRef: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `keyPackageRef` field (required)
+    pub fn key_package_ref(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetKeyPackageRef<St>, S>
+    {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::LinkProofSignature: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `linkProofSignature` field (required)
+    pub fn link_proof_signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> InviteLinkRedemptionBodyBuilder<
+        invite_link_redemption_body_state::SetLinkProofSignature<St>,
+        S,
+    > {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::RecoveryRequestId: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `recoveryRequestId` field (required)
+    pub fn recovery_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<
+        invite_link_redemption_body_state::SetRecoveryRequestId<St>,
+        S,
+    > {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::SequencerDid: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `sequencerDid` field (required)
+    pub fn sequencer_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetSequencerDid<St>, S>
+    {
+        self._fields.10 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::SignatureDomain: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `signatureDomain` field (required)
+    pub fn signature_domain(
+        mut self,
+        value: impl Into<S>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetSignatureDomain<St>, S>
+    {
+        self._fields.11 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::SignedAt: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `signedAt` field (required)
+    pub fn signed_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetSignedAt<St>, S>
+    {
+        self._fields.12 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::TransitionId: invite_link_redemption_body_state::IsUnset,
+{
+    /// Set the `transitionId` field (required)
+    pub fn transition_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRedemptionBodyBuilder<invite_link_redemption_body_state::SetTransitionId<St>, S>
+    {
+        self._fields.13 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionBodyBuilder<St, S>
+where
+    St: invite_link_redemption_body_state::State,
+    St::ActorDeviceId: invite_link_redemption_body_state::IsSet,
+    St::ActorDid: invite_link_redemption_body_state::IsSet,
+    St::AuthGeneration: invite_link_redemption_body_state::IsSet,
+    St::ConversationId: invite_link_redemption_body_state::IsSet,
+    St::IdempotencyKey: invite_link_redemption_body_state::IsSet,
+    St::InviteLinkId: invite_link_redemption_body_state::IsSet,
+    St::KeyId: invite_link_redemption_body_state::IsSet,
+    St::KeyPackageRef: invite_link_redemption_body_state::IsSet,
+    St::LinkProofSignature: invite_link_redemption_body_state::IsSet,
+    St::RecoveryRequestId: invite_link_redemption_body_state::IsSet,
+    St::SequencerDid: invite_link_redemption_body_state::IsSet,
+    St::SignatureDomain: invite_link_redemption_body_state::IsSet,
+    St::SignedAt: invite_link_redemption_body_state::IsSet,
+    St::TransitionId: invite_link_redemption_body_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> InviteLinkRedemptionBody<S> {
+        InviteLinkRedemptionBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            idempotency_key: self._fields.4.unwrap(),
+            invite_link_id: self._fields.5.unwrap(),
+            key_id: self._fields.6.unwrap(),
+            key_package_ref: self._fields.7.unwrap(),
+            link_proof_signature: self._fields.8.unwrap(),
+            recovery_request_id: self._fields.9.unwrap(),
+            sequencer_did: self._fields.10.unwrap(),
+            signature_domain: self._fields.11.unwrap(),
+            signed_at: self._fields.12.unwrap(),
+            transition_id: self._fields.13.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> InviteLinkRedemptionBody<S> {
+        InviteLinkRedemptionBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            idempotency_key: self._fields.4.unwrap(),
+            invite_link_id: self._fields.5.unwrap(),
+            key_id: self._fields.6.unwrap(),
+            key_package_ref: self._fields.7.unwrap(),
+            link_proof_signature: self._fields.8.unwrap(),
+            recovery_request_id: self._fields.9.unwrap(),
+            sequencer_did: self._fields.10.unwrap(),
+            signature_domain: self._fields.11.unwrap(),
+            signed_at: self._fields.12.unwrap(),
+            transition_id: self._fields.13.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_invite_link_redemption_entry_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod invite_link_redemption_entry_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type EntryId;
+        type Next;
+        type ReceivedAt;
+        type Recovery;
+        type Seq;
+        type SequencerReceipt;
+        type SignedRequest;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type EntryId = Unset;
+        type Next = Unset;
+        type ReceivedAt = Unset;
+        type Recovery = Unset;
+        type Seq = Unset;
+        type SequencerReceipt = Unset;
+        type SignedRequest = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type EntryId = St::EntryId;
+        type Next = St::Next;
+        type ReceivedAt = St::ReceivedAt;
+        type Recovery = St::Recovery;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `entry_id` field to Set
+    pub struct SetEntryId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetEntryId<St> {}
+    impl<St: State> State for SetEntryId<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = Set<members::entry_id>;
+        type Next = St::Next;
+        type ReceivedAt = St::ReceivedAt;
+        type Recovery = St::Recovery;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `next` field to Set
+    pub struct SetNext<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetNext<St> {}
+    impl<St: State> State for SetNext<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type Next = Set<members::next>;
+        type ReceivedAt = St::ReceivedAt;
+        type Recovery = St::Recovery;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `received_at` field to Set
+    pub struct SetReceivedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetReceivedAt<St> {}
+    impl<St: State> State for SetReceivedAt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type Next = St::Next;
+        type ReceivedAt = Set<members::received_at>;
+        type Recovery = St::Recovery;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `recovery` field to Set
+    pub struct SetRecovery<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRecovery<St> {}
+    impl<St: State> State for SetRecovery<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type Next = St::Next;
+        type ReceivedAt = St::ReceivedAt;
+        type Recovery = Set<members::recovery>;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `seq` field to Set
+    pub struct SetSeq<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSeq<St> {}
+    impl<St: State> State for SetSeq<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type Next = St::Next;
+        type ReceivedAt = St::ReceivedAt;
+        type Recovery = St::Recovery;
+        type Seq = Set<members::seq>;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `sequencer_receipt` field to Set
+    pub struct SetSequencerReceipt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerReceipt<St> {}
+    impl<St: State> State for SetSequencerReceipt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type Next = St::Next;
+        type ReceivedAt = St::ReceivedAt;
+        type Recovery = St::Recovery;
+        type Seq = St::Seq;
+        type SequencerReceipt = Set<members::sequencer_receipt>;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `signed_request` field to Set
+    pub struct SetSignedRequest<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedRequest<St> {}
+    impl<St: State> State for SetSignedRequest<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type Next = St::Next;
+        type ReceivedAt = St::ReceivedAt;
+        type Recovery = St::Recovery;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = Set<members::signed_request>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `entry_id` field
+        pub struct entry_id(());
+        ///Marker type for the `next` field
+        pub struct next(());
+        ///Marker type for the `received_at` field
+        pub struct received_at(());
+        ///Marker type for the `recovery` field
+        pub struct recovery(());
+        ///Marker type for the `seq` field
+        pub struct seq(());
+        ///Marker type for the `sequencer_receipt` field
+        pub struct sequencer_receipt(());
+        ///Marker type for the `signed_request` field
+        pub struct signed_request(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct InviteLinkRedemptionEntryBuilder<
+    St: invite_link_redemption_entry_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl InviteLinkRedemptionEntry<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> InviteLinkRedemptionEntryBuilder<
+        invite_link_redemption_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        InviteLinkRedemptionEntryBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkRedemptionEntry<S> {
+    /// Create a new builder for this type
+    pub fn builder(
+    ) -> InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::Empty, S> {
+        InviteLinkRedemptionEntryBuilder::builder()
+    }
+}
+
+impl
+    InviteLinkRedemptionEntryBuilder<
+        invite_link_redemption_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::ConversationId: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRedemptionEntryBuilder<
+        invite_link_redemption_entry_state::SetConversationId<St>,
+        S,
+    > {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::EntryId: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `entryId` field (required)
+    pub fn entry_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::SetEntryId<St>, S>
+    {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::Next: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `next` field (required)
+    pub fn next(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+    ) -> InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::SetNext<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::ReceivedAt: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `receivedAt` field (required)
+    pub fn received_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::SetReceivedAt<St>, S>
+    {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::Recovery: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `recovery` field (required)
+    pub fn recovery(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>,
+    ) -> InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::SetRecovery<St>, S>
+    {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::Seq: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `seq` field (required)
+    pub fn seq(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::SetSeq<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::SequencerReceipt: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `sequencerReceipt` field (required)
+    pub fn sequencer_receipt(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+    ) -> InviteLinkRedemptionEntryBuilder<
+        invite_link_redemption_entry_state::SetSequencerReceipt<St>,
+        S,
+    > {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::SignedRequest: invite_link_redemption_entry_state::IsUnset,
+{
+    /// Set the `signedRequest` field (required)
+    pub fn signed_request(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
+    ) -> InviteLinkRedemptionEntryBuilder<invite_link_redemption_entry_state::SetSignedRequest<St>, S>
+    {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        InviteLinkRedemptionEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRedemptionEntryBuilder<St, S>
+where
+    St: invite_link_redemption_entry_state::State,
+    St::ConversationId: invite_link_redemption_entry_state::IsSet,
+    St::EntryId: invite_link_redemption_entry_state::IsSet,
+    St::Next: invite_link_redemption_entry_state::IsSet,
+    St::ReceivedAt: invite_link_redemption_entry_state::IsSet,
+    St::Recovery: invite_link_redemption_entry_state::IsSet,
+    St::Seq: invite_link_redemption_entry_state::IsSet,
+    St::SequencerReceipt: invite_link_redemption_entry_state::IsSet,
+    St::SignedRequest: invite_link_redemption_entry_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> InviteLinkRedemptionEntry<S> {
+        InviteLinkRedemptionEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            next: self._fields.2.unwrap(),
+            received_at: self._fields.3.unwrap(),
+            recovery: self._fields.4.unwrap(),
+            seq: self._fields.5.unwrap(),
+            sequencer_receipt: self._fields.6.unwrap(),
+            signed_request: self._fields.7.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> InviteLinkRedemptionEntry<S> {
+        InviteLinkRedemptionEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            next: self._fields.2.unwrap(),
+            received_at: self._fields.3.unwrap(),
+            recovery: self._fields.4.unwrap(),
+            seq: self._fields.5.unwrap(),
+            sequencer_receipt: self._fields.6.unwrap(),
+            signed_request: self._fields.7.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_invite_link_revoke_body_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod invite_link_revoke_body_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ActorDeviceId;
+        type ActorDid;
+        type AuthGeneration;
+        type ConversationId;
+        type IdempotencyKey;
+        type InviteLinkId;
+        type KeyId;
+        type Next;
+        type Prior;
+        type SignatureDomain;
+        type SignedAt;
+        type TransitionId;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ActorDeviceId = Unset;
+        type ActorDid = Unset;
+        type AuthGeneration = Unset;
+        type ConversationId = Unset;
+        type IdempotencyKey = Unset;
+        type InviteLinkId = Unset;
+        type KeyId = Unset;
+        type Next = Unset;
+        type Prior = Unset;
+        type SignatureDomain = Unset;
+        type SignedAt = Unset;
+        type TransitionId = Unset;
+    }
+    ///State transition - sets the `actor_device_id` field to Set
+    pub struct SetActorDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDeviceId<St> {}
+    impl<St: State> State for SetActorDeviceId<St> {
+        type ActorDeviceId = Set<members::actor_device_id>;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `actor_did` field to Set
+    pub struct SetActorDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDid<St> {}
+    impl<St: State> State for SetActorDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = Set<members::actor_did>;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `auth_generation` field to Set
+    pub struct SetAuthGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAuthGeneration<St> {}
+    impl<St: State> State for SetAuthGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = Set<members::auth_generation>;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = Set<members::conversation_id>;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `idempotency_key` field to Set
+    pub struct SetIdempotencyKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetIdempotencyKey<St> {}
+    impl<St: State> State for SetIdempotencyKey<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = Set<members::idempotency_key>;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `invite_link_id` field to Set
+    pub struct SetInviteLinkId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteLinkId<St> {}
+    impl<St: State> State for SetInviteLinkId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = Set<members::invite_link_id>;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `key_id` field to Set
+    pub struct SetKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyId<St> {}
+    impl<St: State> State for SetKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = Set<members::key_id>;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `next` field to Set
+    pub struct SetNext<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetNext<St> {}
+    impl<St: State> State for SetNext<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = Set<members::next>;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `prior` field to Set
+    pub struct SetPrior<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPrior<St> {}
+    impl<St: State> State for SetPrior<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = Set<members::prior>;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signature_domain` field to Set
+    pub struct SetSignatureDomain<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignatureDomain<St> {}
+    impl<St: State> State for SetSignatureDomain<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = Set<members::signature_domain>;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signed_at` field to Set
+    pub struct SetSignedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedAt<St> {}
+    impl<St: State> State for SetSignedAt<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = Set<members::signed_at>;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `transition_id` field to Set
+    pub struct SetTransitionId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetTransitionId<St> {}
+    impl<St: State> State for SetTransitionId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type InviteLinkId = St::InviteLinkId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = Set<members::transition_id>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `actor_device_id` field
+        pub struct actor_device_id(());
+        ///Marker type for the `actor_did` field
+        pub struct actor_did(());
+        ///Marker type for the `auth_generation` field
+        pub struct auth_generation(());
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `idempotency_key` field
+        pub struct idempotency_key(());
+        ///Marker type for the `invite_link_id` field
+        pub struct invite_link_id(());
+        ///Marker type for the `key_id` field
+        pub struct key_id(());
+        ///Marker type for the `next` field
+        pub struct next(());
+        ///Marker type for the `prior` field
+        pub struct prior(());
+        ///Marker type for the `signature_domain` field
+        pub struct signature_domain(());
+        ///Marker type for the `signed_at` field
+        pub struct signed_at(());
+        ///Marker type for the `transition_id` field
+        pub struct transition_id(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct InviteLinkRevokeBodyBuilder<
+    St: invite_link_revoke_body_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl InviteLinkRevokeBody<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> InviteLinkRevokeBodyBuilder<
+        invite_link_revoke_body_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        InviteLinkRevokeBodyBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkRevokeBody<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::Empty, S> {
+        InviteLinkRevokeBodyBuilder::builder()
+    }
+}
+
+impl
+    InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::Empty, jacquard_common::DefaultStr>
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::ActorDeviceId: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `actorDeviceId` field (required)
+    pub fn actor_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetActorDeviceId<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::ActorDid: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `actorDid` field (required)
+    pub fn actor_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetActorDid<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::AuthGeneration: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `authGeneration` field (required)
+    pub fn auth_generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetAuthGeneration<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::ConversationId: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetConversationId<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::IdempotencyKey: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `idempotencyKey` field (required)
+    pub fn idempotency_key(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetIdempotencyKey<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::InviteLinkId: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `inviteLinkId` field (required)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetInviteLinkId<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::KeyId: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `keyId` field (required)
+    pub fn key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetKeyId<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::Next: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `next` field (required)
+    pub fn next(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetNext<St>, S> {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::Prior: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `prior` field (required)
+    pub fn prior(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetPrior<St>, S> {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::SignatureDomain: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `signatureDomain` field (required)
+    pub fn signature_domain(
+        mut self,
+        value: impl Into<S>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetSignatureDomain<St>, S> {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::SignedAt: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `signedAt` field (required)
+    pub fn signed_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetSignedAt<St>, S> {
+        self._fields.10 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::TransitionId: invite_link_revoke_body_state::IsUnset,
+{
+    /// Set the `transitionId` field (required)
+    pub fn transition_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRevokeBodyBuilder<invite_link_revoke_body_state::SetTransitionId<St>, S> {
+        self._fields.11 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokeBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokeBodyBuilder<St, S>
+where
+    St: invite_link_revoke_body_state::State,
+    St::ActorDeviceId: invite_link_revoke_body_state::IsSet,
+    St::ActorDid: invite_link_revoke_body_state::IsSet,
+    St::AuthGeneration: invite_link_revoke_body_state::IsSet,
+    St::ConversationId: invite_link_revoke_body_state::IsSet,
+    St::IdempotencyKey: invite_link_revoke_body_state::IsSet,
+    St::InviteLinkId: invite_link_revoke_body_state::IsSet,
+    St::KeyId: invite_link_revoke_body_state::IsSet,
+    St::Next: invite_link_revoke_body_state::IsSet,
+    St::Prior: invite_link_revoke_body_state::IsSet,
+    St::SignatureDomain: invite_link_revoke_body_state::IsSet,
+    St::SignedAt: invite_link_revoke_body_state::IsSet,
+    St::TransitionId: invite_link_revoke_body_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> InviteLinkRevokeBody<S> {
+        InviteLinkRevokeBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            idempotency_key: self._fields.4.unwrap(),
+            invite_link_id: self._fields.5.unwrap(),
+            key_id: self._fields.6.unwrap(),
+            next: self._fields.7.unwrap(),
+            prior: self._fields.8.unwrap(),
+            signature_domain: self._fields.9.unwrap(),
+            signed_at: self._fields.10.unwrap(),
+            transition_id: self._fields.11.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> InviteLinkRevokeBody<S> {
+        InviteLinkRevokeBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            idempotency_key: self._fields.4.unwrap(),
+            invite_link_id: self._fields.5.unwrap(),
+            key_id: self._fields.6.unwrap(),
+            next: self._fields.7.unwrap(),
+            prior: self._fields.8.unwrap(),
+            signature_domain: self._fields.9.unwrap(),
+            signed_at: self._fields.10.unwrap(),
+            transition_id: self._fields.11.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_invite_link_revoked_entry_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod invite_link_revoked_entry_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type EntryId;
+        type ReceivedAt;
+        type Seq;
+        type SequencerReceipt;
+        type SignedRequest;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type EntryId = Unset;
+        type ReceivedAt = Unset;
+        type Seq = Unset;
+        type SequencerReceipt = Unset;
+        type SignedRequest = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `entry_id` field to Set
+    pub struct SetEntryId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetEntryId<St> {}
+    impl<St: State> State for SetEntryId<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = Set<members::entry_id>;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `received_at` field to Set
+    pub struct SetReceivedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetReceivedAt<St> {}
+    impl<St: State> State for SetReceivedAt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = Set<members::received_at>;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `seq` field to Set
+    pub struct SetSeq<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSeq<St> {}
+    impl<St: State> State for SetSeq<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = Set<members::seq>;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `sequencer_receipt` field to Set
+    pub struct SetSequencerReceipt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerReceipt<St> {}
+    impl<St: State> State for SetSequencerReceipt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = Set<members::sequencer_receipt>;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `signed_request` field to Set
+    pub struct SetSignedRequest<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedRequest<St> {}
+    impl<St: State> State for SetSignedRequest<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = Set<members::signed_request>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `entry_id` field
+        pub struct entry_id(());
+        ///Marker type for the `received_at` field
+        pub struct received_at(());
+        ///Marker type for the `seq` field
+        pub struct seq(());
+        ///Marker type for the `sequencer_receipt` field
+        pub struct sequencer_receipt(());
+        ///Marker type for the `signed_request` field
+        pub struct signed_request(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct InviteLinkRevokedEntryBuilder<
+    St: invite_link_revoked_entry_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedInviteLinkRevoke<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl InviteLinkRevokedEntry<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> InviteLinkRevokedEntryBuilder<
+        invite_link_revoked_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        InviteLinkRevokedEntryBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkRevokedEntry<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::Empty, S> {
+        InviteLinkRevokedEntryBuilder::builder()
+    }
+}
+
+impl
+    InviteLinkRevokedEntryBuilder<
+        invite_link_revoked_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokedEntryBuilder<St, S>
+where
+    St: invite_link_revoked_entry_state::State,
+    St::ConversationId: invite_link_revoked_entry_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::SetConversationId<St>, S>
+    {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokedEntryBuilder<St, S>
+where
+    St: invite_link_revoked_entry_state::State,
+    St::EntryId: invite_link_revoked_entry_state::IsUnset,
+{
+    /// Set the `entryId` field (required)
+    pub fn entry_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::SetEntryId<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokedEntryBuilder<St, S>
+where
+    St: invite_link_revoked_entry_state::State,
+    St::ReceivedAt: invite_link_revoked_entry_state::IsUnset,
+{
+    /// Set the `receivedAt` field (required)
+    pub fn received_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::SetReceivedAt<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokedEntryBuilder<St, S>
+where
+    St: invite_link_revoked_entry_state::State,
+    St::Seq: invite_link_revoked_entry_state::IsUnset,
+{
+    /// Set the `seq` field (required)
+    pub fn seq(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::SetSeq<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokedEntryBuilder<St, S>
+where
+    St: invite_link_revoked_entry_state::State,
+    St::SequencerReceipt: invite_link_revoked_entry_state::IsUnset,
+{
+    /// Set the `sequencerReceipt` field (required)
+    pub fn sequencer_receipt(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+    ) -> InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::SetSequencerReceipt<St>, S>
+    {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokedEntryBuilder<St, S>
+where
+    St: invite_link_revoked_entry_state::State,
+    St::SignedRequest: invite_link_revoked_entry_state::IsUnset,
+{
+    /// Set the `signedRequest` field (required)
+    pub fn signed_request(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SignedInviteLinkRevoke<S>>,
+    ) -> InviteLinkRevokedEntryBuilder<invite_link_revoked_entry_state::SetSignedRequest<St>, S>
+    {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        InviteLinkRevokedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkRevokedEntryBuilder<St, S>
+where
+    St: invite_link_revoked_entry_state::State,
+    St::ConversationId: invite_link_revoked_entry_state::IsSet,
+    St::EntryId: invite_link_revoked_entry_state::IsSet,
+    St::ReceivedAt: invite_link_revoked_entry_state::IsSet,
+    St::Seq: invite_link_revoked_entry_state::IsSet,
+    St::SequencerReceipt: invite_link_revoked_entry_state::IsSet,
+    St::SignedRequest: invite_link_revoked_entry_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> InviteLinkRevokedEntry<S> {
+        InviteLinkRevokedEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            received_at: self._fields.2.unwrap(),
+            seq: self._fields.3.unwrap(),
+            sequencer_receipt: self._fields.4.unwrap(),
+            signed_request: self._fields.5.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> InviteLinkRevokedEntry<S> {
+        InviteLinkRevokedEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            received_at: self._fields.2.unwrap(),
+            seq: self._fields.3.unwrap(),
+            sequencer_receipt: self._fields.4.unwrap(),
+            signed_request: self._fields.5.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_invite_link_view_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod invite_link_view_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type CreatedAt;
+        type CreatedByDeviceId;
+        type CreatedByDid;
+        type CreatedSeq;
+        type Generation;
+        type InviteKeyId;
+        type InviteLinkId;
+        type InvitePublicKey;
+        type Mode;
+        type PreviewSha256;
+        type Status;
+        type UseCount;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type CreatedAt = Unset;
+        type CreatedByDeviceId = Unset;
+        type CreatedByDid = Unset;
+        type CreatedSeq = Unset;
+        type Generation = Unset;
+        type InviteKeyId = Unset;
+        type InviteLinkId = Unset;
+        type InvitePublicKey = Unset;
+        type Mode = Unset;
+        type PreviewSha256 = Unset;
+        type Status = Unset;
+        type UseCount = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `created_at` field to Set
+    pub struct SetCreatedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetCreatedAt<St> {}
+    impl<St: State> State for SetCreatedAt<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = Set<members::created_at>;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `created_by_device_id` field to Set
+    pub struct SetCreatedByDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetCreatedByDeviceId<St> {}
+    impl<St: State> State for SetCreatedByDeviceId<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = Set<members::created_by_device_id>;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `created_by_did` field to Set
+    pub struct SetCreatedByDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetCreatedByDid<St> {}
+    impl<St: State> State for SetCreatedByDid<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = Set<members::created_by_did>;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `created_seq` field to Set
+    pub struct SetCreatedSeq<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetCreatedSeq<St> {}
+    impl<St: State> State for SetCreatedSeq<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = Set<members::created_seq>;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `generation` field to Set
+    pub struct SetGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetGeneration<St> {}
+    impl<St: State> State for SetGeneration<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = Set<members::generation>;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `invite_key_id` field to Set
+    pub struct SetInviteKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteKeyId<St> {}
+    impl<St: State> State for SetInviteKeyId<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = Set<members::invite_key_id>;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `invite_link_id` field to Set
+    pub struct SetInviteLinkId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteLinkId<St> {}
+    impl<St: State> State for SetInviteLinkId<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = Set<members::invite_link_id>;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `invite_public_key` field to Set
+    pub struct SetInvitePublicKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInvitePublicKey<St> {}
+    impl<St: State> State for SetInvitePublicKey<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = Set<members::invite_public_key>;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `mode` field to Set
+    pub struct SetMode<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetMode<St> {}
+    impl<St: State> State for SetMode<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = Set<members::mode>;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `preview_sha256` field to Set
+    pub struct SetPreviewSha256<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPreviewSha256<St> {}
+    impl<St: State> State for SetPreviewSha256<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = Set<members::preview_sha256>;
+        type Status = St::Status;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `status` field to Set
+    pub struct SetStatus<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetStatus<St> {}
+    impl<St: State> State for SetStatus<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = Set<members::status>;
+        type UseCount = St::UseCount;
+    }
+    ///State transition - sets the `use_count` field to Set
+    pub struct SetUseCount<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetUseCount<St> {}
+    impl<St: State> State for SetUseCount<St> {
+        type ConversationId = St::ConversationId;
+        type CreatedAt = St::CreatedAt;
+        type CreatedByDeviceId = St::CreatedByDeviceId;
+        type CreatedByDid = St::CreatedByDid;
+        type CreatedSeq = St::CreatedSeq;
+        type Generation = St::Generation;
+        type InviteKeyId = St::InviteKeyId;
+        type InviteLinkId = St::InviteLinkId;
+        type InvitePublicKey = St::InvitePublicKey;
+        type Mode = St::Mode;
+        type PreviewSha256 = St::PreviewSha256;
+        type Status = St::Status;
+        type UseCount = Set<members::use_count>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `created_at` field
+        pub struct created_at(());
+        ///Marker type for the `created_by_device_id` field
+        pub struct created_by_device_id(());
+        ///Marker type for the `created_by_did` field
+        pub struct created_by_did(());
+        ///Marker type for the `created_seq` field
+        pub struct created_seq(());
+        ///Marker type for the `generation` field
+        pub struct generation(());
+        ///Marker type for the `invite_key_id` field
+        pub struct invite_key_id(());
+        ///Marker type for the `invite_link_id` field
+        pub struct invite_link_id(());
+        ///Marker type for the `invite_public_key` field
+        pub struct invite_public_key(());
+        ///Marker type for the `mode` field
+        pub struct mode(());
+        ///Marker type for the `preview_sha256` field
+        pub struct preview_sha256(());
+        ///Marker type for the `status` field
+        pub struct status(());
+        ///Marker type for the `use_count` field
+        pub struct use_count(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct InviteLinkViewBuilder<
+    St: invite_link_view_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::InviteLinkMode<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::InviteLinkStatus<S>>,
+        core::option::Option<i64>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl InviteLinkView<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> InviteLinkViewBuilder<invite_link_view_state::Empty, jacquard_common::DefaultStr>
+    {
+        InviteLinkViewBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkView<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> InviteLinkViewBuilder<invite_link_view_state::Empty, S> {
+        InviteLinkViewBuilder::builder()
+    }
+}
+
+impl InviteLinkViewBuilder<invite_link_view_state::Empty, jacquard_common::DefaultStr> {
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> InviteLinkViewBuilder<invite_link_view_state::Empty, S> {
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_view_state::State, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S> {
+    /// Set the `allowedDids` field (optional)
+    pub fn allowed_dids(
+        mut self,
+        value: impl Into<Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `allowedDids` field to an Option value (optional)
+    pub fn maybe_allowed_dids(
+        mut self,
+        value: Option<Vec<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::ConversationId: invite_link_view_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetConversationId<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::CreatedAt: invite_link_view_state::IsUnset,
+{
+    /// Set the `createdAt` field (required)
+    pub fn created_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetCreatedAt<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::CreatedByDeviceId: invite_link_view_state::IsUnset,
+{
+    /// Set the `createdByDeviceId` field (required)
+    pub fn created_by_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetCreatedByDeviceId<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::CreatedByDid: invite_link_view_state::IsUnset,
+{
+    /// Set the `createdByDid` field (required)
+    pub fn created_by_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetCreatedByDid<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::CreatedSeq: invite_link_view_state::IsUnset,
+{
+    /// Set the `createdSeq` field (required)
+    pub fn created_seq(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetCreatedSeq<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_view_state::State, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S> {
+    /// Set the `expiresAt` field (optional)
+    pub fn expires_at(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::CanonicalDatetime>>,
+    ) -> Self {
+        self._fields.6 = value.into();
+        self
+    }
+    /// Set the `expiresAt` field to an Option value (optional)
+    pub fn maybe_expires_at(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> Self {
+        self._fields.6 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::Generation: invite_link_view_state::IsUnset,
+{
+    /// Set the `generation` field (required)
+    pub fn generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetGeneration<St>, S> {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::InviteKeyId: invite_link_view_state::IsUnset,
+{
+    /// Set the `inviteKeyId` field (required)
+    pub fn invite_key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetInviteKeyId<St>, S> {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::InviteLinkId: invite_link_view_state::IsUnset,
+{
+    /// Set the `inviteLinkId` field (required)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetInviteLinkId<St>, S> {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::InvitePublicKey: invite_link_view_state::IsUnset,
+{
+    /// Set the `invitePublicKey` field (required)
+    pub fn invite_public_key(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetInvitePublicKey<St>, S> {
+        self._fields.10 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_view_state::State, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S> {
+    /// Set the `maxUses` field (optional)
+    pub fn max_uses(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.11 = value.into();
+        self
+    }
+    /// Set the `maxUses` field to an Option value (optional)
+    pub fn maybe_max_uses(mut self, value: Option<i64>) -> Self {
+        self._fields.11 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::Mode: invite_link_view_state::IsUnset,
+{
+    /// Set the `mode` field (required)
+    pub fn mode(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::InviteLinkMode<S>>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetMode<St>, S> {
+        self._fields.12 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::PreviewSha256: invite_link_view_state::IsUnset,
+{
+    /// Set the `previewSha256` field (required)
+    pub fn preview_sha256(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetPreviewSha256<St>, S> {
+        self._fields.13 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: invite_link_view_state::State, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S> {
+    /// Set the `replacedByInviteLinkId` field (optional)
+    pub fn replaced_by_invite_link_id(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::OperationId<S>>>,
+    ) -> Self {
+        self._fields.14 = value.into();
+        self
+    }
+    /// Set the `replacedByInviteLinkId` field to an Option value (optional)
+    pub fn maybe_replaced_by_invite_link_id(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> Self {
+        self._fields.14 = value;
+        self
+    }
+}
+
+impl<St: invite_link_view_state::State, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S> {
+    /// Set the `revokedAt` field (optional)
+    pub fn revoked_at(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::CanonicalDatetime>>,
+    ) -> Self {
+        self._fields.15 = value.into();
+        self
+    }
+    /// Set the `revokedAt` field to an Option value (optional)
+    pub fn maybe_revoked_at(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> Self {
+        self._fields.15 = value;
+        self
+    }
+}
+
+impl<St: invite_link_view_state::State, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S> {
+    /// Set the `revokedByDid` field (optional)
+    pub fn revoked_by_did(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    ) -> Self {
+        self._fields.16 = value.into();
+        self
+    }
+    /// Set the `revokedByDid` field to an Option value (optional)
+    pub fn maybe_revoked_by_did(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> Self {
+        self._fields.16 = value;
+        self
+    }
+}
+
+impl<St: invite_link_view_state::State, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S> {
+    /// Set the `revokedSeq` field (optional)
+    pub fn revoked_seq(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.17 = value.into();
+        self
+    }
+    /// Set the `revokedSeq` field to an Option value (optional)
+    pub fn maybe_revoked_seq(mut self, value: Option<i64>) -> Self {
+        self._fields.17 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::Status: invite_link_view_state::IsUnset,
+{
+    /// Set the `status` field (required)
+    pub fn status(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::InviteLinkStatus<S>>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetStatus<St>, S> {
+        self._fields.18 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::UseCount: invite_link_view_state::IsUnset,
+{
+    /// Set the `useCount` field (required)
+    pub fn use_count(
+        mut self,
+        value: impl Into<i64>,
+    ) -> InviteLinkViewBuilder<invite_link_view_state::SetUseCount<St>, S> {
+        self._fields.19 = ::core::option::Option::Some(value.into());
+        InviteLinkViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> InviteLinkViewBuilder<St, S>
+where
+    St: invite_link_view_state::State,
+    St::ConversationId: invite_link_view_state::IsSet,
+    St::CreatedAt: invite_link_view_state::IsSet,
+    St::CreatedByDeviceId: invite_link_view_state::IsSet,
+    St::CreatedByDid: invite_link_view_state::IsSet,
+    St::CreatedSeq: invite_link_view_state::IsSet,
+    St::Generation: invite_link_view_state::IsSet,
+    St::InviteKeyId: invite_link_view_state::IsSet,
+    St::InviteLinkId: invite_link_view_state::IsSet,
+    St::InvitePublicKey: invite_link_view_state::IsSet,
+    St::Mode: invite_link_view_state::IsSet,
+    St::PreviewSha256: invite_link_view_state::IsSet,
+    St::Status: invite_link_view_state::IsSet,
+    St::UseCount: invite_link_view_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> InviteLinkView<S> {
+        InviteLinkView {
+            allowed_dids: self._fields.0,
+            conversation_id: self._fields.1.unwrap(),
+            created_at: self._fields.2.unwrap(),
+            created_by_device_id: self._fields.3.unwrap(),
+            created_by_did: self._fields.4.unwrap(),
+            created_seq: self._fields.5.unwrap(),
+            expires_at: self._fields.6,
+            generation: self._fields.7.unwrap(),
+            invite_key_id: self._fields.8.unwrap(),
+            invite_link_id: self._fields.9.unwrap(),
+            invite_public_key: self._fields.10.unwrap(),
+            max_uses: self._fields.11,
+            mode: self._fields.12.unwrap(),
+            preview_sha256: self._fields.13.unwrap(),
+            replaced_by_invite_link_id: self._fields.14,
+            revoked_at: self._fields.15,
+            revoked_by_did: self._fields.16,
+            revoked_seq: self._fields.17,
+            status: self._fields.18.unwrap(),
+            use_count: self._fields.19.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> InviteLinkView<S> {
+        InviteLinkView {
+            allowed_dids: self._fields.0,
+            conversation_id: self._fields.1.unwrap(),
+            created_at: self._fields.2.unwrap(),
+            created_by_device_id: self._fields.3.unwrap(),
+            created_by_did: self._fields.4.unwrap(),
+            created_seq: self._fields.5.unwrap(),
+            expires_at: self._fields.6,
+            generation: self._fields.7.unwrap(),
+            invite_key_id: self._fields.8.unwrap(),
+            invite_link_id: self._fields.9.unwrap(),
+            invite_public_key: self._fields.10.unwrap(),
+            max_uses: self._fields.11,
+            mode: self._fields.12.unwrap(),
+            preview_sha256: self._fields.13.unwrap(),
+            replaced_by_invite_link_id: self._fields.14,
+            revoked_at: self._fields.15,
+            revoked_by_did: self._fields.16,
+            revoked_seq: self._fields.17,
+            status: self._fields.18.unwrap(),
+            use_count: self._fields.19.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_join_request_approve_body_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod join_request_approve_body_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ActorDeviceId;
+        type ActorDid;
+        type AuthGeneration;
+        type ConversationId;
+        type Decision;
+        type IdempotencyKey;
+        type JoinRequestDigest;
+        type JoinRequestId;
+        type KeyId;
+        type Next;
+        type Prior;
+        type SignatureDomain;
+        type SignedAt;
+        type TransitionId;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ActorDeviceId = Unset;
+        type ActorDid = Unset;
+        type AuthGeneration = Unset;
+        type ConversationId = Unset;
+        type Decision = Unset;
+        type IdempotencyKey = Unset;
+        type JoinRequestDigest = Unset;
+        type JoinRequestId = Unset;
+        type KeyId = Unset;
+        type Next = Unset;
+        type Prior = Unset;
+        type SignatureDomain = Unset;
+        type SignedAt = Unset;
+        type TransitionId = Unset;
+    }
+    ///State transition - sets the `actor_device_id` field to Set
+    pub struct SetActorDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDeviceId<St> {}
+    impl<St: State> State for SetActorDeviceId<St> {
+        type ActorDeviceId = Set<members::actor_device_id>;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `actor_did` field to Set
+    pub struct SetActorDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDid<St> {}
+    impl<St: State> State for SetActorDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = Set<members::actor_did>;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `auth_generation` field to Set
+    pub struct SetAuthGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAuthGeneration<St> {}
+    impl<St: State> State for SetAuthGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = Set<members::auth_generation>;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = Set<members::conversation_id>;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `decision` field to Set
+    pub struct SetDecision<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetDecision<St> {}
+    impl<St: State> State for SetDecision<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = Set<members::decision>;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `idempotency_key` field to Set
+    pub struct SetIdempotencyKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetIdempotencyKey<St> {}
+    impl<St: State> State for SetIdempotencyKey<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = Set<members::idempotency_key>;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `join_request_digest` field to Set
+    pub struct SetJoinRequestDigest<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetJoinRequestDigest<St> {}
+    impl<St: State> State for SetJoinRequestDigest<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = Set<members::join_request_digest>;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `join_request_id` field to Set
+    pub struct SetJoinRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetJoinRequestId<St> {}
+    impl<St: State> State for SetJoinRequestId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = Set<members::join_request_id>;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `key_id` field to Set
+    pub struct SetKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyId<St> {}
+    impl<St: State> State for SetKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = Set<members::key_id>;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `next` field to Set
+    pub struct SetNext<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetNext<St> {}
+    impl<St: State> State for SetNext<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = Set<members::next>;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `prior` field to Set
+    pub struct SetPrior<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetPrior<St> {}
+    impl<St: State> State for SetPrior<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = Set<members::prior>;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signature_domain` field to Set
+    pub struct SetSignatureDomain<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignatureDomain<St> {}
+    impl<St: State> State for SetSignatureDomain<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = Set<members::signature_domain>;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signed_at` field to Set
+    pub struct SetSignedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedAt<St> {}
+    impl<St: State> State for SetSignedAt<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = Set<members::signed_at>;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `transition_id` field to Set
+    pub struct SetTransitionId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetTransitionId<St> {}
+    impl<St: State> State for SetTransitionId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestDigest = St::JoinRequestDigest;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type Next = St::Next;
+        type Prior = St::Prior;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = Set<members::transition_id>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `actor_device_id` field
+        pub struct actor_device_id(());
+        ///Marker type for the `actor_did` field
+        pub struct actor_did(());
+        ///Marker type for the `auth_generation` field
+        pub struct auth_generation(());
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `decision` field
+        pub struct decision(());
+        ///Marker type for the `idempotency_key` field
+        pub struct idempotency_key(());
+        ///Marker type for the `join_request_digest` field
+        pub struct join_request_digest(());
+        ///Marker type for the `join_request_id` field
+        pub struct join_request_id(());
+        ///Marker type for the `key_id` field
+        pub struct key_id(());
+        ///Marker type for the `next` field
+        pub struct next(());
+        ///Marker type for the `prior` field
+        pub struct prior(());
+        ///Marker type for the `signature_domain` field
+        pub struct signature_domain(());
+        ///Marker type for the `signed_at` field
+        pub struct signed_at(());
+        ///Marker type for the `transition_id` field
+        pub struct transition_id(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct JoinRequestApproveBodyBuilder<
+    St: join_request_approve_body_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl JoinRequestApproveBody<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> JoinRequestApproveBodyBuilder<
+        join_request_approve_body_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        JoinRequestApproveBodyBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestApproveBody<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::Empty, S> {
+        JoinRequestApproveBodyBuilder::builder()
+    }
+}
+
+impl
+    JoinRequestApproveBodyBuilder<
+        join_request_approve_body_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    JoinRequestApproveBodyBuilder<join_request_approve_body_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::ActorDeviceId: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `actorDeviceId` field (required)
+    pub fn actor_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetActorDeviceId<St>, S>
+    {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::ActorDid: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `actorDid` field (required)
+    pub fn actor_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetActorDid<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::AuthGeneration: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `authGeneration` field (required)
+    pub fn auth_generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetAuthGeneration<St>, S>
+    {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::ConversationId: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetConversationId<St>, S>
+    {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::Decision: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `decision` field (required)
+    pub fn decision(
+        mut self,
+        value: impl Into<S>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetDecision<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::IdempotencyKey: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `idempotencyKey` field (required)
+    pub fn idempotency_key(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetIdempotencyKey<St>, S>
+    {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::JoinRequestDigest: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `joinRequestDigest` field (required)
+    pub fn join_request_digest(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetJoinRequestDigest<St>, S>
+    {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::JoinRequestId: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `joinRequestId` field (required)
+    pub fn join_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetJoinRequestId<St>, S>
+    {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::KeyId: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `keyId` field (required)
+    pub fn key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetKeyId<St>, S> {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::Next: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `next` field (required)
+    pub fn next(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetNext<St>, S> {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::Prior: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `prior` field (required)
+    pub fn prior(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetPrior<St>, S> {
+        self._fields.10 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::SignatureDomain: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `signatureDomain` field (required)
+    pub fn signature_domain(
+        mut self,
+        value: impl Into<S>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetSignatureDomain<St>, S>
+    {
+        self._fields.11 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::SignedAt: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `signedAt` field (required)
+    pub fn signed_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetSignedAt<St>, S> {
+        self._fields.12 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::TransitionId: join_request_approve_body_state::IsUnset,
+{
+    /// Set the `transitionId` field (required)
+    pub fn transition_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestApproveBodyBuilder<join_request_approve_body_state::SetTransitionId<St>, S>
+    {
+        self._fields.13 = ::core::option::Option::Some(value.into());
+        JoinRequestApproveBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApproveBodyBuilder<St, S>
+where
+    St: join_request_approve_body_state::State,
+    St::ActorDeviceId: join_request_approve_body_state::IsSet,
+    St::ActorDid: join_request_approve_body_state::IsSet,
+    St::AuthGeneration: join_request_approve_body_state::IsSet,
+    St::ConversationId: join_request_approve_body_state::IsSet,
+    St::Decision: join_request_approve_body_state::IsSet,
+    St::IdempotencyKey: join_request_approve_body_state::IsSet,
+    St::JoinRequestDigest: join_request_approve_body_state::IsSet,
+    St::JoinRequestId: join_request_approve_body_state::IsSet,
+    St::KeyId: join_request_approve_body_state::IsSet,
+    St::Next: join_request_approve_body_state::IsSet,
+    St::Prior: join_request_approve_body_state::IsSet,
+    St::SignatureDomain: join_request_approve_body_state::IsSet,
+    St::SignedAt: join_request_approve_body_state::IsSet,
+    St::TransitionId: join_request_approve_body_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> JoinRequestApproveBody<S> {
+        JoinRequestApproveBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            decision: self._fields.4.unwrap(),
+            idempotency_key: self._fields.5.unwrap(),
+            join_request_digest: self._fields.6.unwrap(),
+            join_request_id: self._fields.7.unwrap(),
+            key_id: self._fields.8.unwrap(),
+            next: self._fields.9.unwrap(),
+            prior: self._fields.10.unwrap(),
+            signature_domain: self._fields.11.unwrap(),
+            signed_at: self._fields.12.unwrap(),
+            transition_id: self._fields.13.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> JoinRequestApproveBody<S> {
+        JoinRequestApproveBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            decision: self._fields.4.unwrap(),
+            idempotency_key: self._fields.5.unwrap(),
+            join_request_digest: self._fields.6.unwrap(),
+            join_request_id: self._fields.7.unwrap(),
+            key_id: self._fields.8.unwrap(),
+            next: self._fields.9.unwrap(),
+            prior: self._fields.10.unwrap(),
+            signature_domain: self._fields.11.unwrap(),
+            signed_at: self._fields.12.unwrap(),
+            transition_id: self._fields.13.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_join_request_approved_entry_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod join_request_approved_entry_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type EntryId;
+        type ReceivedAt;
+        type RedemptionRequest;
+        type Seq;
+        type SequencerReceipt;
+        type SignedRequest;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type EntryId = Unset;
+        type ReceivedAt = Unset;
+        type RedemptionRequest = Unset;
+        type Seq = Unset;
+        type SequencerReceipt = Unset;
+        type SignedRequest = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type RedemptionRequest = St::RedemptionRequest;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `entry_id` field to Set
+    pub struct SetEntryId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetEntryId<St> {}
+    impl<St: State> State for SetEntryId<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = Set<members::entry_id>;
+        type ReceivedAt = St::ReceivedAt;
+        type RedemptionRequest = St::RedemptionRequest;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `received_at` field to Set
+    pub struct SetReceivedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetReceivedAt<St> {}
+    impl<St: State> State for SetReceivedAt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = Set<members::received_at>;
+        type RedemptionRequest = St::RedemptionRequest;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `redemption_request` field to Set
+    pub struct SetRedemptionRequest<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRedemptionRequest<St> {}
+    impl<St: State> State for SetRedemptionRequest<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type RedemptionRequest = Set<members::redemption_request>;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `seq` field to Set
+    pub struct SetSeq<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSeq<St> {}
+    impl<St: State> State for SetSeq<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type RedemptionRequest = St::RedemptionRequest;
+        type Seq = Set<members::seq>;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `sequencer_receipt` field to Set
+    pub struct SetSequencerReceipt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerReceipt<St> {}
+    impl<St: State> State for SetSequencerReceipt<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type RedemptionRequest = St::RedemptionRequest;
+        type Seq = St::Seq;
+        type SequencerReceipt = Set<members::sequencer_receipt>;
+        type SignedRequest = St::SignedRequest;
+    }
+    ///State transition - sets the `signed_request` field to Set
+    pub struct SetSignedRequest<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedRequest<St> {}
+    impl<St: State> State for SetSignedRequest<St> {
+        type ConversationId = St::ConversationId;
+        type EntryId = St::EntryId;
+        type ReceivedAt = St::ReceivedAt;
+        type RedemptionRequest = St::RedemptionRequest;
+        type Seq = St::Seq;
+        type SequencerReceipt = St::SequencerReceipt;
+        type SignedRequest = Set<members::signed_request>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `entry_id` field
+        pub struct entry_id(());
+        ///Marker type for the `received_at` field
+        pub struct received_at(());
+        ///Marker type for the `redemption_request` field
+        pub struct redemption_request(());
+        ///Marker type for the `seq` field
+        pub struct seq(());
+        ///Marker type for the `sequencer_receipt` field
+        pub struct sequencer_receipt(());
+        ///Marker type for the `signed_request` field
+        pub struct signed_request(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct JoinRequestApprovedEntryBuilder<
+    St: join_request_approved_entry_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedJoinRequestApprove<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl JoinRequestApprovedEntry<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> JoinRequestApprovedEntryBuilder<
+        join_request_approved_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        JoinRequestApprovedEntryBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestApprovedEntry<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> JoinRequestApprovedEntryBuilder<join_request_approved_entry_state::Empty, S>
+    {
+        JoinRequestApprovedEntryBuilder::builder()
+    }
+}
+
+impl
+    JoinRequestApprovedEntryBuilder<
+        join_request_approved_entry_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    JoinRequestApprovedEntryBuilder<join_request_approved_entry_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::ConversationId: join_request_approved_entry_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestApprovedEntryBuilder<join_request_approved_entry_state::SetConversationId<St>, S>
+    {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::EntryId: join_request_approved_entry_state::IsUnset,
+{
+    /// Set the `entryId` field (required)
+    pub fn entry_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestApprovedEntryBuilder<join_request_approved_entry_state::SetEntryId<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::ReceivedAt: join_request_approved_entry_state::IsUnset,
+{
+    /// Set the `receivedAt` field (required)
+    pub fn received_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> JoinRequestApprovedEntryBuilder<join_request_approved_entry_state::SetReceivedAt<St>, S>
+    {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: join_request_approved_entry_state::State, S: jacquard_common::BosStr>
+    JoinRequestApprovedEntryBuilder<St, S>
+{
+    /// Set the `recovery` field (optional)
+    pub fn recovery(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>>,
+    ) -> Self {
+        self._fields.3 = value.into();
+        self
+    }
+    /// Set the `recovery` field to an Option value (optional)
+    pub fn maybe_recovery(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>,
+    ) -> Self {
+        self._fields.3 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::RedemptionRequest: join_request_approved_entry_state::IsUnset,
+{
+    /// Set the `redemptionRequest` field (required)
+    pub fn redemption_request(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
+    ) -> JoinRequestApprovedEntryBuilder<
+        join_request_approved_entry_state::SetRedemptionRequest<St>,
+        S,
+    > {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::Seq: join_request_approved_entry_state::IsUnset,
+{
+    /// Set the `seq` field (required)
+    pub fn seq(
+        mut self,
+        value: impl Into<i64>,
+    ) -> JoinRequestApprovedEntryBuilder<join_request_approved_entry_state::SetSeq<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::SequencerReceipt: join_request_approved_entry_state::IsUnset,
+{
+    /// Set the `sequencerReceipt` field (required)
+    pub fn sequencer_receipt(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+    ) -> JoinRequestApprovedEntryBuilder<
+        join_request_approved_entry_state::SetSequencerReceipt<St>,
+        S,
+    > {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::SignedRequest: join_request_approved_entry_state::IsUnset,
+{
+    /// Set the `signedRequest` field (required)
+    pub fn signed_request(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SignedJoinRequestApprove<S>>,
+    ) -> JoinRequestApprovedEntryBuilder<join_request_approved_entry_state::SetSignedRequest<St>, S>
+    {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        JoinRequestApprovedEntryBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestApprovedEntryBuilder<St, S>
+where
+    St: join_request_approved_entry_state::State,
+    St::ConversationId: join_request_approved_entry_state::IsSet,
+    St::EntryId: join_request_approved_entry_state::IsSet,
+    St::ReceivedAt: join_request_approved_entry_state::IsSet,
+    St::RedemptionRequest: join_request_approved_entry_state::IsSet,
+    St::Seq: join_request_approved_entry_state::IsSet,
+    St::SequencerReceipt: join_request_approved_entry_state::IsSet,
+    St::SignedRequest: join_request_approved_entry_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> JoinRequestApprovedEntry<S> {
+        JoinRequestApprovedEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            received_at: self._fields.2.unwrap(),
+            recovery: self._fields.3,
+            redemption_request: self._fields.4.unwrap(),
+            seq: self._fields.5.unwrap(),
+            sequencer_receipt: self._fields.6.unwrap(),
+            signed_request: self._fields.7.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> JoinRequestApprovedEntry<S> {
+        JoinRequestApprovedEntry {
+            conversation_id: self._fields.0.unwrap(),
+            entry_id: self._fields.1.unwrap(),
+            received_at: self._fields.2.unwrap(),
+            recovery: self._fields.3,
+            redemption_request: self._fields.4.unwrap(),
+            seq: self._fields.5.unwrap(),
+            sequencer_receipt: self._fields.6.unwrap(),
+            signed_request: self._fields.7.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_join_request_event_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod join_request_event_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type InviteLinkId;
+        type JoinRequestId;
+        type Kind;
+        type RequesterDid;
+        type SequencerDid;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type InviteLinkId = Unset;
+        type JoinRequestId = Unset;
+        type Kind = Unset;
+        type RequesterDid = Unset;
+        type SequencerDid = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type Kind = St::Kind;
+        type RequesterDid = St::RequesterDid;
+        type SequencerDid = St::SequencerDid;
+    }
+    ///State transition - sets the `invite_link_id` field to Set
+    pub struct SetInviteLinkId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteLinkId<St> {}
+    impl<St: State> State for SetInviteLinkId<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = Set<members::invite_link_id>;
+        type JoinRequestId = St::JoinRequestId;
+        type Kind = St::Kind;
+        type RequesterDid = St::RequesterDid;
+        type SequencerDid = St::SequencerDid;
+    }
+    ///State transition - sets the `join_request_id` field to Set
+    pub struct SetJoinRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetJoinRequestId<St> {}
+    impl<St: State> State for SetJoinRequestId<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = Set<members::join_request_id>;
+        type Kind = St::Kind;
+        type RequesterDid = St::RequesterDid;
+        type SequencerDid = St::SequencerDid;
+    }
+    ///State transition - sets the `kind` field to Set
+    pub struct SetKind<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKind<St> {}
+    impl<St: State> State for SetKind<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type Kind = Set<members::kind>;
+        type RequesterDid = St::RequesterDid;
+        type SequencerDid = St::SequencerDid;
+    }
+    ///State transition - sets the `requester_did` field to Set
+    pub struct SetRequesterDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRequesterDid<St> {}
+    impl<St: State> State for SetRequesterDid<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type Kind = St::Kind;
+        type RequesterDid = Set<members::requester_did>;
+        type SequencerDid = St::SequencerDid;
+    }
+    ///State transition - sets the `sequencer_did` field to Set
+    pub struct SetSequencerDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerDid<St> {}
+    impl<St: State> State for SetSequencerDid<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type Kind = St::Kind;
+        type RequesterDid = St::RequesterDid;
+        type SequencerDid = Set<members::sequencer_did>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `invite_link_id` field
+        pub struct invite_link_id(());
+        ///Marker type for the `join_request_id` field
+        pub struct join_request_id(());
+        ///Marker type for the `kind` field
+        pub struct kind(());
+        ///Marker type for the `requester_did` field
+        pub struct requester_did(());
+        ///Marker type for the `sequencer_did` field
+        pub struct sequencer_did(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct JoinRequestEventBuilder<
+    St: join_request_event_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::JoinRequestEventKind<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl JoinRequestEvent<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new(
+    ) -> JoinRequestEventBuilder<join_request_event_state::Empty, jacquard_common::DefaultStr> {
+        JoinRequestEventBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestEvent<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> JoinRequestEventBuilder<join_request_event_state::Empty, S> {
+        JoinRequestEventBuilder::builder()
+    }
+}
+
+impl JoinRequestEventBuilder<join_request_event_state::Empty, jacquard_common::DefaultStr> {
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestEventBuilder<join_request_event_state::Empty, S> {
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestEventBuilder<St, S>
+where
+    St: join_request_event_state::State,
+    St::ConversationId: join_request_event_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestEventBuilder<join_request_event_state::SetConversationId<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestEventBuilder<St, S>
+where
+    St: join_request_event_state::State,
+    St::InviteLinkId: join_request_event_state::IsUnset,
+{
+    /// Set the `inviteLinkId` field (required)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestEventBuilder<join_request_event_state::SetInviteLinkId<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestEventBuilder<St, S>
+where
+    St: join_request_event_state::State,
+    St::JoinRequestId: join_request_event_state::IsUnset,
+{
+    /// Set the `joinRequestId` field (required)
+    pub fn join_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestEventBuilder<join_request_event_state::SetJoinRequestId<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestEventBuilder<St, S>
+where
+    St: join_request_event_state::State,
+    St::Kind: join_request_event_state::IsUnset,
+{
+    /// Set the `kind` field (required)
+    pub fn kind(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::JoinRequestEventKind<S>>,
+    ) -> JoinRequestEventBuilder<join_request_event_state::SetKind<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestEventBuilder<St, S>
+where
+    St: join_request_event_state::State,
+    St::RequesterDid: join_request_event_state::IsUnset,
+{
+    /// Set the `requesterDid` field (required)
+    pub fn requester_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> JoinRequestEventBuilder<join_request_event_state::SetRequesterDid<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestEventBuilder<St, S>
+where
+    St: join_request_event_state::State,
+    St::SequencerDid: join_request_event_state::IsUnset,
+{
+    /// Set the `sequencerDid` field (required)
+    pub fn sequencer_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> JoinRequestEventBuilder<join_request_event_state::SetSequencerDid<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        JoinRequestEventBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestEventBuilder<St, S>
+where
+    St: join_request_event_state::State,
+    St::ConversationId: join_request_event_state::IsSet,
+    St::InviteLinkId: join_request_event_state::IsSet,
+    St::JoinRequestId: join_request_event_state::IsSet,
+    St::Kind: join_request_event_state::IsSet,
+    St::RequesterDid: join_request_event_state::IsSet,
+    St::SequencerDid: join_request_event_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> JoinRequestEvent<S> {
+        JoinRequestEvent {
+            conversation_id: self._fields.0.unwrap(),
+            invite_link_id: self._fields.1.unwrap(),
+            join_request_id: self._fields.2.unwrap(),
+            kind: self._fields.3.unwrap(),
+            requester_did: self._fields.4.unwrap(),
+            sequencer_did: self._fields.5.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> JoinRequestEvent<S> {
+        JoinRequestEvent {
+            conversation_id: self._fields.0.unwrap(),
+            invite_link_id: self._fields.1.unwrap(),
+            join_request_id: self._fields.2.unwrap(),
+            kind: self._fields.3.unwrap(),
+            requester_did: self._fields.4.unwrap(),
+            sequencer_did: self._fields.5.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_join_request_reject_body_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod join_request_reject_body_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ActorDeviceId;
+        type ActorDid;
+        type AuthGeneration;
+        type ConversationId;
+        type Decision;
+        type IdempotencyKey;
+        type JoinRequestId;
+        type KeyId;
+        type SignatureDomain;
+        type SignedAt;
+        type TransitionId;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ActorDeviceId = Unset;
+        type ActorDid = Unset;
+        type AuthGeneration = Unset;
+        type ConversationId = Unset;
+        type Decision = Unset;
+        type IdempotencyKey = Unset;
+        type JoinRequestId = Unset;
+        type KeyId = Unset;
+        type SignatureDomain = Unset;
+        type SignedAt = Unset;
+        type TransitionId = Unset;
+    }
+    ///State transition - sets the `actor_device_id` field to Set
+    pub struct SetActorDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDeviceId<St> {}
+    impl<St: State> State for SetActorDeviceId<St> {
+        type ActorDeviceId = Set<members::actor_device_id>;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `actor_did` field to Set
+    pub struct SetActorDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDid<St> {}
+    impl<St: State> State for SetActorDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = Set<members::actor_did>;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `auth_generation` field to Set
+    pub struct SetAuthGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAuthGeneration<St> {}
+    impl<St: State> State for SetAuthGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = Set<members::auth_generation>;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = Set<members::conversation_id>;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `decision` field to Set
+    pub struct SetDecision<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetDecision<St> {}
+    impl<St: State> State for SetDecision<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = Set<members::decision>;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `idempotency_key` field to Set
+    pub struct SetIdempotencyKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetIdempotencyKey<St> {}
+    impl<St: State> State for SetIdempotencyKey<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = Set<members::idempotency_key>;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `join_request_id` field to Set
+    pub struct SetJoinRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetJoinRequestId<St> {}
+    impl<St: State> State for SetJoinRequestId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = Set<members::join_request_id>;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `key_id` field to Set
+    pub struct SetKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyId<St> {}
+    impl<St: State> State for SetKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = Set<members::key_id>;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signature_domain` field to Set
+    pub struct SetSignatureDomain<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignatureDomain<St> {}
+    impl<St: State> State for SetSignatureDomain<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = Set<members::signature_domain>;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signed_at` field to Set
+    pub struct SetSignedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedAt<St> {}
+    impl<St: State> State for SetSignedAt<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = Set<members::signed_at>;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `transition_id` field to Set
+    pub struct SetTransitionId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetTransitionId<St> {}
+    impl<St: State> State for SetTransitionId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Decision = St::Decision;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = Set<members::transition_id>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `actor_device_id` field
+        pub struct actor_device_id(());
+        ///Marker type for the `actor_did` field
+        pub struct actor_did(());
+        ///Marker type for the `auth_generation` field
+        pub struct auth_generation(());
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `decision` field
+        pub struct decision(());
+        ///Marker type for the `idempotency_key` field
+        pub struct idempotency_key(());
+        ///Marker type for the `join_request_id` field
+        pub struct join_request_id(());
+        ///Marker type for the `key_id` field
+        pub struct key_id(());
+        ///Marker type for the `signature_domain` field
+        pub struct signature_domain(());
+        ///Marker type for the `signed_at` field
+        pub struct signed_at(());
+        ///Marker type for the `transition_id` field
+        pub struct transition_id(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct JoinRequestRejectBodyBuilder<
+    St: join_request_reject_body_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl JoinRequestRejectBody<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> JoinRequestRejectBodyBuilder<
+        join_request_reject_body_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        JoinRequestRejectBodyBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestRejectBody<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::Empty, S> {
+        JoinRequestRejectBodyBuilder::builder()
+    }
+}
+
+impl
+    JoinRequestRejectBodyBuilder<join_request_reject_body_state::Empty, jacquard_common::DefaultStr>
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    JoinRequestRejectBodyBuilder<join_request_reject_body_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::ActorDeviceId: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `actorDeviceId` field (required)
+    pub fn actor_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetActorDeviceId<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::ActorDid: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `actorDid` field (required)
+    pub fn actor_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetActorDid<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::AuthGeneration: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `authGeneration` field (required)
+    pub fn auth_generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetAuthGeneration<St>, S>
+    {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::ConversationId: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetConversationId<St>, S>
+    {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::Decision: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `decision` field (required)
+    pub fn decision(
+        mut self,
+        value: impl Into<S>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetDecision<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::IdempotencyKey: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `idempotencyKey` field (required)
+    pub fn idempotency_key(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetIdempotencyKey<St>, S>
+    {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::JoinRequestId: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `joinRequestId` field (required)
+    pub fn join_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetJoinRequestId<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::KeyId: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `keyId` field (required)
+    pub fn key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetKeyId<St>, S> {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::SignatureDomain: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `signatureDomain` field (required)
+    pub fn signature_domain(
+        mut self,
+        value: impl Into<S>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetSignatureDomain<St>, S>
+    {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::SignedAt: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `signedAt` field (required)
+    pub fn signed_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetSignedAt<St>, S> {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::TransitionId: join_request_reject_body_state::IsUnset,
+{
+    /// Set the `transitionId` field (required)
+    pub fn transition_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestRejectBodyBuilder<join_request_reject_body_state::SetTransitionId<St>, S> {
+        self._fields.10 = ::core::option::Option::Some(value.into());
+        JoinRequestRejectBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestRejectBodyBuilder<St, S>
+where
+    St: join_request_reject_body_state::State,
+    St::ActorDeviceId: join_request_reject_body_state::IsSet,
+    St::ActorDid: join_request_reject_body_state::IsSet,
+    St::AuthGeneration: join_request_reject_body_state::IsSet,
+    St::ConversationId: join_request_reject_body_state::IsSet,
+    St::Decision: join_request_reject_body_state::IsSet,
+    St::IdempotencyKey: join_request_reject_body_state::IsSet,
+    St::JoinRequestId: join_request_reject_body_state::IsSet,
+    St::KeyId: join_request_reject_body_state::IsSet,
+    St::SignatureDomain: join_request_reject_body_state::IsSet,
+    St::SignedAt: join_request_reject_body_state::IsSet,
+    St::TransitionId: join_request_reject_body_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> JoinRequestRejectBody<S> {
+        JoinRequestRejectBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            decision: self._fields.4.unwrap(),
+            idempotency_key: self._fields.5.unwrap(),
+            join_request_id: self._fields.6.unwrap(),
+            key_id: self._fields.7.unwrap(),
+            signature_domain: self._fields.8.unwrap(),
+            signed_at: self._fields.9.unwrap(),
+            transition_id: self._fields.10.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> JoinRequestRejectBody<S> {
+        JoinRequestRejectBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            decision: self._fields.4.unwrap(),
+            idempotency_key: self._fields.5.unwrap(),
+            join_request_id: self._fields.6.unwrap(),
+            key_id: self._fields.7.unwrap(),
+            signature_domain: self._fields.8.unwrap(),
+            signed_at: self._fields.9.unwrap(),
+            transition_id: self._fields.10.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_join_request_view_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod join_request_view_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type ExpiresAt;
+        type InviteLinkId;
+        type JoinRequestId;
+        type KeyPackageRef;
+        type RecoveryRequestId;
+        type RedemptionDigest;
+        type RequestedAt;
+        type RequesterDeviceId;
+        type RequesterDid;
+        type SignedRedemption;
+        type Status;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type ExpiresAt = Unset;
+        type InviteLinkId = Unset;
+        type JoinRequestId = Unset;
+        type KeyPackageRef = Unset;
+        type RecoveryRequestId = Unset;
+        type RedemptionDigest = Unset;
+        type RequestedAt = Unset;
+        type RequesterDeviceId = Unset;
+        type RequesterDid = Unset;
+        type SignedRedemption = Unset;
+        type Status = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `expires_at` field to Set
+    pub struct SetExpiresAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetExpiresAt<St> {}
+    impl<St: State> State for SetExpiresAt<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = Set<members::expires_at>;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `invite_link_id` field to Set
+    pub struct SetInviteLinkId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteLinkId<St> {}
+    impl<St: State> State for SetInviteLinkId<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = Set<members::invite_link_id>;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `join_request_id` field to Set
+    pub struct SetJoinRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetJoinRequestId<St> {}
+    impl<St: State> State for SetJoinRequestId<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = Set<members::join_request_id>;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `key_package_ref` field to Set
+    pub struct SetKeyPackageRef<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyPackageRef<St> {}
+    impl<St: State> State for SetKeyPackageRef<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = Set<members::key_package_ref>;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `recovery_request_id` field to Set
+    pub struct SetRecoveryRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRecoveryRequestId<St> {}
+    impl<St: State> State for SetRecoveryRequestId<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = Set<members::recovery_request_id>;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `redemption_digest` field to Set
+    pub struct SetRedemptionDigest<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRedemptionDigest<St> {}
+    impl<St: State> State for SetRedemptionDigest<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = Set<members::redemption_digest>;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `requested_at` field to Set
+    pub struct SetRequestedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRequestedAt<St> {}
+    impl<St: State> State for SetRequestedAt<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = Set<members::requested_at>;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `requester_device_id` field to Set
+    pub struct SetRequesterDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRequesterDeviceId<St> {}
+    impl<St: State> State for SetRequesterDeviceId<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = Set<members::requester_device_id>;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `requester_did` field to Set
+    pub struct SetRequesterDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRequesterDid<St> {}
+    impl<St: State> State for SetRequesterDid<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = Set<members::requester_did>;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `signed_redemption` field to Set
+    pub struct SetSignedRedemption<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedRedemption<St> {}
+    impl<St: State> State for SetSignedRedemption<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = Set<members::signed_redemption>;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `status` field to Set
+    pub struct SetStatus<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetStatus<St> {}
+    impl<St: State> State for SetStatus<St> {
+        type ConversationId = St::ConversationId;
+        type ExpiresAt = St::ExpiresAt;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyPackageRef = St::KeyPackageRef;
+        type RecoveryRequestId = St::RecoveryRequestId;
+        type RedemptionDigest = St::RedemptionDigest;
+        type RequestedAt = St::RequestedAt;
+        type RequesterDeviceId = St::RequesterDeviceId;
+        type RequesterDid = St::RequesterDid;
+        type SignedRedemption = St::SignedRedemption;
+        type Status = Set<members::status>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `expires_at` field
+        pub struct expires_at(());
+        ///Marker type for the `invite_link_id` field
+        pub struct invite_link_id(());
+        ///Marker type for the `join_request_id` field
+        pub struct join_request_id(());
+        ///Marker type for the `key_package_ref` field
+        pub struct key_package_ref(());
+        ///Marker type for the `recovery_request_id` field
+        pub struct recovery_request_id(());
+        ///Marker type for the `redemption_digest` field
+        pub struct redemption_digest(());
+        ///Marker type for the `requested_at` field
+        pub struct requested_at(());
+        ///Marker type for the `requester_device_id` field
+        pub struct requester_device_id(());
+        ///Marker type for the `requester_did` field
+        pub struct requester_did(());
+        ///Marker type for the `signed_redemption` field
+        pub struct signed_redemption(());
+        ///Marker type for the `status` field
+        pub struct status(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct JoinRequestViewBuilder<
+    St: join_request_view_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::JoinRequestStatus<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl JoinRequestView<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new(
+    ) -> JoinRequestViewBuilder<join_request_view_state::Empty, jacquard_common::DefaultStr> {
+        JoinRequestViewBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestView<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> JoinRequestViewBuilder<join_request_view_state::Empty, S> {
+        JoinRequestViewBuilder::builder()
+    }
+}
+
+impl JoinRequestViewBuilder<join_request_view_state::Empty, jacquard_common::DefaultStr> {
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestViewBuilder<join_request_view_state::Empty, S> {
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::ConversationId: join_request_view_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetConversationId<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::ExpiresAt: join_request_view_state::IsUnset,
+{
+    /// Set the `expiresAt` field (required)
+    pub fn expires_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetExpiresAt<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::InviteLinkId: join_request_view_state::IsUnset,
+{
+    /// Set the `inviteLinkId` field (required)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetInviteLinkId<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::JoinRequestId: join_request_view_state::IsUnset,
+{
+    /// Set the `joinRequestId` field (required)
+    pub fn join_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetJoinRequestId<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::KeyPackageRef: join_request_view_state::IsUnset,
+{
+    /// Set the `keyPackageRef` field (required)
+    pub fn key_package_ref(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetKeyPackageRef<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::RecoveryRequestId: join_request_view_state::IsUnset,
+{
+    /// Set the `recoveryRequestId` field (required)
+    pub fn recovery_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetRecoveryRequestId<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::RedemptionDigest: join_request_view_state::IsUnset,
+{
+    /// Set the `redemptionDigest` field (required)
+    pub fn redemption_digest(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetRedemptionDigest<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::RequestedAt: join_request_view_state::IsUnset,
+{
+    /// Set the `requestedAt` field (required)
+    pub fn requested_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetRequestedAt<St>, S> {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::RequesterDeviceId: join_request_view_state::IsUnset,
+{
+    /// Set the `requesterDeviceId` field (required)
+    pub fn requester_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetRequesterDeviceId<St>, S> {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::RequesterDid: join_request_view_state::IsUnset,
+{
+    /// Set the `requesterDid` field (required)
+    pub fn requester_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetRequesterDid<St>, S> {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: join_request_view_state::State, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S> {
+    /// Set the `resolvedAt` field (optional)
+    pub fn resolved_at(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::CanonicalDatetime>>,
+    ) -> Self {
+        self._fields.10 = value.into();
+        self
+    }
+    /// Set the `resolvedAt` field to an Option value (optional)
+    pub fn maybe_resolved_at(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> Self {
+        self._fields.10 = value;
+        self
+    }
+}
+
+impl<St: join_request_view_state::State, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S> {
+    /// Set the `resolvedByDid` field (optional)
+    pub fn resolved_by_did(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    ) -> Self {
+        self._fields.11 = value.into();
+        self
+    }
+    /// Set the `resolvedByDid` field to an Option value (optional)
+    pub fn maybe_resolved_by_did(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> Self {
+        self._fields.11 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::SignedRedemption: join_request_view_state::IsUnset,
+{
+    /// Set the `signedRedemption` field (required)
+    pub fn signed_redemption(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetSignedRedemption<St>, S> {
+        self._fields.12 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::Status: join_request_view_state::IsUnset,
+{
+    /// Set the `status` field (required)
+    pub fn status(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::JoinRequestStatus<S>>,
+    ) -> JoinRequestViewBuilder<join_request_view_state::SetStatus<St>, S> {
+        self._fields.13 = ::core::option::Option::Some(value.into());
+        JoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestViewBuilder<St, S>
+where
+    St: join_request_view_state::State,
+    St::ConversationId: join_request_view_state::IsSet,
+    St::ExpiresAt: join_request_view_state::IsSet,
+    St::InviteLinkId: join_request_view_state::IsSet,
+    St::JoinRequestId: join_request_view_state::IsSet,
+    St::KeyPackageRef: join_request_view_state::IsSet,
+    St::RecoveryRequestId: join_request_view_state::IsSet,
+    St::RedemptionDigest: join_request_view_state::IsSet,
+    St::RequestedAt: join_request_view_state::IsSet,
+    St::RequesterDeviceId: join_request_view_state::IsSet,
+    St::RequesterDid: join_request_view_state::IsSet,
+    St::SignedRedemption: join_request_view_state::IsSet,
+    St::Status: join_request_view_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> JoinRequestView<S> {
+        JoinRequestView {
+            conversation_id: self._fields.0.unwrap(),
+            expires_at: self._fields.1.unwrap(),
+            invite_link_id: self._fields.2.unwrap(),
+            join_request_id: self._fields.3.unwrap(),
+            key_package_ref: self._fields.4.unwrap(),
+            recovery_request_id: self._fields.5.unwrap(),
+            redemption_digest: self._fields.6.unwrap(),
+            requested_at: self._fields.7.unwrap(),
+            requester_device_id: self._fields.8.unwrap(),
+            requester_did: self._fields.9.unwrap(),
+            resolved_at: self._fields.10,
+            resolved_by_did: self._fields.11,
+            signed_redemption: self._fields.12.unwrap(),
+            status: self._fields.13.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> JoinRequestView<S> {
+        JoinRequestView {
+            conversation_id: self._fields.0.unwrap(),
+            expires_at: self._fields.1.unwrap(),
+            invite_link_id: self._fields.2.unwrap(),
+            join_request_id: self._fields.3.unwrap(),
+            key_package_ref: self._fields.4.unwrap(),
+            recovery_request_id: self._fields.5.unwrap(),
+            redemption_digest: self._fields.6.unwrap(),
+            requested_at: self._fields.7.unwrap(),
+            requester_device_id: self._fields.8.unwrap(),
+            requester_did: self._fields.9.unwrap(),
+            resolved_at: self._fields.10,
+            resolved_by_did: self._fields.11,
+            signed_redemption: self._fields.12.unwrap(),
+            status: self._fields.13.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_join_request_withdraw_body_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod join_request_withdraw_body_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ActorDeviceId;
+        type ActorDid;
+        type AuthGeneration;
+        type ConversationId;
+        type IdempotencyKey;
+        type JoinRequestId;
+        type KeyId;
+        type SequencerDid;
+        type SignatureDomain;
+        type SignedAt;
+        type TransitionId;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ActorDeviceId = Unset;
+        type ActorDid = Unset;
+        type AuthGeneration = Unset;
+        type ConversationId = Unset;
+        type IdempotencyKey = Unset;
+        type JoinRequestId = Unset;
+        type KeyId = Unset;
+        type SequencerDid = Unset;
+        type SignatureDomain = Unset;
+        type SignedAt = Unset;
+        type TransitionId = Unset;
+    }
+    ///State transition - sets the `actor_device_id` field to Set
+    pub struct SetActorDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDeviceId<St> {}
+    impl<St: State> State for SetActorDeviceId<St> {
+        type ActorDeviceId = Set<members::actor_device_id>;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `actor_did` field to Set
+    pub struct SetActorDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDid<St> {}
+    impl<St: State> State for SetActorDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = Set<members::actor_did>;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `auth_generation` field to Set
+    pub struct SetAuthGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAuthGeneration<St> {}
+    impl<St: State> State for SetAuthGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = Set<members::auth_generation>;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = Set<members::conversation_id>;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `idempotency_key` field to Set
+    pub struct SetIdempotencyKey<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetIdempotencyKey<St> {}
+    impl<St: State> State for SetIdempotencyKey<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = Set<members::idempotency_key>;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `join_request_id` field to Set
+    pub struct SetJoinRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetJoinRequestId<St> {}
+    impl<St: State> State for SetJoinRequestId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = Set<members::join_request_id>;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `key_id` field to Set
+    pub struct SetKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyId<St> {}
+    impl<St: State> State for SetKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = Set<members::key_id>;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `sequencer_did` field to Set
+    pub struct SetSequencerDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerDid<St> {}
+    impl<St: State> State for SetSequencerDid<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = Set<members::sequencer_did>;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signature_domain` field to Set
+    pub struct SetSignatureDomain<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignatureDomain<St> {}
+    impl<St: State> State for SetSignatureDomain<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = Set<members::signature_domain>;
+        type SignedAt = St::SignedAt;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `signed_at` field to Set
+    pub struct SetSignedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedAt<St> {}
+    impl<St: State> State for SetSignedAt<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = Set<members::signed_at>;
+        type TransitionId = St::TransitionId;
+    }
+    ///State transition - sets the `transition_id` field to Set
+    pub struct SetTransitionId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetTransitionId<St> {}
+    impl<St: State> State for SetTransitionId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type ActorDid = St::ActorDid;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type IdempotencyKey = St::IdempotencyKey;
+        type JoinRequestId = St::JoinRequestId;
+        type KeyId = St::KeyId;
+        type SequencerDid = St::SequencerDid;
+        type SignatureDomain = St::SignatureDomain;
+        type SignedAt = St::SignedAt;
+        type TransitionId = Set<members::transition_id>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `actor_device_id` field
+        pub struct actor_device_id(());
+        ///Marker type for the `actor_did` field
+        pub struct actor_did(());
+        ///Marker type for the `auth_generation` field
+        pub struct auth_generation(());
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `idempotency_key` field
+        pub struct idempotency_key(());
+        ///Marker type for the `join_request_id` field
+        pub struct join_request_id(());
+        ///Marker type for the `key_id` field
+        pub struct key_id(());
+        ///Marker type for the `sequencer_did` field
+        pub struct sequencer_did(());
+        ///Marker type for the `signature_domain` field
+        pub struct signature_domain(());
+        ///Marker type for the `signed_at` field
+        pub struct signed_at(());
+        ///Marker type for the `transition_id` field
+        pub struct transition_id(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct JoinRequestWithdrawBodyBuilder<
+    St: join_request_withdraw_body_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<S>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl JoinRequestWithdrawBody<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> JoinRequestWithdrawBodyBuilder<
+        join_request_withdraw_body_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        JoinRequestWithdrawBodyBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> JoinRequestWithdrawBody<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::Empty, S> {
+        JoinRequestWithdrawBodyBuilder::builder()
+    }
+}
+
+impl
+    JoinRequestWithdrawBodyBuilder<
+        join_request_withdraw_body_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::ActorDeviceId: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `actorDeviceId` field (required)
+    pub fn actor_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetActorDeviceId<St>, S>
+    {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::ActorDid: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `actorDid` field (required)
+    pub fn actor_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetActorDid<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::AuthGeneration: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `authGeneration` field (required)
+    pub fn auth_generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetAuthGeneration<St>, S>
+    {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::ConversationId: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetConversationId<St>, S>
+    {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::IdempotencyKey: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `idempotencyKey` field (required)
+    pub fn idempotency_key(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetIdempotencyKey<St>, S>
+    {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::JoinRequestId: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `joinRequestId` field (required)
+    pub fn join_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetJoinRequestId<St>, S>
+    {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::KeyId: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `keyId` field (required)
+    pub fn key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetKeyId<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::SequencerDid: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `sequencerDid` field (required)
+    pub fn sequencer_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetSequencerDid<St>, S>
+    {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::SignatureDomain: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `signatureDomain` field (required)
+    pub fn signature_domain(
+        mut self,
+        value: impl Into<S>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetSignatureDomain<St>, S>
+    {
+        self._fields.8 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::SignedAt: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `signedAt` field (required)
+    pub fn signed_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetSignedAt<St>, S> {
+        self._fields.9 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::TransitionId: join_request_withdraw_body_state::IsUnset,
+{
+    /// Set the `transitionId` field (required)
+    pub fn transition_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> JoinRequestWithdrawBodyBuilder<join_request_withdraw_body_state::SetTransitionId<St>, S>
+    {
+        self._fields.10 = ::core::option::Option::Some(value.into());
+        JoinRequestWithdrawBodyBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> JoinRequestWithdrawBodyBuilder<St, S>
+where
+    St: join_request_withdraw_body_state::State,
+    St::ActorDeviceId: join_request_withdraw_body_state::IsSet,
+    St::ActorDid: join_request_withdraw_body_state::IsSet,
+    St::AuthGeneration: join_request_withdraw_body_state::IsSet,
+    St::ConversationId: join_request_withdraw_body_state::IsSet,
+    St::IdempotencyKey: join_request_withdraw_body_state::IsSet,
+    St::JoinRequestId: join_request_withdraw_body_state::IsSet,
+    St::KeyId: join_request_withdraw_body_state::IsSet,
+    St::SequencerDid: join_request_withdraw_body_state::IsSet,
+    St::SignatureDomain: join_request_withdraw_body_state::IsSet,
+    St::SignedAt: join_request_withdraw_body_state::IsSet,
+    St::TransitionId: join_request_withdraw_body_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> JoinRequestWithdrawBody<S> {
+        JoinRequestWithdrawBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            idempotency_key: self._fields.4.unwrap(),
+            join_request_id: self._fields.5.unwrap(),
+            key_id: self._fields.6.unwrap(),
+            sequencer_did: self._fields.7.unwrap(),
+            signature_domain: self._fields.8.unwrap(),
+            signed_at: self._fields.9.unwrap(),
+            transition_id: self._fields.10.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> JoinRequestWithdrawBody<S> {
+        JoinRequestWithdrawBody {
+            actor_device_id: self._fields.0.unwrap(),
+            actor_did: self._fields.1.unwrap(),
+            auth_generation: self._fields.2.unwrap(),
+            conversation_id: self._fields.3.unwrap(),
+            idempotency_key: self._fields.4.unwrap(),
+            join_request_id: self._fields.5.unwrap(),
+            key_id: self._fields.6.unwrap(),
+            sequencer_did: self._fields.7.unwrap(),
+            signature_domain: self._fields.8.unwrap(),
+            signed_at: self._fields.9.unwrap(),
+            transition_id: self._fields.10.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
 fn deserialize_key_package_artifact_extra_data<'de, S, D>(
     deserializer: D,
 ) -> Result<
@@ -88152,8 +103015,11 @@ pub struct LeafRecoveryViewBuilder<
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
         core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
+        core::option::Option<i64>,
         core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::LeafRecoveryKind<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
@@ -88187,7 +103053,7 @@ impl LeafRecoveryViewBuilder<leaf_recovery_view_state::Empty, jacquard_common::D
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -88200,7 +103066,7 @@ impl<S: jacquard_common::BosStr> LeafRecoveryViewBuilder<leaf_recovery_view_stat
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -88226,6 +103092,21 @@ where
     }
 }
 
+impl<St: leaf_recovery_view_state::State, S: jacquard_common::BosStr>
+    LeafRecoveryViewBuilder<St, S>
+{
+    /// Set the `boundGeneration` field (optional)
+    pub fn bound_generation(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.1 = value.into();
+        self
+    }
+    /// Set the `boundGeneration` field to an Option value (optional)
+    pub fn maybe_bound_generation(mut self, value: Option<i64>) -> Self {
+        self._fields.1 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> LeafRecoveryViewBuilder<St, S>
 where
     St: leaf_recovery_view_state::State,
@@ -88236,7 +103117,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetConversationId<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88255,12 +103136,54 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetExpiresAt<St>, S> {
-        self._fields.2 = ::core::option::Option::Some(value.into());
+        self._fields.3 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: leaf_recovery_view_state::State, S: jacquard_common::BosStr>
+    LeafRecoveryViewBuilder<St, S>
+{
+    /// Set the `inviteLinkId` field (optional)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::OperationId<S>>>,
+    ) -> Self {
+        self._fields.4 = value.into();
+        self
+    }
+    /// Set the `inviteLinkId` field to an Option value (optional)
+    pub fn maybe_invite_link_id(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> Self {
+        self._fields.4 = value;
+        self
+    }
+}
+
+impl<St: leaf_recovery_view_state::State, S: jacquard_common::BosStr>
+    LeafRecoveryViewBuilder<St, S>
+{
+    /// Set the `joinRequestId` field (optional)
+    pub fn join_request_id(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::OperationId<S>>>,
+    ) -> Self {
+        self._fields.5 = value.into();
+        self
+    }
+    /// Set the `joinRequestId` field to an Option value (optional)
+    pub fn maybe_join_request_id(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> Self {
+        self._fields.5 = value;
+        self
     }
 }
 
@@ -88274,7 +103197,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::LeafRecoveryKind<S>>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetRecoveryKind<St>, S> {
-        self._fields.3 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88293,7 +103216,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetRecoveryRequestId<St>, S> {
-        self._fields.4 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88312,7 +103235,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetRequestedAt<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.8 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88331,7 +103254,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetRequesterDeviceId<St>, S> {
-        self._fields.6 = ::core::option::Option::Some(value.into());
+        self._fields.9 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88350,7 +103273,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetRequesterDid<St>, S> {
-        self._fields.7 = ::core::option::Option::Some(value.into());
+        self._fields.10 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88369,7 +103292,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::LeafRecoveryReservation<S>>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetReservation<St>, S> {
-        self._fields.8 = ::core::option::Option::Some(value.into());
+        self._fields.11 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88386,7 +103309,7 @@ impl<St: leaf_recovery_view_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<crate::generated::blue_catbird::chat::SignedLeafRecoveryRequest<S>>>,
     ) -> Self {
-        self._fields.9 = value.into();
+        self._fields.12 = value.into();
         self
     }
     /// Set the `signedRequest` field to an Option value (optional)
@@ -88394,7 +103317,7 @@ impl<St: leaf_recovery_view_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<crate::generated::blue_catbird::chat::SignedLeafRecoveryRequest<S>>,
     ) -> Self {
-        self._fields.9 = value;
+        self._fields.12 = value;
         self
     }
 }
@@ -88409,7 +103332,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::LeafRecoveryStatus<S>>,
     ) -> LeafRecoveryViewBuilder<leaf_recovery_view_state::SetStatus<St>, S> {
-        self._fields.10 = ::core::option::Option::Some(value.into());
+        self._fields.13 = ::core::option::Option::Some(value.into());
         LeafRecoveryViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -88436,16 +103359,19 @@ where
     pub fn build(self) -> LeafRecoveryView<S> {
         LeafRecoveryView {
             bound_coordinate: self._fields.0.unwrap(),
-            conversation_id: self._fields.1.unwrap(),
-            expires_at: self._fields.2.unwrap(),
-            recovery_kind: self._fields.3.unwrap(),
-            recovery_request_id: self._fields.4.unwrap(),
-            requested_at: self._fields.5.unwrap(),
-            requester_device_id: self._fields.6.unwrap(),
-            requester_did: self._fields.7.unwrap(),
-            reservation: self._fields.8.unwrap(),
-            signed_request: self._fields.9,
-            status: self._fields.10.unwrap(),
+            bound_generation: self._fields.1,
+            conversation_id: self._fields.2.unwrap(),
+            expires_at: self._fields.3.unwrap(),
+            invite_link_id: self._fields.4,
+            join_request_id: self._fields.5,
+            recovery_kind: self._fields.6.unwrap(),
+            recovery_request_id: self._fields.7.unwrap(),
+            requested_at: self._fields.8.unwrap(),
+            requester_device_id: self._fields.9.unwrap(),
+            requester_did: self._fields.10.unwrap(),
+            reservation: self._fields.11.unwrap(),
+            signed_request: self._fields.12,
+            status: self._fields.13.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -88459,16 +103385,19 @@ where
     ) -> LeafRecoveryView<S> {
         LeafRecoveryView {
             bound_coordinate: self._fields.0.unwrap(),
-            conversation_id: self._fields.1.unwrap(),
-            expires_at: self._fields.2.unwrap(),
-            recovery_kind: self._fields.3.unwrap(),
-            recovery_request_id: self._fields.4.unwrap(),
-            requested_at: self._fields.5.unwrap(),
-            requester_device_id: self._fields.6.unwrap(),
-            requester_did: self._fields.7.unwrap(),
-            reservation: self._fields.8.unwrap(),
-            signed_request: self._fields.9,
-            status: self._fields.10.unwrap(),
+            bound_generation: self._fields.1,
+            conversation_id: self._fields.2.unwrap(),
+            expires_at: self._fields.3.unwrap(),
+            invite_link_id: self._fields.4,
+            join_request_id: self._fields.5,
+            recovery_kind: self._fields.6.unwrap(),
+            recovery_request_id: self._fields.7.unwrap(),
+            requested_at: self._fields.8.unwrap(),
+            requester_device_id: self._fields.9.unwrap(),
+            requester_did: self._fields.10.unwrap(),
+            reservation: self._fields.11.unwrap(),
+            signed_request: self._fields.12,
+            status: self._fields.13.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -92274,7 +107203,9 @@ pub struct MessageAvailableEventBuilder<
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
         core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::ApplicationEntry<S>>,
         core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -92303,7 +107234,7 @@ impl
     pub fn new() -> Self {
         MessageAvailableEventBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -92316,7 +107247,7 @@ impl<S: jacquard_common::BosStr>
     pub fn builder() -> Self {
         MessageAvailableEventBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -92341,6 +107272,27 @@ where
     }
 }
 
+impl<St: message_available_event_state::State, S: jacquard_common::BosStr>
+    MessageAvailableEventBuilder<St, S>
+{
+    /// Set the `entry` field (optional)
+    pub fn entry(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::ApplicationEntry<S>>>,
+    ) -> Self {
+        self._fields.1 = value.into();
+        self
+    }
+    /// Set the `entry` field to an Option value (optional)
+    pub fn maybe_entry(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::ApplicationEntry<S>>,
+    ) -> Self {
+        self._fields.1 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> MessageAvailableEventBuilder<St, S>
 where
     St: message_available_event_state::State,
@@ -92351,12 +107303,33 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> MessageAvailableEventBuilder<message_available_event_state::SetSeq<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         MessageAvailableEventBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: message_available_event_state::State, S: jacquard_common::BosStr>
+    MessageAvailableEventBuilder<St, S>
+{
+    /// Set the `sequencerReceipt` field (optional)
+    pub fn sequencer_receipt(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>>,
+    ) -> Self {
+        self._fields.3 = value.into();
+        self
+    }
+    /// Set the `sequencerReceipt` field to an Option value (optional)
+    pub fn maybe_sequencer_receipt(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+    ) -> Self {
+        self._fields.3 = value;
+        self
     }
 }
 
@@ -92370,7 +107343,9 @@ where
     pub fn build(self) -> MessageAvailableEvent<S> {
         MessageAvailableEvent {
             conversation_id: self._fields.0.unwrap(),
-            seq: self._fields.1.unwrap(),
+            entry: self._fields.1,
+            seq: self._fields.2.unwrap(),
+            sequencer_receipt: self._fields.3,
             extra_data: Default::default(),
         }
     }
@@ -92384,7 +107359,9 @@ where
     ) -> MessageAvailableEvent<S> {
         MessageAvailableEvent {
             conversation_id: self._fields.0.unwrap(),
-            seq: self._fields.1.unwrap(),
+            entry: self._fields.1,
+            seq: self._fields.2.unwrap(),
+            sequencer_receipt: self._fields.3,
             extra_data: Some(extra_data),
         }
     }
@@ -98841,6 +113818,377 @@ where
     }
 }
 
+fn deserialize_own_join_request_view_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod own_join_request_view_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ConversationId;
+        type InviteLinkId;
+        type JoinRequestId;
+        type RequestedAt;
+        type SequencerDid;
+        type Status;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ConversationId = Unset;
+        type InviteLinkId = Unset;
+        type JoinRequestId = Unset;
+        type RequestedAt = Unset;
+        type SequencerDid = Unset;
+        type Status = Unset;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ConversationId = Set<members::conversation_id>;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type RequestedAt = St::RequestedAt;
+        type SequencerDid = St::SequencerDid;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `invite_link_id` field to Set
+    pub struct SetInviteLinkId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetInviteLinkId<St> {}
+    impl<St: State> State for SetInviteLinkId<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = Set<members::invite_link_id>;
+        type JoinRequestId = St::JoinRequestId;
+        type RequestedAt = St::RequestedAt;
+        type SequencerDid = St::SequencerDid;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `join_request_id` field to Set
+    pub struct SetJoinRequestId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetJoinRequestId<St> {}
+    impl<St: State> State for SetJoinRequestId<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = Set<members::join_request_id>;
+        type RequestedAt = St::RequestedAt;
+        type SequencerDid = St::SequencerDid;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `requested_at` field to Set
+    pub struct SetRequestedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetRequestedAt<St> {}
+    impl<St: State> State for SetRequestedAt<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type RequestedAt = Set<members::requested_at>;
+        type SequencerDid = St::SequencerDid;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `sequencer_did` field to Set
+    pub struct SetSequencerDid<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSequencerDid<St> {}
+    impl<St: State> State for SetSequencerDid<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type RequestedAt = St::RequestedAt;
+        type SequencerDid = Set<members::sequencer_did>;
+        type Status = St::Status;
+    }
+    ///State transition - sets the `status` field to Set
+    pub struct SetStatus<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetStatus<St> {}
+    impl<St: State> State for SetStatus<St> {
+        type ConversationId = St::ConversationId;
+        type InviteLinkId = St::InviteLinkId;
+        type JoinRequestId = St::JoinRequestId;
+        type RequestedAt = St::RequestedAt;
+        type SequencerDid = St::SequencerDid;
+        type Status = Set<members::status>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `invite_link_id` field
+        pub struct invite_link_id(());
+        ///Marker type for the `join_request_id` field
+        pub struct join_request_id(());
+        ///Marker type for the `requested_at` field
+        pub struct requested_at(());
+        ///Marker type for the `sequencer_did` field
+        pub struct sequencer_did(());
+        ///Marker type for the `status` field
+        pub struct status(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct OwnJoinRequestViewBuilder<
+    St: own_join_request_view_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::JoinRequestStatus<S>>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl OwnJoinRequestView<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new(
+    ) -> OwnJoinRequestViewBuilder<own_join_request_view_state::Empty, jacquard_common::DefaultStr>
+    {
+        OwnJoinRequestViewBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> OwnJoinRequestView<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> OwnJoinRequestViewBuilder<own_join_request_view_state::Empty, S> {
+        OwnJoinRequestViewBuilder::builder()
+    }
+}
+
+impl OwnJoinRequestViewBuilder<own_join_request_view_state::Empty, jacquard_common::DefaultStr> {
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<own_join_request_view_state::Empty, S> {
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<St, S>
+where
+    St: own_join_request_view_state::State,
+    St::ConversationId: own_join_request_view_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> OwnJoinRequestViewBuilder<own_join_request_view_state::SetConversationId<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<St, S>
+where
+    St: own_join_request_view_state::State,
+    St::InviteLinkId: own_join_request_view_state::IsUnset,
+{
+    /// Set the `inviteLinkId` field (required)
+    pub fn invite_link_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> OwnJoinRequestViewBuilder<own_join_request_view_state::SetInviteLinkId<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<St, S>
+where
+    St: own_join_request_view_state::State,
+    St::JoinRequestId: own_join_request_view_state::IsUnset,
+{
+    /// Set the `joinRequestId` field (required)
+    pub fn join_request_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> OwnJoinRequestViewBuilder<own_join_request_view_state::SetJoinRequestId<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<St, S>
+where
+    St: own_join_request_view_state::State,
+    St::RequestedAt: own_join_request_view_state::IsUnset,
+{
+    /// Set the `requestedAt` field (required)
+    pub fn requested_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> OwnJoinRequestViewBuilder<own_join_request_view_state::SetRequestedAt<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: own_join_request_view_state::State, S: jacquard_common::BosStr>
+    OwnJoinRequestViewBuilder<St, S>
+{
+    /// Set the `resolvedAt` field (optional)
+    pub fn resolved_at(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::CanonicalDatetime>>,
+    ) -> Self {
+        self._fields.4 = value.into();
+        self
+    }
+    /// Set the `resolvedAt` field to an Option value (optional)
+    pub fn maybe_resolved_at(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> Self {
+        self._fields.4 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<St, S>
+where
+    St: own_join_request_view_state::State,
+    St::SequencerDid: own_join_request_view_state::IsUnset,
+{
+    /// Set the `sequencerDid` field (required)
+    pub fn sequencer_did(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> OwnJoinRequestViewBuilder<own_join_request_view_state::SetSequencerDid<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<St, S>
+where
+    St: own_join_request_view_state::State,
+    St::Status: own_join_request_view_state::IsUnset,
+{
+    /// Set the `status` field (required)
+    pub fn status(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::JoinRequestStatus<S>>,
+    ) -> OwnJoinRequestViewBuilder<own_join_request_view_state::SetStatus<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        OwnJoinRequestViewBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> OwnJoinRequestViewBuilder<St, S>
+where
+    St: own_join_request_view_state::State,
+    St::ConversationId: own_join_request_view_state::IsSet,
+    St::InviteLinkId: own_join_request_view_state::IsSet,
+    St::JoinRequestId: own_join_request_view_state::IsSet,
+    St::RequestedAt: own_join_request_view_state::IsSet,
+    St::SequencerDid: own_join_request_view_state::IsSet,
+    St::Status: own_join_request_view_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> OwnJoinRequestView<S> {
+        OwnJoinRequestView {
+            conversation_id: self._fields.0.unwrap(),
+            invite_link_id: self._fields.1.unwrap(),
+            join_request_id: self._fields.2.unwrap(),
+            requested_at: self._fields.3.unwrap(),
+            resolved_at: self._fields.4,
+            sequencer_did: self._fields.5.unwrap(),
+            status: self._fields.6.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> OwnJoinRequestView<S> {
+        OwnJoinRequestView {
+            conversation_id: self._fields.0.unwrap(),
+            invite_link_id: self._fields.1.unwrap(),
+            join_request_id: self._fields.2.unwrap(),
+            requested_at: self._fields.3.unwrap(),
+            resolved_at: self._fields.4,
+            sequencer_did: self._fields.5.unwrap(),
+            status: self._fields.6.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
 fn deserialize_participant_extra_data<'de, S, D>(
     deserializer: D,
 ) -> Result<
@@ -100450,6 +115798,445 @@ where
             role: self._fields.3.unwrap(),
             status: self._fields.4.unwrap(),
             user_did: self._fields.5.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_piggybacked_entry_ack_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod piggybacked_entry_ack_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type ActorDeviceId;
+        type AuthGeneration;
+        type ConversationId;
+        type Generation;
+        type KeyId;
+        type Signature;
+        type SignedAt;
+        type UpToSeq;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type ActorDeviceId = Unset;
+        type AuthGeneration = Unset;
+        type ConversationId = Unset;
+        type Generation = Unset;
+        type KeyId = Unset;
+        type Signature = Unset;
+        type SignedAt = Unset;
+        type UpToSeq = Unset;
+    }
+    ///State transition - sets the `actor_device_id` field to Set
+    pub struct SetActorDeviceId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetActorDeviceId<St> {}
+    impl<St: State> State for SetActorDeviceId<St> {
+        type ActorDeviceId = Set<members::actor_device_id>;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Generation = St::Generation;
+        type KeyId = St::KeyId;
+        type Signature = St::Signature;
+        type SignedAt = St::SignedAt;
+        type UpToSeq = St::UpToSeq;
+    }
+    ///State transition - sets the `auth_generation` field to Set
+    pub struct SetAuthGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetAuthGeneration<St> {}
+    impl<St: State> State for SetAuthGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type AuthGeneration = Set<members::auth_generation>;
+        type ConversationId = St::ConversationId;
+        type Generation = St::Generation;
+        type KeyId = St::KeyId;
+        type Signature = St::Signature;
+        type SignedAt = St::SignedAt;
+        type UpToSeq = St::UpToSeq;
+    }
+    ///State transition - sets the `conversation_id` field to Set
+    pub struct SetConversationId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetConversationId<St> {}
+    impl<St: State> State for SetConversationId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = Set<members::conversation_id>;
+        type Generation = St::Generation;
+        type KeyId = St::KeyId;
+        type Signature = St::Signature;
+        type SignedAt = St::SignedAt;
+        type UpToSeq = St::UpToSeq;
+    }
+    ///State transition - sets the `generation` field to Set
+    pub struct SetGeneration<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetGeneration<St> {}
+    impl<St: State> State for SetGeneration<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Generation = Set<members::generation>;
+        type KeyId = St::KeyId;
+        type Signature = St::Signature;
+        type SignedAt = St::SignedAt;
+        type UpToSeq = St::UpToSeq;
+    }
+    ///State transition - sets the `key_id` field to Set
+    pub struct SetKeyId<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetKeyId<St> {}
+    impl<St: State> State for SetKeyId<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Generation = St::Generation;
+        type KeyId = Set<members::key_id>;
+        type Signature = St::Signature;
+        type SignedAt = St::SignedAt;
+        type UpToSeq = St::UpToSeq;
+    }
+    ///State transition - sets the `signature` field to Set
+    pub struct SetSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignature<St> {}
+    impl<St: State> State for SetSignature<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Generation = St::Generation;
+        type KeyId = St::KeyId;
+        type Signature = Set<members::signature>;
+        type SignedAt = St::SignedAt;
+        type UpToSeq = St::UpToSeq;
+    }
+    ///State transition - sets the `signed_at` field to Set
+    pub struct SetSignedAt<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignedAt<St> {}
+    impl<St: State> State for SetSignedAt<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Generation = St::Generation;
+        type KeyId = St::KeyId;
+        type Signature = St::Signature;
+        type SignedAt = Set<members::signed_at>;
+        type UpToSeq = St::UpToSeq;
+    }
+    ///State transition - sets the `up_to_seq` field to Set
+    pub struct SetUpToSeq<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetUpToSeq<St> {}
+    impl<St: State> State for SetUpToSeq<St> {
+        type ActorDeviceId = St::ActorDeviceId;
+        type AuthGeneration = St::AuthGeneration;
+        type ConversationId = St::ConversationId;
+        type Generation = St::Generation;
+        type KeyId = St::KeyId;
+        type Signature = St::Signature;
+        type SignedAt = St::SignedAt;
+        type UpToSeq = Set<members::up_to_seq>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `actor_device_id` field
+        pub struct actor_device_id(());
+        ///Marker type for the `auth_generation` field
+        pub struct auth_generation(());
+        ///Marker type for the `conversation_id` field
+        pub struct conversation_id(());
+        ///Marker type for the `generation` field
+        pub struct generation(());
+        ///Marker type for the `key_id` field
+        pub struct key_id(());
+        ///Marker type for the `signature` field
+        pub struct signature(());
+        ///Marker type for the `signed_at` field
+        pub struct signed_at(());
+        ///Marker type for the `up_to_seq` field
+        pub struct up_to_seq(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct PiggybackedEntryAckBuilder<
+    St: piggybacked_entry_ack_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DeviceId<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
+        core::option::Option<i64>,
+        core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<i64>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl PiggybackedEntryAck<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new(
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::Empty, jacquard_common::DefaultStr>
+    {
+        PiggybackedEntryAckBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> PiggybackedEntryAck<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::Empty, S> {
+        PiggybackedEntryAckBuilder::builder()
+    }
+}
+
+impl PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::Empty, jacquard_common::DefaultStr> {
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::Empty, S> {
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None, None, None, None, None, None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::ActorDeviceId: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `actorDeviceId` field (required)
+    pub fn actor_device_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetActorDeviceId<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::AuthGeneration: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `authGeneration` field (required)
+    pub fn auth_generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetAuthGeneration<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::ConversationId: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `conversationId` field (required)
+    pub fn conversation_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetConversationId<St>, S> {
+        self._fields.2 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::Generation: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `generation` field (required)
+    pub fn generation(
+        mut self,
+        value: impl Into<i64>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetGeneration<St>, S> {
+        self._fields.3 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::KeyId: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `keyId` field (required)
+    pub fn key_id(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::KeyId<S>>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetKeyId<St>, S> {
+        self._fields.4 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::Signature: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `signature` field (required)
+    pub fn signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetSignature<St>, S> {
+        self._fields.5 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::SignedAt: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `signedAt` field (required)
+    pub fn signed_at(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetSignedAt<St>, S> {
+        self._fields.6 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::UpToSeq: piggybacked_entry_ack_state::IsUnset,
+{
+    /// Set the `upToSeq` field (required)
+    pub fn up_to_seq(
+        mut self,
+        value: impl Into<i64>,
+    ) -> PiggybackedEntryAckBuilder<piggybacked_entry_ack_state::SetUpToSeq<St>, S> {
+        self._fields.7 = ::core::option::Option::Some(value.into());
+        PiggybackedEntryAckBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> PiggybackedEntryAckBuilder<St, S>
+where
+    St: piggybacked_entry_ack_state::State,
+    St::ActorDeviceId: piggybacked_entry_ack_state::IsSet,
+    St::AuthGeneration: piggybacked_entry_ack_state::IsSet,
+    St::ConversationId: piggybacked_entry_ack_state::IsSet,
+    St::Generation: piggybacked_entry_ack_state::IsSet,
+    St::KeyId: piggybacked_entry_ack_state::IsSet,
+    St::Signature: piggybacked_entry_ack_state::IsSet,
+    St::SignedAt: piggybacked_entry_ack_state::IsSet,
+    St::UpToSeq: piggybacked_entry_ack_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> PiggybackedEntryAck<S> {
+        PiggybackedEntryAck {
+            actor_device_id: self._fields.0.unwrap(),
+            auth_generation: self._fields.1.unwrap(),
+            conversation_id: self._fields.2.unwrap(),
+            generation: self._fields.3.unwrap(),
+            key_id: self._fields.4.unwrap(),
+            signature: self._fields.5.unwrap(),
+            signed_at: self._fields.6.unwrap(),
+            up_to_seq: self._fields.7.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> PiggybackedEntryAck<S> {
+        PiggybackedEntryAck {
+            actor_device_id: self._fields.0.unwrap(),
+            auth_generation: self._fields.1.unwrap(),
+            conversation_id: self._fields.2.unwrap(),
+            generation: self._fields.3.unwrap(),
+            key_id: self._fields.4.unwrap(),
+            signature: self._fields.5.unwrap(),
+            signed_at: self._fields.6.unwrap(),
+            up_to_seq: self._fields.7.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -113580,6 +129367,1183 @@ where
         >,
     ) -> SignedDirectRequestReceipt<S> {
         SignedDirectRequestReceipt {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_signed_invite_link_create_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod signed_invite_link_create_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type Body;
+        type Signature;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type Body = Unset;
+        type Signature = Unset;
+    }
+    ///State transition - sets the `body` field to Set
+    pub struct SetBody<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetBody<St> {}
+    impl<St: State> State for SetBody<St> {
+        type Body = Set<members::body>;
+        type Signature = St::Signature;
+    }
+    ///State transition - sets the `signature` field to Set
+    pub struct SetSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignature<St> {}
+    impl<St: State> State for SetSignature<St> {
+        type Body = St::Body;
+        type Signature = Set<members::signature>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `body` field
+        pub struct body(());
+        ///Marker type for the `signature` field
+        pub struct signature(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct SignedInviteLinkCreateBuilder<
+    St: signed_invite_link_create_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::InviteLinkCreateBody<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl SignedInviteLinkCreate<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> SignedInviteLinkCreateBuilder<
+        signed_invite_link_create_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        SignedInviteLinkCreateBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> SignedInviteLinkCreate<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> SignedInviteLinkCreateBuilder<signed_invite_link_create_state::Empty, S> {
+        SignedInviteLinkCreateBuilder::builder()
+    }
+}
+
+impl
+    SignedInviteLinkCreateBuilder<
+        signed_invite_link_create_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        SignedInviteLinkCreateBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    SignedInviteLinkCreateBuilder<signed_invite_link_create_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        SignedInviteLinkCreateBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkCreateBuilder<St, S>
+where
+    St: signed_invite_link_create_state::State,
+    St::Body: signed_invite_link_create_state::IsUnset,
+{
+    /// Set the `body` field (required)
+    pub fn body(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::InviteLinkCreateBody<S>>,
+    ) -> SignedInviteLinkCreateBuilder<signed_invite_link_create_state::SetBody<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        SignedInviteLinkCreateBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkCreateBuilder<St, S>
+where
+    St: signed_invite_link_create_state::State,
+    St::Signature: signed_invite_link_create_state::IsUnset,
+{
+    /// Set the `signature` field (required)
+    pub fn signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> SignedInviteLinkCreateBuilder<signed_invite_link_create_state::SetSignature<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        SignedInviteLinkCreateBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkCreateBuilder<St, S>
+where
+    St: signed_invite_link_create_state::State,
+    St::Body: signed_invite_link_create_state::IsSet,
+    St::Signature: signed_invite_link_create_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> SignedInviteLinkCreate<S> {
+        SignedInviteLinkCreate {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> SignedInviteLinkCreate<S> {
+        SignedInviteLinkCreate {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_signed_invite_link_redemption_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod signed_invite_link_redemption_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type Body;
+        type Signature;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type Body = Unset;
+        type Signature = Unset;
+    }
+    ///State transition - sets the `body` field to Set
+    pub struct SetBody<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetBody<St> {}
+    impl<St: State> State for SetBody<St> {
+        type Body = Set<members::body>;
+        type Signature = St::Signature;
+    }
+    ///State transition - sets the `signature` field to Set
+    pub struct SetSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignature<St> {}
+    impl<St: State> State for SetSignature<St> {
+        type Body = St::Body;
+        type Signature = Set<members::signature>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `body` field
+        pub struct body(());
+        ///Marker type for the `signature` field
+        pub struct signature(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct SignedInviteLinkRedemptionBuilder<
+    St: signed_invite_link_redemption_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::InviteLinkRedemptionBody<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl SignedInviteLinkRedemption<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> SignedInviteLinkRedemptionBuilder<
+        signed_invite_link_redemption_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        SignedInviteLinkRedemptionBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> SignedInviteLinkRedemption<S> {
+    /// Create a new builder for this type
+    pub fn builder(
+    ) -> SignedInviteLinkRedemptionBuilder<signed_invite_link_redemption_state::Empty, S> {
+        SignedInviteLinkRedemptionBuilder::builder()
+    }
+}
+
+impl
+    SignedInviteLinkRedemptionBuilder<
+        signed_invite_link_redemption_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        SignedInviteLinkRedemptionBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    SignedInviteLinkRedemptionBuilder<signed_invite_link_redemption_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        SignedInviteLinkRedemptionBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkRedemptionBuilder<St, S>
+where
+    St: signed_invite_link_redemption_state::State,
+    St::Body: signed_invite_link_redemption_state::IsUnset,
+{
+    /// Set the `body` field (required)
+    pub fn body(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::InviteLinkRedemptionBody<S>>,
+    ) -> SignedInviteLinkRedemptionBuilder<signed_invite_link_redemption_state::SetBody<St>, S>
+    {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        SignedInviteLinkRedemptionBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkRedemptionBuilder<St, S>
+where
+    St: signed_invite_link_redemption_state::State,
+    St::Signature: signed_invite_link_redemption_state::IsUnset,
+{
+    /// Set the `signature` field (required)
+    pub fn signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> SignedInviteLinkRedemptionBuilder<signed_invite_link_redemption_state::SetSignature<St>, S>
+    {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        SignedInviteLinkRedemptionBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkRedemptionBuilder<St, S>
+where
+    St: signed_invite_link_redemption_state::State,
+    St::Body: signed_invite_link_redemption_state::IsSet,
+    St::Signature: signed_invite_link_redemption_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> SignedInviteLinkRedemption<S> {
+        SignedInviteLinkRedemption {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> SignedInviteLinkRedemption<S> {
+        SignedInviteLinkRedemption {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_signed_invite_link_revoke_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod signed_invite_link_revoke_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type Body;
+        type Signature;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type Body = Unset;
+        type Signature = Unset;
+    }
+    ///State transition - sets the `body` field to Set
+    pub struct SetBody<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetBody<St> {}
+    impl<St: State> State for SetBody<St> {
+        type Body = Set<members::body>;
+        type Signature = St::Signature;
+    }
+    ///State transition - sets the `signature` field to Set
+    pub struct SetSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignature<St> {}
+    impl<St: State> State for SetSignature<St> {
+        type Body = St::Body;
+        type Signature = Set<members::signature>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `body` field
+        pub struct body(());
+        ///Marker type for the `signature` field
+        pub struct signature(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct SignedInviteLinkRevokeBuilder<
+    St: signed_invite_link_revoke_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::InviteLinkRevokeBody<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl SignedInviteLinkRevoke<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> SignedInviteLinkRevokeBuilder<
+        signed_invite_link_revoke_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        SignedInviteLinkRevokeBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> SignedInviteLinkRevoke<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> SignedInviteLinkRevokeBuilder<signed_invite_link_revoke_state::Empty, S> {
+        SignedInviteLinkRevokeBuilder::builder()
+    }
+}
+
+impl
+    SignedInviteLinkRevokeBuilder<
+        signed_invite_link_revoke_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        SignedInviteLinkRevokeBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    SignedInviteLinkRevokeBuilder<signed_invite_link_revoke_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        SignedInviteLinkRevokeBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkRevokeBuilder<St, S>
+where
+    St: signed_invite_link_revoke_state::State,
+    St::Body: signed_invite_link_revoke_state::IsUnset,
+{
+    /// Set the `body` field (required)
+    pub fn body(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::InviteLinkRevokeBody<S>>,
+    ) -> SignedInviteLinkRevokeBuilder<signed_invite_link_revoke_state::SetBody<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        SignedInviteLinkRevokeBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkRevokeBuilder<St, S>
+where
+    St: signed_invite_link_revoke_state::State,
+    St::Signature: signed_invite_link_revoke_state::IsUnset,
+{
+    /// Set the `signature` field (required)
+    pub fn signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> SignedInviteLinkRevokeBuilder<signed_invite_link_revoke_state::SetSignature<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        SignedInviteLinkRevokeBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedInviteLinkRevokeBuilder<St, S>
+where
+    St: signed_invite_link_revoke_state::State,
+    St::Body: signed_invite_link_revoke_state::IsSet,
+    St::Signature: signed_invite_link_revoke_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> SignedInviteLinkRevoke<S> {
+        SignedInviteLinkRevoke {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> SignedInviteLinkRevoke<S> {
+        SignedInviteLinkRevoke {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_signed_join_request_approve_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod signed_join_request_approve_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type Body;
+        type Signature;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type Body = Unset;
+        type Signature = Unset;
+    }
+    ///State transition - sets the `body` field to Set
+    pub struct SetBody<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetBody<St> {}
+    impl<St: State> State for SetBody<St> {
+        type Body = Set<members::body>;
+        type Signature = St::Signature;
+    }
+    ///State transition - sets the `signature` field to Set
+    pub struct SetSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignature<St> {}
+    impl<St: State> State for SetSignature<St> {
+        type Body = St::Body;
+        type Signature = Set<members::signature>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `body` field
+        pub struct body(());
+        ///Marker type for the `signature` field
+        pub struct signature(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct SignedJoinRequestApproveBuilder<
+    St: signed_join_request_approve_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::JoinRequestApproveBody<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl SignedJoinRequestApprove<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> SignedJoinRequestApproveBuilder<
+        signed_join_request_approve_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        SignedJoinRequestApproveBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> SignedJoinRequestApprove<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> SignedJoinRequestApproveBuilder<signed_join_request_approve_state::Empty, S>
+    {
+        SignedJoinRequestApproveBuilder::builder()
+    }
+}
+
+impl
+    SignedJoinRequestApproveBuilder<
+        signed_join_request_approve_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        SignedJoinRequestApproveBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    SignedJoinRequestApproveBuilder<signed_join_request_approve_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        SignedJoinRequestApproveBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestApproveBuilder<St, S>
+where
+    St: signed_join_request_approve_state::State,
+    St::Body: signed_join_request_approve_state::IsUnset,
+{
+    /// Set the `body` field (required)
+    pub fn body(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::JoinRequestApproveBody<S>>,
+    ) -> SignedJoinRequestApproveBuilder<signed_join_request_approve_state::SetBody<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        SignedJoinRequestApproveBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestApproveBuilder<St, S>
+where
+    St: signed_join_request_approve_state::State,
+    St::Signature: signed_join_request_approve_state::IsUnset,
+{
+    /// Set the `signature` field (required)
+    pub fn signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> SignedJoinRequestApproveBuilder<signed_join_request_approve_state::SetSignature<St>, S>
+    {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        SignedJoinRequestApproveBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestApproveBuilder<St, S>
+where
+    St: signed_join_request_approve_state::State,
+    St::Body: signed_join_request_approve_state::IsSet,
+    St::Signature: signed_join_request_approve_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> SignedJoinRequestApprove<S> {
+        SignedJoinRequestApprove {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> SignedJoinRequestApprove<S> {
+        SignedJoinRequestApprove {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_signed_join_request_reject_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod signed_join_request_reject_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type Body;
+        type Signature;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type Body = Unset;
+        type Signature = Unset;
+    }
+    ///State transition - sets the `body` field to Set
+    pub struct SetBody<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetBody<St> {}
+    impl<St: State> State for SetBody<St> {
+        type Body = Set<members::body>;
+        type Signature = St::Signature;
+    }
+    ///State transition - sets the `signature` field to Set
+    pub struct SetSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignature<St> {}
+    impl<St: State> State for SetSignature<St> {
+        type Body = St::Body;
+        type Signature = Set<members::signature>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `body` field
+        pub struct body(());
+        ///Marker type for the `signature` field
+        pub struct signature(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct SignedJoinRequestRejectBuilder<
+    St: signed_join_request_reject_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::JoinRequestRejectBody<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl SignedJoinRequestReject<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> SignedJoinRequestRejectBuilder<
+        signed_join_request_reject_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        SignedJoinRequestRejectBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> SignedJoinRequestReject<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> SignedJoinRequestRejectBuilder<signed_join_request_reject_state::Empty, S> {
+        SignedJoinRequestRejectBuilder::builder()
+    }
+}
+
+impl
+    SignedJoinRequestRejectBuilder<
+        signed_join_request_reject_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        SignedJoinRequestRejectBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    SignedJoinRequestRejectBuilder<signed_join_request_reject_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        SignedJoinRequestRejectBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestRejectBuilder<St, S>
+where
+    St: signed_join_request_reject_state::State,
+    St::Body: signed_join_request_reject_state::IsUnset,
+{
+    /// Set the `body` field (required)
+    pub fn body(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::JoinRequestRejectBody<S>>,
+    ) -> SignedJoinRequestRejectBuilder<signed_join_request_reject_state::SetBody<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        SignedJoinRequestRejectBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestRejectBuilder<St, S>
+where
+    St: signed_join_request_reject_state::State,
+    St::Signature: signed_join_request_reject_state::IsUnset,
+{
+    /// Set the `signature` field (required)
+    pub fn signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> SignedJoinRequestRejectBuilder<signed_join_request_reject_state::SetSignature<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        SignedJoinRequestRejectBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestRejectBuilder<St, S>
+where
+    St: signed_join_request_reject_state::State,
+    St::Body: signed_join_request_reject_state::IsSet,
+    St::Signature: signed_join_request_reject_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> SignedJoinRequestReject<S> {
+        SignedJoinRequestReject {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> SignedJoinRequestReject<S> {
+        SignedJoinRequestReject {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Some(extra_data),
+        }
+    }
+}
+
+fn deserialize_signed_join_request_withdraw_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod signed_join_request_withdraw_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type Body;
+        type Signature;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type Body = Unset;
+        type Signature = Unset;
+    }
+    ///State transition - sets the `body` field to Set
+    pub struct SetBody<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetBody<St> {}
+    impl<St: State> State for SetBody<St> {
+        type Body = Set<members::body>;
+        type Signature = St::Signature;
+    }
+    ///State transition - sets the `signature` field to Set
+    pub struct SetSignature<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetSignature<St> {}
+    impl<St: State> State for SetSignature<St> {
+        type Body = St::Body;
+        type Signature = Set<members::signature>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `body` field
+        pub struct body(());
+        ///Marker type for the `signature` field
+        pub struct signature(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct SignedJoinRequestWithdrawBuilder<
+    St: signed_join_request_withdraw_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::JoinRequestWithdrawBody<S>>,
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+    ),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl SignedJoinRequestWithdraw<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> SignedJoinRequestWithdrawBuilder<
+        signed_join_request_withdraw_state::Empty,
+        jacquard_common::DefaultStr,
+    > {
+        SignedJoinRequestWithdrawBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> SignedJoinRequestWithdraw<S> {
+    /// Create a new builder for this type
+    pub fn builder(
+    ) -> SignedJoinRequestWithdrawBuilder<signed_join_request_withdraw_state::Empty, S> {
+        SignedJoinRequestWithdrawBuilder::builder()
+    }
+}
+
+impl
+    SignedJoinRequestWithdrawBuilder<
+        signed_join_request_withdraw_state::Empty,
+        jacquard_common::DefaultStr,
+    >
+{
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        SignedJoinRequestWithdrawBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr>
+    SignedJoinRequestWithdrawBuilder<signed_join_request_withdraw_state::Empty, S>
+{
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        SignedJoinRequestWithdrawBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestWithdrawBuilder<St, S>
+where
+    St: signed_join_request_withdraw_state::State,
+    St::Body: signed_join_request_withdraw_state::IsUnset,
+{
+    /// Set the `body` field (required)
+    pub fn body(
+        mut self,
+        value: impl Into<crate::generated::blue_catbird::chat::JoinRequestWithdrawBody<S>>,
+    ) -> SignedJoinRequestWithdrawBuilder<signed_join_request_withdraw_state::SetBody<St>, S> {
+        self._fields.0 = ::core::option::Option::Some(value.into());
+        SignedJoinRequestWithdrawBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestWithdrawBuilder<St, S>
+where
+    St: signed_join_request_withdraw_state::State,
+    St::Signature: signed_join_request_withdraw_state::IsUnset,
+{
+    /// Set the `signature` field (required)
+    pub fn signature(
+        mut self,
+        value: impl Into<jacquard_common::deps::bytes::Bytes>,
+    ) -> SignedJoinRequestWithdrawBuilder<signed_join_request_withdraw_state::SetSignature<St>, S>
+    {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        SignedJoinRequestWithdrawBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> SignedJoinRequestWithdrawBuilder<St, S>
+where
+    St: signed_join_request_withdraw_state::State,
+    St::Body: signed_join_request_withdraw_state::IsSet,
+    St::Signature: signed_join_request_withdraw_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> SignedJoinRequestWithdraw<S> {
+        SignedJoinRequestWithdraw {
+            body: self._fields.0.unwrap(),
+            signature: self._fields.1.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> SignedJoinRequestWithdraw<S> {
+        SignedJoinRequestWithdraw {
             body: self._fields.0.unwrap(),
             signature: self._fields.1.unwrap(),
             extra_data: Some(extra_data),

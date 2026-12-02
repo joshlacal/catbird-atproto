@@ -21,8 +21,14 @@ pub struct GetCommunity {
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct GetCommunityOutput<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// How many accounts from the start of members are followed when the viewer picks this community with extra weight. Present only when members is the viewer's personal ordered list.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub boosted_lineup_count: core::option::Option<i64>,
     pub catalog_version: S,
     pub community: crate::generated::blue_catbird::intel::CommunitySummary<S>,
+    /// How many accounts from the start of members are followed when the viewer picks this community. Present only when members is the viewer's personal ordered list.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub default_lineup_count: core::option::Option<i64>,
     pub members: Vec<crate::generated::blue_catbird::intel::CommunityMemberRef<S>>,
     pub neighbor_communities: Vec<crate::generated::blue_catbird::intel::CommunitySummary<S>>,
     pub sample_posts: Vec<crate::generated::blue_catbird::intel::PostSkeletonItem<S>>,

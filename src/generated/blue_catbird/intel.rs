@@ -28,6 +28,9 @@ pub struct CommunityMemberRef<S: jacquard_common::BosStr = jacquard_common::Defa
     pub role: CommunityMemberRefRole<S>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub sample_post_uri: core::option::Option<jacquard_common::types::string::AtUri<S>>,
+    /// How established the account is within the community: a headliner is widely followed, core is a steady regular, rising is a smaller account gaining followers.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub tier: core::option::Option<CommunityMemberRefTier<S>>,
     pub why_picked: S,
     #[serde(
         flatten,
@@ -227,6 +230,91 @@ where
     }
 }
 
+/// How established the account is within the community: a headliner is widely followed, core is a steady regular, rising is a smaller account gaining followers.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CommunityMemberRefTier<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    Headliner,
+    Core,
+    Rising,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> CommunityMemberRefTier<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Headliner => "headliner",
+            Self::Core => "core",
+            Self::Rising => "rising",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "headliner" => Self::Headliner,
+            "core" => Self::Core,
+            "rising" => Self::Rising,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for CommunityMemberRefTier<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for CommunityMemberRefTier<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for CommunityMemberRefTier<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for CommunityMemberRefTier<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for CommunityMemberRefTier<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for CommunityMemberRefTier<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = CommunityMemberRefTier<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            CommunityMemberRefTier::Headliner => CommunityMemberRefTier::Headliner,
+            CommunityMemberRefTier::Core => CommunityMemberRefTier::Core,
+            CommunityMemberRefTier::Rising => CommunityMemberRefTier::Rising,
+            CommunityMemberRefTier::Other(v) => CommunityMemberRefTier::Other(v.into_static()),
+        }
+    }
+}
+
 /// Summary card for an active community in the Catbird intelligence catalog. Contains only DIDs and AT-URI skeletons for viewer-aware client hydration.
 
 #[derive(
@@ -237,6 +325,9 @@ where
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct CommunitySummary<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// How many accounts in this community the viewer already follows. Present only when the server personalizes the community for the viewer; those accounts are left out of sampleAccountDids.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub already_following_count: core::option::Option<i64>,
     pub community_id: i64,
     pub curated_list_tags: Vec<S>,
     pub description: S,
@@ -587,6 +678,17 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Com
         lexicon_doc_blue_catbird_intel_defs()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.already_following_count {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "already_following_count",
+                    ),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
         {
             let value = &self.community_id;
             if *value < 0i64 {
@@ -1175,6 +1277,7 @@ pub struct CommunityMemberRefBuilder<
         core::option::Option<i64>,
         core::option::Option<CommunityMemberRefRole<S>>,
         core::option::Option<jacquard_common::types::string::AtUri<S>>,
+        core::option::Option<CommunityMemberRefTier<S>>,
         core::option::Option<S>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -1201,7 +1304,7 @@ impl CommunityMemberRefBuilder<community_member_ref_state::Empty, jacquard_commo
     pub fn new() -> Self {
         CommunityMemberRefBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -1212,7 +1315,7 @@ impl<S: jacquard_common::BosStr> CommunityMemberRefBuilder<community_member_ref_
     pub fn builder() -> Self {
         CommunityMemberRefBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -1373,6 +1476,21 @@ impl<St: community_member_ref_state::State, S: jacquard_common::BosStr>
     }
 }
 
+impl<St: community_member_ref_state::State, S: jacquard_common::BosStr>
+    CommunityMemberRefBuilder<St, S>
+{
+    /// Set the `tier` field (optional)
+    pub fn tier(mut self, value: impl Into<Option<CommunityMemberRefTier<S>>>) -> Self {
+        self._fields.8 = value.into();
+        self
+    }
+    /// Set the `tier` field to an Option value (optional)
+    pub fn maybe_tier(mut self, value: Option<CommunityMemberRefTier<S>>) -> Self {
+        self._fields.8 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> CommunityMemberRefBuilder<St, S>
 where
     St: community_member_ref_state::State,
@@ -1383,7 +1501,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> CommunityMemberRefBuilder<community_member_ref_state::SetWhyPicked<St>, S> {
-        self._fields.8 = ::core::option::Option::Some(value.into());
+        self._fields.9 = ::core::option::Option::Some(value.into());
         CommunityMemberRefBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -1415,7 +1533,8 @@ where
             repost_share_bps: self._fields.5.unwrap(),
             role: self._fields.6.unwrap(),
             sample_post_uri: self._fields.7,
-            why_picked: self._fields.8.unwrap(),
+            tier: self._fields.8,
+            why_picked: self._fields.9.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -1436,7 +1555,8 @@ where
             repost_share_bps: self._fields.5.unwrap(),
             role: self._fields.6.unwrap(),
             sample_post_uri: self._fields.7,
-            why_picked: self._fields.8.unwrap(),
+            tier: self._fields.8,
+            why_picked: self._fields.9.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -1553,6 +1673,19 @@ fn lexicon_doc_blue_catbird_intel_defs() -> jacquard_lexicon::lexicon::LexiconDo
                         );
                         map.insert(
                             ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "tier",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "How established the account is within the community: a headliner is widely followed, core is a steady regular, rising is a smaller account gaining followers.",
+                                    ),
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                 "whyPicked",
                             ),
                             ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
@@ -1599,6 +1732,15 @@ fn lexicon_doc_blue_catbird_intel_defs() -> jacquard_lexicon::lexicon::LexiconDo
                     properties: {
                         #[allow(unused_mut)]
                         let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "alreadyFollowingCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                ..Default::default()
+                            }),
+                        );
                         map.insert(
                             ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                 "communityId",
@@ -2475,6 +2617,7 @@ pub struct CommunitySummaryBuilder<
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
         core::option::Option<i64>,
+        core::option::Option<i64>,
         core::option::Option<Vec<S>>,
         core::option::Option<S>,
         core::option::Option<i64>,
@@ -2517,7 +2660,7 @@ impl CommunitySummaryBuilder<community_summary_state::Empty, jacquard_common::De
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None,
+                None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -2531,10 +2674,25 @@ impl<S: jacquard_common::BosStr> CommunitySummaryBuilder<community_summary_state
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None,
+                None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: community_summary_state::State, S: jacquard_common::BosStr>
+    CommunitySummaryBuilder<St, S>
+{
+    /// Set the `alreadyFollowingCount` field (optional)
+    pub fn already_following_count(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `alreadyFollowingCount` field to an Option value (optional)
+    pub fn maybe_already_following_count(mut self, value: Option<i64>) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -2548,7 +2706,7 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetCommunityId<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2567,7 +2725,7 @@ where
         mut self,
         value: impl Into<Vec<S>>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetCuratedListTags<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2586,7 +2744,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetDescription<St>, S> {
-        self._fields.2 = ::core::option::Option::Some(value.into());
+        self._fields.3 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2605,7 +2763,7 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetEligibleCount<St>, S> {
-        self._fields.3 = ::core::option::Option::Some(value.into());
+        self._fields.4 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2624,7 +2782,7 @@ where
         mut self,
         value: impl Into<Vec<jacquard_common::types::string::AtUri<S>>>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetFeedGeneratorUris<St>, S> {
-        self._fields.4 = ::core::option::Option::Some(value.into());
+        self._fields.5 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2643,7 +2801,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetMacroCategory<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2662,7 +2820,7 @@ where
         mut self,
         value: impl Into<Vec<i64>>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetNeighborCommunityIds<St>, S> {
-        self._fields.6 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2681,7 +2839,7 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetPostCoherenceBps<St>, S> {
-        self._fields.7 = ::core::option::Option::Some(value.into());
+        self._fields.8 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2700,7 +2858,7 @@ where
         mut self,
         value: impl Into<Vec<jacquard_common::types::string::Did<S>>>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetSampleAccountDids<St>, S> {
-        self._fields.8 = ::core::option::Option::Some(value.into());
+        self._fields.9 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2719,7 +2877,7 @@ where
         mut self,
         value: impl Into<Vec<jacquard_common::types::string::AtUri<S>>>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetSamplePostUris<St>, S> {
-        self._fields.9 = ::core::option::Option::Some(value.into());
+        self._fields.10 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2738,7 +2896,7 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetSceneId<St>, S> {
-        self._fields.10 = ::core::option::Option::Some(value.into());
+        self._fields.11 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2757,7 +2915,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetSceneSlug<St>, S> {
-        self._fields.11 = ::core::option::Option::Some(value.into());
+        self._fields.12 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2776,7 +2934,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetSceneTitle<St>, S> {
-        self._fields.12 = ::core::option::Option::Some(value.into());
+        self._fields.13 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2795,7 +2953,7 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetSocialCoherenceBps<St>, S> {
-        self._fields.13 = ::core::option::Option::Some(value.into());
+        self._fields.14 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2814,7 +2972,7 @@ where
         mut self,
         value: impl Into<Vec<jacquard_common::types::string::AtUri<S>>>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetStarterPackUris<St>, S> {
-        self._fields.14 = ::core::option::Option::Some(value.into());
+        self._fields.15 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2833,7 +2991,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetSymbolName<St>, S> {
-        self._fields.15 = ::core::option::Option::Some(value.into());
+        self._fields.16 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2852,7 +3010,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> CommunitySummaryBuilder<community_summary_state::SetTitle<St>, S> {
-        self._fields.16 = ::core::option::Option::Some(value.into());
+        self._fields.17 = ::core::option::Option::Some(value.into());
         CommunitySummaryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2885,23 +3043,24 @@ where
     /// Build the final struct.
     pub fn build(self) -> CommunitySummary<S> {
         CommunitySummary {
-            community_id: self._fields.0.unwrap(),
-            curated_list_tags: self._fields.1.unwrap(),
-            description: self._fields.2.unwrap(),
-            eligible_count: self._fields.3.unwrap(),
-            feed_generator_uris: self._fields.4.unwrap(),
-            macro_category: self._fields.5.unwrap(),
-            neighbor_community_ids: self._fields.6.unwrap(),
-            post_coherence_bps: self._fields.7.unwrap(),
-            sample_account_dids: self._fields.8.unwrap(),
-            sample_post_uris: self._fields.9.unwrap(),
-            scene_id: self._fields.10.unwrap(),
-            scene_slug: self._fields.11.unwrap(),
-            scene_title: self._fields.12.unwrap(),
-            social_coherence_bps: self._fields.13.unwrap(),
-            starter_pack_uris: self._fields.14.unwrap(),
-            symbol_name: self._fields.15.unwrap(),
-            title: self._fields.16.unwrap(),
+            already_following_count: self._fields.0,
+            community_id: self._fields.1.unwrap(),
+            curated_list_tags: self._fields.2.unwrap(),
+            description: self._fields.3.unwrap(),
+            eligible_count: self._fields.4.unwrap(),
+            feed_generator_uris: self._fields.5.unwrap(),
+            macro_category: self._fields.6.unwrap(),
+            neighbor_community_ids: self._fields.7.unwrap(),
+            post_coherence_bps: self._fields.8.unwrap(),
+            sample_account_dids: self._fields.9.unwrap(),
+            sample_post_uris: self._fields.10.unwrap(),
+            scene_id: self._fields.11.unwrap(),
+            scene_slug: self._fields.12.unwrap(),
+            scene_title: self._fields.13.unwrap(),
+            social_coherence_bps: self._fields.14.unwrap(),
+            starter_pack_uris: self._fields.15.unwrap(),
+            symbol_name: self._fields.16.unwrap(),
+            title: self._fields.17.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -2914,23 +3073,24 @@ where
         >,
     ) -> CommunitySummary<S> {
         CommunitySummary {
-            community_id: self._fields.0.unwrap(),
-            curated_list_tags: self._fields.1.unwrap(),
-            description: self._fields.2.unwrap(),
-            eligible_count: self._fields.3.unwrap(),
-            feed_generator_uris: self._fields.4.unwrap(),
-            macro_category: self._fields.5.unwrap(),
-            neighbor_community_ids: self._fields.6.unwrap(),
-            post_coherence_bps: self._fields.7.unwrap(),
-            sample_account_dids: self._fields.8.unwrap(),
-            sample_post_uris: self._fields.9.unwrap(),
-            scene_id: self._fields.10.unwrap(),
-            scene_slug: self._fields.11.unwrap(),
-            scene_title: self._fields.12.unwrap(),
-            social_coherence_bps: self._fields.13.unwrap(),
-            starter_pack_uris: self._fields.14.unwrap(),
-            symbol_name: self._fields.15.unwrap(),
-            title: self._fields.16.unwrap(),
+            already_following_count: self._fields.0,
+            community_id: self._fields.1.unwrap(),
+            curated_list_tags: self._fields.2.unwrap(),
+            description: self._fields.3.unwrap(),
+            eligible_count: self._fields.4.unwrap(),
+            feed_generator_uris: self._fields.5.unwrap(),
+            macro_category: self._fields.6.unwrap(),
+            neighbor_community_ids: self._fields.7.unwrap(),
+            post_coherence_bps: self._fields.8.unwrap(),
+            sample_account_dids: self._fields.9.unwrap(),
+            sample_post_uris: self._fields.10.unwrap(),
+            scene_id: self._fields.11.unwrap(),
+            scene_slug: self._fields.12.unwrap(),
+            scene_title: self._fields.13.unwrap(),
+            social_coherence_bps: self._fields.14.unwrap(),
+            starter_pack_uris: self._fields.15.unwrap(),
+            symbol_name: self._fields.16.unwrap(),
+            title: self._fields.17.unwrap(),
             extra_data: Some(extra_data),
         }
     }

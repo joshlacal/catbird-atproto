@@ -22,4 +22,5 @@ pub const COLLECTIONS: &[&str] = &[
     "blue.catbird.labyrinth.attachmentManifest",
     "blue.catbird.labyrinth.readState",
     "blue.catbird.labyrinth.circleOwnerState",
+    "blue.catbird.labyrinth.inviteLinkSecret",
 ];

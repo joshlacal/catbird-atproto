@@ -171,6 +171,8 @@ pub enum WakePayloadWakeKind<S: jacquard_common::BosStr = jacquard_common::Defau
     ControlTransition,
     DirectRequest,
     Welcome,
+    GroupJoinFulfillmentNeeded,
+    GroupJoinRequestPending,
     Other(S),
 }
 
@@ -181,6 +183,8 @@ impl<S: jacquard_common::BosStr> WakePayloadWakeKind<S> {
             Self::ControlTransition => "controlTransition",
             Self::DirectRequest => "directRequest",
             Self::Welcome => "welcome",
+            Self::GroupJoinFulfillmentNeeded => "group_join_fulfillment_needed",
+            Self::GroupJoinRequestPending => "group_join_request_pending",
             Self::Other(s) => s.as_ref(),
         }
     }
@@ -191,6 +195,8 @@ impl<S: jacquard_common::BosStr> WakePayloadWakeKind<S> {
             "controlTransition" => Self::ControlTransition,
             "directRequest" => Self::DirectRequest,
             "welcome" => Self::Welcome,
+            "group_join_fulfillment_needed" => Self::GroupJoinFulfillmentNeeded,
+            "group_join_request_pending" => Self::GroupJoinRequestPending,
             _ => Self::Other(s),
         }
     }
@@ -247,6 +253,12 @@ where
             WakePayloadWakeKind::ControlTransition => WakePayloadWakeKind::ControlTransition,
             WakePayloadWakeKind::DirectRequest => WakePayloadWakeKind::DirectRequest,
             WakePayloadWakeKind::Welcome => WakePayloadWakeKind::Welcome,
+            WakePayloadWakeKind::GroupJoinFulfillmentNeeded => {
+                WakePayloadWakeKind::GroupJoinFulfillmentNeeded
+            }
+            WakePayloadWakeKind::GroupJoinRequestPending => {
+                WakePayloadWakeKind::GroupJoinRequestPending
+            }
             WakePayloadWakeKind::Other(v) => WakePayloadWakeKind::Other(v.into_static()),
         }
     }
