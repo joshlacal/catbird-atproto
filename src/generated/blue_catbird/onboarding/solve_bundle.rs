@@ -16,8 +16,10 @@ pub struct SolveBundle<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub controls:
         core::option::Option<crate::generated::blue_catbird::onboarding::BundleControls<S>>,
+    /// Accounts the viewer removed. None of them is returned; the next account in the same community takes the place.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub excluded_dids: core::option::Option<Vec<jacquard_common::types::string::Did<S>>>,
+    /// Accounts the viewer chose to add. Each one is included in follows.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub pinned_dids: core::option::Option<Vec<jacquard_common::types::string::Did<S>>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
@@ -27,7 +29,7 @@ pub struct SolveBundle<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     pub swipes: core::option::Option<
         Vec<crate::generated::blue_catbird::onboarding::CalibrationSwipeAnswer<S>>,
     >,
-    ///  Defaults to `24`.
+    /// Total number of follows wanted. When left out, a server that supports per-community sizing follows a fixed number of accounts from each selected community instead.  Defaults to `24`.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     #[serde(default = "_default_solve_bundle_target_size")]
     pub target_size: core::option::Option<i64>,
@@ -52,6 +54,13 @@ pub struct SolveBundle<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct SolveBundleOutput<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// How many accounts in the selected communities the viewer already follows. Those accounts are left out of follows.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub already_following_in_scenes: core::option::Option<i64>,
+    /// Alternate accounts per selected community, in order, for the client to use in place of a follow it cannot make, such as a blocked or muted account. Each entry names its community.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub bench:
+        core::option::Option<Vec<crate::generated::blue_catbird::onboarding::RecommendedFollow<S>>>,
     pub catalog_version: S,
     pub feeds: Vec<crate::generated::blue_catbird::onboarding::RecommendedFeed<S>>,
     pub follows: Vec<crate::generated::blue_catbird::onboarding::RecommendedFollow<S>>,

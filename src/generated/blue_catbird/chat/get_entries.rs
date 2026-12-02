@@ -16,6 +16,11 @@ pub struct GetEntries<S: jacquard_common::BosStr = jacquard_common::DefaultStr> 
     pub actor_device_id: S,
     pub after_seq: i64,
     pub conversation_id: S,
+    /// (min: 0, max: 9007199254740991)
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub deletions_after: core::option::Option<i64>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub include_state: core::option::Option<bool>,
     ///  Defaults to `100`
     #[serde(default = "_default_limit")]
     pub limit: i64,
@@ -29,6 +34,9 @@ pub struct GetEntries<S: jacquard_common::BosStr = jacquard_common::DefaultStr> 
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct GetEntriesOutput<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub conversation_state:
+        core::option::Option<crate::generated::blue_catbird::chat::ConversationStateSnapshot<S>>,
     pub entries: Vec<crate::generated::blue_catbird::chat::ConversationEntry<S>>,
     pub has_more: bool,
     pub next_after_seq: i64,
@@ -99,6 +107,12 @@ pub enum GetEntriesError {
     ),
     #[serde(rename = "NotAuthorized")]
     NotAuthorized(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// The operator has taken this account down. Only deleting the account's own data is still allowed.
+    #[serde(rename = "AccountTakedown")]
+    AccountTakedown(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
@@ -187,6 +201,13 @@ impl core::fmt::Display for GetEntriesError {
             }
             Self::NotAuthorized(msg) => {
                 write!(f, "NotAuthorized")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::AccountTakedown(msg) => {
+                write!(f, "AccountTakedown")?;
                 if let Some(msg) = msg {
                     write!(f, ": {}", msg)?;
                 }
@@ -341,6 +362,8 @@ pub struct GetEntriesBuilder<
         core::option::Option<i64>,
         core::option::Option<S>,
         core::option::Option<i64>,
+        core::option::Option<bool>,
+        core::option::Option<i64>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -364,7 +387,7 @@ impl GetEntriesBuilder<get_entries_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         GetEntriesBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None),
+            _fields: (None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -375,7 +398,7 @@ impl<S: jacquard_common::BosStr> GetEntriesBuilder<get_entries_state::Empty, S> 
     pub fn builder() -> Self {
         GetEntriesBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None),
+            _fields: (None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -438,6 +461,32 @@ where
     }
 }
 
+impl<St: get_entries_state::State, S: jacquard_common::BosStr> GetEntriesBuilder<St, S> {
+    /// Set the `deletionsAfter` field (optional)
+    pub fn deletions_after(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.3 = value.into();
+        self
+    }
+    /// Set the `deletionsAfter` field to an Option value (optional)
+    pub fn maybe_deletions_after(mut self, value: Option<i64>) -> Self {
+        self._fields.3 = value;
+        self
+    }
+}
+
+impl<St: get_entries_state::State, S: jacquard_common::BosStr> GetEntriesBuilder<St, S> {
+    /// Set the `includeState` field (optional)
+    pub fn include_state(mut self, value: impl Into<Option<bool>>) -> Self {
+        self._fields.4 = value.into();
+        self
+    }
+    /// Set the `includeState` field to an Option value (optional)
+    pub fn maybe_include_state(mut self, value: Option<bool>) -> Self {
+        self._fields.4 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> GetEntriesBuilder<St, S>
 where
     St: get_entries_state::State,
@@ -448,7 +497,7 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> GetEntriesBuilder<get_entries_state::SetLimit<St>, S> {
-        self._fields.3 = ::core::option::Option::Some(value.into());
+        self._fields.5 = ::core::option::Option::Some(value.into());
         GetEntriesBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -471,7 +520,9 @@ where
             actor_device_id: self._fields.0.unwrap(),
             after_seq: self._fields.1.unwrap(),
             conversation_id: self._fields.2.unwrap(),
-            limit: self._fields.3.unwrap(),
+            deletions_after: self._fields.3,
+            include_state: self._fields.4,
+            limit: self._fields.5.unwrap(),
         }
     }
 }

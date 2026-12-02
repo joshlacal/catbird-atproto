@@ -111,6 +111,91 @@ fn labyrinth_namespace_exports_representative_dtos() {
 }
 
 #[cfg(feature = "namespace-bluecatbird")]
+#[test]
+fn invite_link_and_join_add_surface_exports_all_nine_endpoints_and_entries() {
+    fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::create_invite_link::CreateInviteLinkOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::revoke_invite_link::RevokeInviteLinkOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::get_invite_link_preview::GetInviteLinkPreviewOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::list_invite_links::ListInviteLinksOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::redeem_invite_link::RedeemInviteLinkOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::resolve_join_request::ResolveJoinRequestOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::withdraw_join_request::WithdrawJoinRequestOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::list_join_requests::ListJoinRequestsOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::chat::list_own_join_requests::ListOwnJoinRequestsOutput<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::generated::blue_catbird::chat::InviteLinkCreatedEntry<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::generated::blue_catbird::chat::InviteLinkRevokedEntry<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::generated::blue_catbird::chat::InviteLinkRedemptionEntry<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::generated::blue_catbird::chat::JoinRequestApprovedEntry<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::generated::blue_catbird::chat::JoinRequestEvent<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::labyrinth::invite_link_secret::InviteLinkSecret<
+            jacquard_common::DefaultStr,
+        >,
+    >();
+    assert_serde::<
+        catbird_atproto::blue_catbird::push::deliver::WakePayload<jacquard_common::DefaultStr>,
+    >();
+}
+
+#[cfg(feature = "namespace-bluecatbird")]
 fn base64_std(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

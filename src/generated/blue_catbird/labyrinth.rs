@@ -44,6 +44,7 @@ pub mod get_recovery_share_capabilities;
 pub mod get_space_membership;
 pub mod get_thread_storage;
 pub mod get_virtual_device;
+pub mod invite_link_secret;
 pub mod labyrinth_relay;
 pub mod list_batches;
 pub mod list_devices;

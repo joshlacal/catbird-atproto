@@ -13,6 +13,9 @@
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct SendMessage<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub acknowledge:
+        core::option::Option<crate::generated::blue_catbird::chat::PiggybackedEntryAck<S>>,
     pub signed_request: crate::generated::blue_catbird::chat::SignedApplicationSend<S>,
     #[serde(
         flatten,
@@ -35,7 +38,11 @@ pub struct SendMessage<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct SendMessageOutput<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub acknowledged_seq: core::option::Option<i64>,
     pub entry: crate::generated::blue_catbird::chat::ApplicationEntry<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub pruned_count: core::option::Option<i64>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub sequencer_receipt:
         core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
@@ -166,6 +173,12 @@ pub enum SendMessageError {
     ),
     #[serde(rename = "NotAuthorized")]
     NotAuthorized(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// The operator has taken this account down. Only deleting the account's own data is still allowed.
+    #[serde(rename = "AccountTakedown")]
+    AccountTakedown(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
@@ -343,6 +356,13 @@ impl core::fmt::Display for SendMessageError {
                 }
                 Ok(())
             }
+            Self::AccountTakedown(msg) => {
+                write!(f, "AccountTakedown")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
             Self::DeviceBindingMismatch(msg) => {
                 write!(f, "DeviceBindingMismatch")?;
                 if let Some(msg) = msg {
@@ -443,7 +463,10 @@ pub struct SendMessageBuilder<
     S: jacquard_common::BosStr = jacquard_common::DefaultStr,
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
-    _fields: (core::option::Option<crate::generated::blue_catbird::chat::SignedApplicationSend<S>>,),
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::PiggybackedEntryAck<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedApplicationSend<S>>,
+    ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
 
@@ -466,7 +489,7 @@ impl SendMessageBuilder<send_message_state::Empty, jacquard_common::DefaultStr> 
     pub fn new() -> Self {
         SendMessageBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -477,9 +500,28 @@ impl<S: jacquard_common::BosStr> SendMessageBuilder<send_message_state::Empty, S
     pub fn builder() -> Self {
         SendMessageBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: send_message_state::State, S: jacquard_common::BosStr> SendMessageBuilder<St, S> {
+    /// Set the `acknowledge` field (optional)
+    pub fn acknowledge(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::PiggybackedEntryAck<S>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `acknowledge` field to an Option value (optional)
+    pub fn maybe_acknowledge(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::PiggybackedEntryAck<S>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -493,7 +535,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::SignedApplicationSend<S>>,
     ) -> SendMessageBuilder<send_message_state::SetSignedRequest<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         SendMessageBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -510,7 +552,8 @@ where
     /// Build the final struct.
     pub fn build(self) -> SendMessage<S> {
         SendMessage {
-            signed_request: self._fields.0.unwrap(),
+            acknowledge: self._fields.0,
+            signed_request: self._fields.1.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -523,7 +566,8 @@ where
         >,
     ) -> SendMessage<S> {
         SendMessage {
-            signed_request: self._fields.0.unwrap(),
+            acknowledge: self._fields.0,
+            signed_request: self._fields.1.unwrap(),
             extra_data: Some(extra_data),
         }
     }

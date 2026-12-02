@@ -48,6 +48,9 @@ pub struct PurgeMailbox<S: jacquard_common::BosStr = jacquard_common::DefaultStr
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct PurgeMailboxOutput<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Epoch number the caller's next epoch head must use: 0 if the account has never had a chain purged, otherwise the rollback floor plus one. Optional only for compatibility with servers that predate it.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub restart_epoch_number: core::option::Option<i64>,
     #[serde(
         flatten,
         default,

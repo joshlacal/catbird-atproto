@@ -33,6 +33,9 @@ pub struct GetConversationStateOutput<S: jacquard_common::BosStr = jacquard_comm
     /// Present only if more account deletions remain. Equal to the sequence of the last entry in accountDeletions. Pass this value as deletionsAfter to fetch the next page.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub deletions_cursor: core::option::Option<i64>,
+    /// Number of currently pending approvalRequired join requests for this group. Present for active admins of group conversations; omitted for non-admins, direct conversations, and older servers.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub pending_join_request_count: core::option::Option<i64>,
     /// Open unexpired leaf recoveries bound to the current coordinate, visible only to an active concrete device leaf that may fulfill them. Excludes the requesting exact device, but includes other devices of the same DID. Ordered oldest first; successful fulfillment changes the coordinate and stale requests must be renewed. Absent on older servers; empty for logical participants without a current concrete leaf. This is separate from the exact-target-device getLeafRecoveryInbox and grants no additional application history.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub pending_leaf_recovery_requests:
@@ -107,6 +110,12 @@ pub enum GetConversationStateError {
     ),
     #[serde(rename = "NotAuthorized")]
     NotAuthorized(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// The operator has taken this account down. Only deleting the account's own data is still allowed.
+    #[serde(rename = "AccountTakedown")]
+    AccountTakedown(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
@@ -195,6 +204,13 @@ impl core::fmt::Display for GetConversationStateError {
             }
             Self::NotAuthorized(msg) => {
                 write!(f, "NotAuthorized")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::AccountTakedown(msg) => {
+                write!(f, "AccountTakedown")?;
                 if let Some(msg) = msg {
                     write!(f, ": {}", msg)?;
                 }
