@@ -48,7 +48,8 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          ref: d0de61f1abf1b15defb09b9d6312c978ba345a7f
+          # Match the generated union used by the pinned native main.
+          ref: e1e2368f99d160113d915e387a86efbca26e31cf
           path: PetrelCatbird
           persist-credentials: false
       - uses: actions/checkout@v4
