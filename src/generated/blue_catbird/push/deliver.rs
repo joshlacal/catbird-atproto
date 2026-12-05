@@ -173,6 +173,7 @@ pub enum WakePayloadWakeKind<S: jacquard_common::BosStr = jacquard_common::Defau
     Welcome,
     GroupJoinFulfillmentNeeded,
     GroupJoinRequestPending,
+    DeviceAdded,
     Other(S),
 }
 
@@ -185,6 +186,7 @@ impl<S: jacquard_common::BosStr> WakePayloadWakeKind<S> {
             Self::Welcome => "welcome",
             Self::GroupJoinFulfillmentNeeded => "group_join_fulfillment_needed",
             Self::GroupJoinRequestPending => "group_join_request_pending",
+            Self::DeviceAdded => "deviceAdded",
             Self::Other(s) => s.as_ref(),
         }
     }
@@ -197,6 +199,7 @@ impl<S: jacquard_common::BosStr> WakePayloadWakeKind<S> {
             "welcome" => Self::Welcome,
             "group_join_fulfillment_needed" => Self::GroupJoinFulfillmentNeeded,
             "group_join_request_pending" => Self::GroupJoinRequestPending,
+            "deviceAdded" => Self::DeviceAdded,
             _ => Self::Other(s),
         }
     }
@@ -259,6 +262,7 @@ where
             WakePayloadWakeKind::GroupJoinRequestPending => {
                 WakePayloadWakeKind::GroupJoinRequestPending
             }
+            WakePayloadWakeKind::DeviceAdded => WakePayloadWakeKind::DeviceAdded,
             WakePayloadWakeKind::Other(v) => WakePayloadWakeKind::Other(v.into_static()),
         }
     }
