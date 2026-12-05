@@ -33,7 +33,10 @@ pub struct CloseReports<S: jacquard_common::BosStr = jacquard_common::DefaultStr
     /// Optional metadata for the report activities. Lifecycle and resolution fields are controlled by the service.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub meta: core::option::Option<jacquard_common::types::value::Data<S>>,
-    /// If nonempty, only reports of the given report types (fully qualified reason NSIDs) are closed. When omitted or empty, all eligible reports in the requested subject scope are targeted, except excludedReportTypes. Assigned and escalated reports are always excluded.
+    /// An explicitly targeted report in the requested subject scope. It is included even if assigned, escalated, or not in reportTypes; excludedReportTypes still applies.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub report_id: core::option::Option<i64>,
+    /// If nonempty, eligible reports of the given report types (fully qualified reason NSIDs) are closed, in addition to reportId. When omitted or empty, all eligible reports in the requested subject scope are targeted, except excludedReportTypes. Assigned, escalated, and actively assigned reports are excluded unless explicitly targeted by reportId.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub report_types: core::option::Option<Vec<S>>,
     /// Subject DID (account-level reports) or AT-URI (record-level reports) whose reports should be closed.
@@ -159,6 +162,7 @@ pub struct CloseReportsBuilder<
         core::option::Option<S>,
         core::option::Option<bool>,
         core::option::Option<jacquard_common::types::value::Data<S>>,
+        core::option::Option<i64>,
         core::option::Option<Vec<S>>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
     ),
@@ -184,7 +188,7 @@ impl CloseReportsBuilder<close_reports_state::Empty, jacquard_common::DefaultStr
     pub fn new() -> Self {
         CloseReportsBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -195,7 +199,7 @@ impl<S: jacquard_common::BosStr> CloseReportsBuilder<close_reports_state::Empty,
     pub fn builder() -> Self {
         CloseReportsBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -283,14 +287,27 @@ impl<St: close_reports_state::State, S: jacquard_common::BosStr> CloseReportsBui
 }
 
 impl<St: close_reports_state::State, S: jacquard_common::BosStr> CloseReportsBuilder<St, S> {
+    /// Set the `reportId` field (optional)
+    pub fn report_id(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.6 = value.into();
+        self
+    }
+    /// Set the `reportId` field to an Option value (optional)
+    pub fn maybe_report_id(mut self, value: Option<i64>) -> Self {
+        self._fields.6 = value;
+        self
+    }
+}
+
+impl<St: close_reports_state::State, S: jacquard_common::BosStr> CloseReportsBuilder<St, S> {
     /// Set the `reportTypes` field (optional)
     pub fn report_types(mut self, value: impl Into<Option<Vec<S>>>) -> Self {
-        self._fields.6 = value.into();
+        self._fields.7 = value.into();
         self
     }
     /// Set the `reportTypes` field to an Option value (optional)
     pub fn maybe_report_types(mut self, value: Option<Vec<S>>) -> Self {
-        self._fields.6 = value;
+        self._fields.7 = value;
         self
     }
 }
@@ -305,7 +322,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::UriValue<S>>,
     ) -> CloseReportsBuilder<close_reports_state::SetSubject<St>, S> {
-        self._fields.7 = ::core::option::Option::Some(value.into());
+        self._fields.8 = ::core::option::Option::Some(value.into());
         CloseReportsBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -328,8 +345,9 @@ where
             internal_note: self._fields.3,
             is_automated: self._fields.4.or_else(|| Some(false)),
             meta: self._fields.5,
-            report_types: self._fields.6,
-            subject: self._fields.7.unwrap(),
+            report_id: self._fields.6,
+            report_types: self._fields.7,
+            subject: self._fields.8.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -348,8 +366,9 @@ where
             internal_note: self._fields.3,
             is_automated: self._fields.4.or_else(|| Some(false)),
             meta: self._fields.5,
-            report_types: self._fields.6,
-            subject: self._fields.7.unwrap(),
+            report_id: self._fields.6,
+            report_types: self._fields.7,
+            subject: self._fields.8.unwrap(),
             extra_data: Some(extra_data),
         }
     }

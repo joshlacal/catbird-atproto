@@ -6,10 +6,13 @@
 // Any manual changes will be overwritten on the next regeneration.
 
 //! Generated bindings for the `tools.ozone.inbox` Lexicon namespace/module.
+pub mod ack_push_notifications;
 pub mod appeal_actioned_subject;
+pub mod claim_push_notifications;
 pub mod get_account_status;
 pub mod get_actioned_subject;
 pub mod get_notification_preferences;
+pub mod get_push_preference;
 pub mod get_report;
 pub mod get_unread_count;
 pub mod list_actioned_subjects;

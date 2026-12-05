@@ -96,6 +96,9 @@ pub struct ExternalRecord<S: jacquard_common::BosStr = jacquard_common::DefaultS
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct View<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Hydrated modality-specific data for the external embed, when available.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub data: core::option::Option<ViewData<S>>,
     pub external: crate::generated::app_bsky::embed::external::ViewExternal<S>,
     #[serde(
         flatten,
@@ -109,6 +112,27 @@ pub struct View<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
             jacquard_common::types::value::Data<S>,
         >,
     >,
+}
+
+#[jacquard_derive::open_union]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    tag = "$type",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub enum ViewData<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(rename = "app.bsky.embed.external#viewArticle")]
+    ViewArticle(Box<crate::generated::app_bsky::embed::external::ViewArticle<S>>),
+    #[serde(rename = "app.bsky.embed.external#viewArticlePublication")]
+    ViewArticlePublication(
+        Box<crate::generated::app_bsky::embed::external::ViewArticlePublication<S>>,
+    ),
+    #[serde(rename = "app.bsky.embed.external#viewGallery")]
+    ViewGallery(Box<crate::generated::app_bsky::embed::external::ViewGallery<S>>),
+    #[serde(rename = "app.bsky.embed.external#viewLivestream")]
+    ViewLivestream(Box<crate::generated::app_bsky::embed::external::ViewLivestream<S>>),
 }
 
 #[derive(
@@ -134,9 +158,12 @@ pub struct ViewArticle<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     pub labels: core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub like_count: core::option::Option<i64>,
-    /// Available profile previews. Selected deterministically by DID; not a ranking.
+    /// Available profile previews. Selected deterministically by DID; not a ranking. Deprecated: use viewer.knownLikers instead.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub likers: core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
+    /// Best-effort provider domain for cosmetic attribution, such as pckt.blog. Not verified provenance.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub provider_id: core::option::Option<S>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub publisher: core::option::Option<
         crate::generated::app_bsky::embed::external::ViewArticlePublication<S>,
@@ -147,6 +174,10 @@ pub struct ViewArticle<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub updated_at: core::option::Option<jacquard_common::types::string::Datetime>,
     pub uri: jacquard_common::types::string::UriValue<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub viewer: core::option::Option<
+        crate::generated::app_bsky::embed::external::ViewArticleViewerState<S>,
+    >,
     #[serde(
         flatten,
         default,
@@ -184,6 +215,9 @@ pub struct ViewArticlePublication<S: jacquard_common::BosStr = jacquard_common::
     pub labels: core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub logo: core::option::Option<jacquard_common::types::string::UriValue<S>>,
+    /// Best-effort provider domain for cosmetic attribution, such as pckt.blog. Not verified provenance.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub provider_id: core::option::Option<S>,
     /// Available profile previews. Selected deterministically by DID; not a ranking.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub subscribers:
@@ -198,6 +232,10 @@ pub struct ViewArticlePublication<S: jacquard_common::BosStr = jacquard_common::
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub updated_at: core::option::Option<jacquard_common::types::string::Datetime>,
     pub uri: jacquard_common::types::string::UriValue<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub viewer: core::option::Option<
+        crate::generated::app_bsky::embed::external::ViewArticlePublicationViewerState<S>,
+    >,
     #[serde(
         flatten,
         default,
@@ -243,6 +281,90 @@ pub struct ViewArticlePublicationTheme<S: jacquard_common::BosStr = jacquard_com
         flatten,
         default,
         deserialize_with = "deserialize_view_article_publication_theme_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Metadata about the requesting account's relationship with the subject publication. Only has meaningful content for authed requests.
+
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Default,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct ViewArticlePublicationViewerState<
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    /// Total number of accounts the requesting account follows that subscribed to the subject, including those in knownSubscribers.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub known_subscriber_count: core::option::Option<i64>,
+    /// Up to 3 accounts the requesting account follows that subscribed to the subject, newest first. Never includes the requesting account.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub known_subscribers:
+        core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
+    /// The requesting account's site.standard.graph.subscription record for this publication, if subscribed.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub subscription: core::option::Option<jacquard_common::types::string::AtUri<S>>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_view_article_publication_viewer_state_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Metadata about the requesting account's relationship with the subject article. Only has meaningful content for authed requests.
+
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Default,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct ViewArticleViewerState<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Total number of accounts the requesting account follows that recommended the subject, including those in knownLikers.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub known_liker_count: core::option::Option<i64>,
+    /// Up to 3 accounts the requesting account follows that recommended the subject, newest first. Never includes the requesting account.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub known_likers:
+        core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
+    /// The requesting account's site.standard.graph.recommend record for this article, if recommended.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub like: core::option::Option<jacquard_common::types::string::AtUri<S>>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_view_article_viewer_state_extra_data",
         skip_serializing_if = "core::option::Option::is_none"
     )]
     pub extra_data: core::option::Option<
@@ -403,13 +525,23 @@ pub struct ViewGallery<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     pub labels: core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub like_count: core::option::Option<i64>,
-    /// Available profile previews. Selected deterministically by DID; not a ranking.
+    /// Available profile previews. Selected deterministically by DID; not a ranking. Deprecated: use viewer.knownLikers instead.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub likers: core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
+    /// Total number of gallery item backlinks, independent of the items included in this view.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub photo_count: core::option::Option<i64>,
+    /// Best-effort provider domain for cosmetic attribution, such as grain.social. Not verified provenance.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub provider_id: core::option::Option<S>,
     pub title: S,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub updated_at: core::option::Option<jacquard_common::types::string::Datetime>,
     pub uri: jacquard_common::types::string::UriValue<S>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub viewer: core::option::Option<
+        crate::generated::app_bsky::embed::external::ViewGalleryViewerState<S>,
+    >,
     #[serde(
         flatten,
         default,
@@ -455,6 +587,47 @@ pub struct ViewGalleryImage<S: jacquard_common::BosStr = jacquard_common::Defaul
     >,
 }
 
+/// Metadata about the requesting account's relationship with the subject gallery. Only has meaningful content for authed requests.
+
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Default,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct ViewGalleryViewerState<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Total number of accounts the requesting account follows that favorited the subject, including those in knownLikers.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub known_liker_count: core::option::Option<i64>,
+    /// Up to 3 accounts the requesting account follows that favorited the subject, newest first. Never includes the requesting account.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub known_likers:
+        core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
+    /// The requesting account's social.grain.favorite record for this gallery, if favorited.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub like: core::option::Option<jacquard_common::types::string::AtUri<S>>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_view_gallery_viewer_state_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
 )]
@@ -480,6 +653,12 @@ pub struct ViewLivestream<S: jacquard_common::BosStr = jacquard_common::DefaultS
     pub image: core::option::Option<jacquard_common::types::string::UriValue<S>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub labels: core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
+    /// When the livestream last reported that it was live. A livestream without endedAt is considered active until two minutes after its last heartbeat; clients can apply the same window to tell whether a cached view is still live.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub last_seen_at: core::option::Option<jacquard_common::types::string::Datetime>,
+    /// Best-effort provider domain for cosmetic attribution, such as stream.place. Not verified provenance.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub provider_id: core::option::Option<S>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub started_at: core::option::Option<jacquard_common::types::string::Datetime>,
     pub title: S,
@@ -689,6 +868,16 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Vie
                 });
             }
         }
+        if let Some(ref value) = self.provider_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 128usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("provider_id"),
+                    max: 128usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         if let Some(ref value) = self.reading_time {
             if *value < 1i64 {
                 return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
@@ -715,6 +904,16 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
         lexicon_doc_app_bsky_embed_external()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.provider_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 128usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("provider_id"),
+                    max: 128usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         if let Some(ref value) = self.subscribers {
             #[allow(unused_comparisons)]
             if value.len() > 3usize {
@@ -753,6 +952,84 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
         lexicon_doc_app_bsky_embed_external()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for ViewArticlePublicationViewerState<S>
+{
+    fn nsid() -> &'static str {
+        "app.bsky.embed.external"
+    }
+    fn def_name() -> &'static str {
+        "viewArticlePublicationViewerState"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_app_bsky_embed_external()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.known_subscriber_count {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "known_subscriber_count",
+                    ),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.known_subscribers {
+            #[allow(unused_comparisons)]
+            if value.len() > 3usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "known_subscribers",
+                    ),
+                    max: 3usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for ViewArticleViewerState<S>
+{
+    fn nsid() -> &'static str {
+        "app.bsky.embed.external"
+    }
+    fn def_name() -> &'static str {
+        "viewArticleViewerState"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_app_bsky_embed_external()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.known_liker_count {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "known_liker_count",
+                    ),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.known_likers {
+            #[allow(unused_comparisons)]
+            if value.len() > 3usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("known_likers"),
+                    max: 3usize,
+                    actual: value.len(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -834,6 +1111,25 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Vie
                 });
             }
         }
+        if let Some(ref value) = self.photo_count {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("photo_count"),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.provider_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 128usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("provider_id"),
+                    max: 128usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -853,6 +1149,44 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Vie
     }
 }
 
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
+    for ViewGalleryViewerState<S>
+{
+    fn nsid() -> &'static str {
+        "app.bsky.embed.external"
+    }
+    fn def_name() -> &'static str {
+        "viewGalleryViewerState"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_app_bsky_embed_external()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.known_liker_count {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "known_liker_count",
+                    ),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.known_likers {
+            #[allow(unused_comparisons)]
+            if value.len() > 3usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("known_likers"),
+                    max: 3usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for ViewLivestream<S> {
     fn nsid() -> &'static str {
         "app.bsky.embed.external"
@@ -864,6 +1198,16 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Vie
         lexicon_doc_app_bsky_embed_external()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.provider_id {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 128usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("provider_id"),
+                    max: 128usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -1242,30 +1586,49 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("view"),
-                ::jacquard_lexicon::lexicon::LexUserType::Object(
-                    ::jacquard_lexicon::lexicon::LexObject {
-                        required: Some(vec![
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("external"),
-                        ]),
-                        properties: {
-                            #[allow(unused_mut)]
-                            let mut map = ::alloc::collections::BTreeMap::new();
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("external"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
-                                    ::jacquard_lexicon::lexicon::LexRef {
-                                        r#ref: ::jacquard_common::CowStr::new_static(
-                                            "#viewExternal",
-                                        ),
-                                        ..Default::default()
-                                    },
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("external")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "data",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Union(::jacquard_lexicon::lexicon::LexRefUnion {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Hydrated modality-specific data for the external embed, when available.",
+                                    ),
                                 ),
-                            );
-                            map
-                        },
-                        ..Default::default()
+                                refs: vec![
+                                    ::jacquard_common::CowStr::new_static("#viewArticle"),
+                                    ::jacquard_common::CowStr::new_static("#viewArticlePublication"),
+                                    ::jacquard_common::CowStr::new_static("#viewGallery"),
+                                    ::jacquard_common::CowStr::new_static("#viewLivestream")
+                                ],
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "external",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#viewExternal",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
                     },
-                ),
+                    ..Default::default()
+                }),
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("viewArticle"),
@@ -1368,7 +1731,7 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                             ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
                                 description: Some(
                                     ::jacquard_common::CowStr::new_static(
-                                        "Available profile previews. Selected deterministically by DID; not a ranking.",
+                                        "Available profile previews. Selected deterministically by DID; not a ranking. Deprecated: use viewer.knownLikers instead.",
                                     ),
                                 ),
                                 items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
@@ -1378,6 +1741,20 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                                     ..Default::default()
                                 }),
                                 max_length: Some(3usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "providerId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Best-effort provider domain for cosmetic attribution, such as pckt.blog. Not verified provenance.",
+                                    ),
+                                ),
+                                max_length: Some(128usize),
                                 ..Default::default()
                             }),
                         );
@@ -1427,6 +1804,17 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                             ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
                                 format: Some(
                                     ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "viewer",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#viewArticleViewerState",
                                 ),
                                 ..Default::default()
                             }),
@@ -1536,6 +1924,20 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                         );
                         map.insert(
                             ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "providerId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Best-effort provider domain for cosmetic attribution, such as pckt.blog. Not verified provenance.",
+                                    ),
+                                ),
+                                max_length: Some(128usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                 "subscribers",
                             ),
                             ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
@@ -1600,6 +2002,17 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                             ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
                                 format: Some(
                                     ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "viewer",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#viewArticlePublicationViewerState",
                                 ),
                                 ..Default::default()
                             }),
@@ -1673,6 +2086,132 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                         ..Default::default()
                     },
                 ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "viewArticlePublicationViewerState",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Metadata about the requesting account's relationship with the subject publication. Only has meaningful content for authed requests.",
+                        ),
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "knownSubscriberCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "knownSubscribers",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Up to 3 accounts the requesting account follows that subscribed to the subject, newest first. Never includes the requesting account.",
+                                    ),
+                                ),
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "app.bsky.actor.defs#profileViewBasic",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                max_length: Some(3usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "subscription",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The requesting account's site.standard.graph.subscription record for this publication, if subscribed.",
+                                    ),
+                                ),
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::AtUri,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "viewArticleViewerState",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Metadata about the requesting account's relationship with the subject article. Only has meaningful content for authed requests.",
+                        ),
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "knownLikerCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "knownLikers",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Up to 3 accounts the requesting account follows that recommended the subject, newest first. Never includes the requesting account.",
+                                    ),
+                                ),
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "app.bsky.actor.defs#profileViewBasic",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                max_length: Some(3usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "like",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The requesting account's site.standard.graph.recommend record for this article, if recommended.",
+                                    ),
+                                ),
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::AtUri,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("viewExternal"),
@@ -2080,7 +2619,7 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                             ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
                                 description: Some(
                                     ::jacquard_common::CowStr::new_static(
-                                        "Available profile previews. Selected deterministically by DID; not a ranking.",
+                                        "Available profile previews. Selected deterministically by DID; not a ranking. Deprecated: use viewer.knownLikers instead.",
                                     ),
                                 ),
                                 items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
@@ -2090,6 +2629,29 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                                     ..Default::default()
                                 }),
                                 max_length: Some(3usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "photoCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "providerId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Best-effort provider domain for cosmetic attribution, such as grain.social. Not verified provenance.",
+                                    ),
+                                ),
+                                max_length: Some(128usize),
                                 ..Default::default()
                             }),
                         );
@@ -2119,6 +2681,17 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                             ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
                                 format: Some(
                                     ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "viewer",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#viewGalleryViewerState",
                                 ),
                                 ..Default::default()
                             }),
@@ -2204,167 +2777,248 @@ fn lexicon_doc_app_bsky_embed_external() -> jacquard_lexicon::lexicon::LexiconDo
                 }),
             );
             map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "viewGalleryViewerState",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
+                            "Metadata about the requesting account's relationship with the subject gallery. Only has meaningful content for authed requests.",
+                        ),
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "knownLikerCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "knownLikers",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Up to 3 accounts the requesting account follows that favorited the subject, newest first. Never includes the requesting account.",
+                                    ),
+                                ),
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "app.bsky.actor.defs#profileViewBasic",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                max_length: Some(3usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "like",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The requesting account's social.grain.favorite record for this gallery, if favorited.",
+                                    ),
+                                ),
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::AtUri,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("viewLivestream"),
-                ::jacquard_lexicon::lexicon::LexUserType::Object(
-                    ::jacquard_lexicon::lexicon::LexObject {
-                        required: Some(vec![
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    required: Some(
+                        vec![
                             ::jacquard_common::deps::smol_str::SmolStr::new_static("uri"),
                             ::jacquard_common::deps::smol_str::SmolStr::new_static("title"),
                             ::jacquard_common::deps::smol_str::SmolStr::new_static("description"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("active"),
-                        ]),
-                        properties: {
-                            #[allow(unused_mut)]
-                            let mut map = ::alloc::collections::BTreeMap::new();
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("active"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(
-                                    ::jacquard_lexicon::lexicon::LexBoolean {
-                                        ..Default::default()
-                                    },
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("active")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "active",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(::jacquard_lexicon::lexicon::LexBoolean {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "associatedProfiles",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "app.bsky.actor.defs#profileViewBasic",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "associatedRefs",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "com.atproto.repo.strongRef",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "createdAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "associatedProfiles",
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "description",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "endedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Array(
-                                    ::jacquard_lexicon::lexicon::LexArray {
-                                        items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(
-                                            ::jacquard_lexicon::lexicon::LexRef {
-                                                r#ref: ::jacquard_common::CowStr::new_static(
-                                                    "app.bsky.actor.defs#profileViewBasic",
-                                                ),
-                                                ..Default::default()
-                                            },
-                                        ),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "image",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "associatedRefs",
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "labels",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "com.atproto.label.defs#label",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "lastSeenAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "When the livestream last reported that it was live. A livestream without endedAt is considered active until two minutes after its last heartbeat; clients can apply the same window to tell whether a cached view is still live.",
+                                    ),
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Array(
-                                    ::jacquard_lexicon::lexicon::LexArray {
-                                        items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(
-                                            ::jacquard_lexicon::lexicon::LexRef {
-                                                r#ref: ::jacquard_common::CowStr::new_static(
-                                                    "com.atproto.repo.strongRef",
-                                                ),
-                                                ..Default::default()
-                                            },
-                                        ),
-                                        ..Default::default()
-                                    },
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("createdAt"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "providerId",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Best-effort provider domain for cosmetic attribution, such as stream.place. Not verified provenance.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "description",
+                                max_length: Some(128usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "startedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "title",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "updatedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("endedAt"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "uri",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("image"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("labels"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Array(
-                                    ::jacquard_lexicon::lexicon::LexArray {
-                                        items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(
-                                            ::jacquard_lexicon::lexicon::LexRef {
-                                                r#ref: ::jacquard_common::CowStr::new_static(
-                                                    "com.atproto.label.defs#label",
-                                                ),
-                                                ..Default::default()
-                                            },
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("startedAt"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("title"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("updatedAt"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("uri"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map
-                        },
-                        ..Default::default()
+                                ..Default::default()
+                            }),
+                        );
+                        map
                     },
-                ),
+                    ..Default::default()
+                }),
             );
             map
         },
@@ -2846,7 +3500,10 @@ pub struct ViewBuilder<
     S: jacquard_common::BosStr = jacquard_common::DefaultStr,
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
-    _fields: (core::option::Option<crate::generated::app_bsky::embed::external::ViewExternal<S>>,),
+    _fields: (
+        core::option::Option<ViewData<S>>,
+        core::option::Option<crate::generated::app_bsky::embed::external::ViewExternal<S>>,
+    ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
 
@@ -2869,7 +3526,7 @@ impl ViewBuilder<view_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         ViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -2880,9 +3537,22 @@ impl<S: jacquard_common::BosStr> ViewBuilder<view_state::Empty, S> {
     pub fn builder() -> Self {
         ViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: view_state::State, S: jacquard_common::BosStr> ViewBuilder<St, S> {
+    /// Set the `data` field (optional)
+    pub fn data(mut self, value: impl Into<Option<ViewData<S>>>) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `data` field to an Option value (optional)
+    pub fn maybe_data(mut self, value: Option<ViewData<S>>) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -2896,7 +3566,7 @@ where
         mut self,
         value: impl Into<crate::generated::app_bsky::embed::external::ViewExternal<S>>,
     ) -> ViewBuilder<view_state::SetExternal<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         ViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2913,7 +3583,8 @@ where
     /// Build the final struct.
     pub fn build(self) -> View<S> {
         View {
-            external: self._fields.0.unwrap(),
+            data: self._fields.0,
+            external: self._fields.1.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -2926,7 +3597,8 @@ where
         >,
     ) -> View<S> {
         View {
-            external: self._fields.0.unwrap(),
+            data: self._fields.0,
+            external: self._fields.1.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -3029,6 +3701,7 @@ pub struct ViewArticleBuilder<
         core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
         core::option::Option<i64>,
         core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
+        core::option::Option<S>,
         core::option::Option<
             crate::generated::app_bsky::embed::external::ViewArticlePublication<S>,
         >,
@@ -3036,6 +3709,9 @@ pub struct ViewArticleBuilder<
         core::option::Option<S>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
+        core::option::Option<
+            crate::generated::app_bsky::embed::external::ViewArticleViewerState<S>,
+        >,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -3060,7 +3736,8 @@ impl ViewArticleBuilder<view_article_state::Empty, jacquard_common::DefaultStr> 
         ViewArticleBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -3073,7 +3750,8 @@ impl<S: jacquard_common::BosStr> ViewArticleBuilder<view_article_state::Empty, S
         ViewArticleBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -3227,12 +3905,25 @@ impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuild
 }
 
 impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuilder<St, S> {
+    /// Set the `providerId` field (optional)
+    pub fn provider_id(mut self, value: impl Into<Option<S>>) -> Self {
+        self._fields.8 = value.into();
+        self
+    }
+    /// Set the `providerId` field to an Option value (optional)
+    pub fn maybe_provider_id(mut self, value: Option<S>) -> Self {
+        self._fields.8 = value;
+        self
+    }
+}
+
+impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuilder<St, S> {
     /// Set the `publisher` field (optional)
     pub fn publisher(
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::embed::external::ViewArticlePublication<S>>>,
     ) -> Self {
-        self._fields.8 = value.into();
+        self._fields.9 = value.into();
         self
     }
     /// Set the `publisher` field to an Option value (optional)
@@ -3240,7 +3931,7 @@ impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuild
         mut self,
         value: Option<crate::generated::app_bsky::embed::external::ViewArticlePublication<S>>,
     ) -> Self {
-        self._fields.8 = value;
+        self._fields.9 = value;
         self
     }
 }
@@ -3248,12 +3939,12 @@ impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuild
 impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuilder<St, S> {
     /// Set the `readingTime` field (optional)
     pub fn reading_time(mut self, value: impl Into<Option<i64>>) -> Self {
-        self._fields.9 = value.into();
+        self._fields.10 = value.into();
         self
     }
     /// Set the `readingTime` field to an Option value (optional)
     pub fn maybe_reading_time(mut self, value: Option<i64>) -> Self {
-        self._fields.9 = value;
+        self._fields.10 = value;
         self
     }
 }
@@ -3268,7 +3959,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> ViewArticleBuilder<view_article_state::SetTitle<St>, S> {
-        self._fields.10 = ::core::option::Option::Some(value.into());
+        self._fields.11 = ::core::option::Option::Some(value.into());
         ViewArticleBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -3283,7 +3974,7 @@ impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuild
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.11 = value.into();
+        self._fields.12 = value.into();
         self
     }
     /// Set the `updatedAt` field to an Option value (optional)
@@ -3291,7 +3982,7 @@ impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuild
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.11 = value;
+        self._fields.12 = value;
         self
     }
 }
@@ -3306,12 +3997,31 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::UriValue<S>>,
     ) -> ViewArticleBuilder<view_article_state::SetUri<St>, S> {
-        self._fields.12 = ::core::option::Option::Some(value.into());
+        self._fields.13 = ::core::option::Option::Some(value.into());
         ViewArticleBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: view_article_state::State, S: jacquard_common::BosStr> ViewArticleBuilder<St, S> {
+    /// Set the `viewer` field (optional)
+    pub fn viewer(
+        mut self,
+        value: impl Into<Option<crate::generated::app_bsky::embed::external::ViewArticleViewerState<S>>>,
+    ) -> Self {
+        self._fields.14 = value.into();
+        self
+    }
+    /// Set the `viewer` field to an Option value (optional)
+    pub fn maybe_viewer(
+        mut self,
+        value: Option<crate::generated::app_bsky::embed::external::ViewArticleViewerState<S>>,
+    ) -> Self {
+        self._fields.14 = value;
+        self
     }
 }
 
@@ -3333,11 +4043,13 @@ where
             labels: self._fields.5,
             like_count: self._fields.6,
             likers: self._fields.7,
-            publisher: self._fields.8,
-            reading_time: self._fields.9,
-            title: self._fields.10.unwrap(),
-            updated_at: self._fields.11,
-            uri: self._fields.12.unwrap(),
+            provider_id: self._fields.8,
+            publisher: self._fields.9,
+            reading_time: self._fields.10,
+            title: self._fields.11.unwrap(),
+            updated_at: self._fields.12,
+            uri: self._fields.13.unwrap(),
+            viewer: self._fields.14,
             extra_data: Default::default(),
         }
     }
@@ -3358,11 +4070,13 @@ where
             labels: self._fields.5,
             like_count: self._fields.6,
             likers: self._fields.7,
-            publisher: self._fields.8,
-            reading_time: self._fields.9,
-            title: self._fields.10.unwrap(),
-            updated_at: self._fields.11,
-            uri: self._fields.12.unwrap(),
+            provider_id: self._fields.8,
+            publisher: self._fields.9,
+            reading_time: self._fields.10,
+            title: self._fields.11.unwrap(),
+            updated_at: self._fields.12,
+            uri: self._fields.13.unwrap(),
+            viewer: self._fields.14,
             extra_data: Some(extra_data),
         }
     }
@@ -3464,6 +4178,7 @@ pub struct ViewArticlePublicationBuilder<
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
         core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
+        core::option::Option<S>,
         core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
         core::option::Option<i64>,
         core::option::Option<
@@ -3472,6 +4187,9 @@ pub struct ViewArticlePublicationBuilder<
         core::option::Option<S>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
+        core::option::Option<
+            crate::generated::app_bsky::embed::external::ViewArticlePublicationViewerState<S>,
+        >,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -3504,7 +4222,8 @@ impl
         ViewArticlePublicationBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -3519,7 +4238,8 @@ impl<S: jacquard_common::BosStr>
         ViewArticlePublicationBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -3674,12 +4394,27 @@ impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
 impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
     ViewArticlePublicationBuilder<St, S>
 {
+    /// Set the `providerId` field (optional)
+    pub fn provider_id(mut self, value: impl Into<Option<S>>) -> Self {
+        self._fields.7 = value.into();
+        self
+    }
+    /// Set the `providerId` field to an Option value (optional)
+    pub fn maybe_provider_id(mut self, value: Option<S>) -> Self {
+        self._fields.7 = value;
+        self
+    }
+}
+
+impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
+    ViewArticlePublicationBuilder<St, S>
+{
     /// Set the `subscribers` field (optional)
     pub fn subscribers(
         mut self,
         value: impl Into<Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>>,
     ) -> Self {
-        self._fields.7 = value.into();
+        self._fields.8 = value.into();
         self
     }
     /// Set the `subscribers` field to an Option value (optional)
@@ -3687,7 +4422,7 @@ impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
     ) -> Self {
-        self._fields.7 = value;
+        self._fields.8 = value;
         self
     }
 }
@@ -3697,12 +4432,12 @@ impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
 {
     /// Set the `subscriptionCount` field (optional)
     pub fn subscription_count(mut self, value: impl Into<Option<i64>>) -> Self {
-        self._fields.8 = value.into();
+        self._fields.9 = value.into();
         self
     }
     /// Set the `subscriptionCount` field to an Option value (optional)
     pub fn maybe_subscription_count(mut self, value: Option<i64>) -> Self {
-        self._fields.8 = value;
+        self._fields.9 = value;
         self
     }
 }
@@ -3717,7 +4452,7 @@ impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
             Option<crate::generated::app_bsky::embed::external::ViewArticlePublicationTheme<S>>,
         >,
     ) -> Self {
-        self._fields.9 = value.into();
+        self._fields.10 = value.into();
         self
     }
     /// Set the `theme` field to an Option value (optional)
@@ -3725,7 +4460,7 @@ impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<crate::generated::app_bsky::embed::external::ViewArticlePublicationTheme<S>>,
     ) -> Self {
-        self._fields.9 = value;
+        self._fields.10 = value;
         self
     }
 }
@@ -3740,7 +4475,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> ViewArticlePublicationBuilder<view_article_publication_state::SetTitle<St>, S> {
-        self._fields.10 = ::core::option::Option::Some(value.into());
+        self._fields.11 = ::core::option::Option::Some(value.into());
         ViewArticlePublicationBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -3757,7 +4492,7 @@ impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.11 = value.into();
+        self._fields.12 = value.into();
         self
     }
     /// Set the `updatedAt` field to an Option value (optional)
@@ -3765,7 +4500,7 @@ impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.11 = value;
+        self._fields.12 = value;
         self
     }
 }
@@ -3780,12 +4515,39 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::UriValue<S>>,
     ) -> ViewArticlePublicationBuilder<view_article_publication_state::SetUri<St>, S> {
-        self._fields.12 = ::core::option::Option::Some(value.into());
+        self._fields.13 = ::core::option::Option::Some(value.into());
         ViewArticlePublicationBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: view_article_publication_state::State, S: jacquard_common::BosStr>
+    ViewArticlePublicationBuilder<St, S>
+{
+    /// Set the `viewer` field (optional)
+    pub fn viewer(
+        mut self,
+        value: impl Into<
+            Option<
+                crate::generated::app_bsky::embed::external::ViewArticlePublicationViewerState<S>,
+            >,
+        >,
+    ) -> Self {
+        self._fields.14 = value.into();
+        self
+    }
+    /// Set the `viewer` field to an Option value (optional)
+    pub fn maybe_viewer(
+        mut self,
+        value: Option<
+            crate::generated::app_bsky::embed::external::ViewArticlePublicationViewerState<S>,
+        >,
+    ) -> Self {
+        self._fields.14 = value;
+        self
     }
 }
 
@@ -3806,12 +4568,14 @@ where
             image: self._fields.4,
             labels: self._fields.5,
             logo: self._fields.6,
-            subscribers: self._fields.7,
-            subscription_count: self._fields.8,
-            theme: self._fields.9,
-            title: self._fields.10.unwrap(),
-            updated_at: self._fields.11,
-            uri: self._fields.12.unwrap(),
+            provider_id: self._fields.7,
+            subscribers: self._fields.8,
+            subscription_count: self._fields.9,
+            theme: self._fields.10,
+            title: self._fields.11.unwrap(),
+            updated_at: self._fields.12,
+            uri: self._fields.13.unwrap(),
+            viewer: self._fields.14,
             extra_data: Default::default(),
         }
     }
@@ -3831,18 +4595,68 @@ where
             image: self._fields.4,
             labels: self._fields.5,
             logo: self._fields.6,
-            subscribers: self._fields.7,
-            subscription_count: self._fields.8,
-            theme: self._fields.9,
-            title: self._fields.10.unwrap(),
-            updated_at: self._fields.11,
-            uri: self._fields.12.unwrap(),
+            provider_id: self._fields.7,
+            subscribers: self._fields.8,
+            subscription_count: self._fields.9,
+            theme: self._fields.10,
+            title: self._fields.11.unwrap(),
+            updated_at: self._fields.12,
+            uri: self._fields.13.unwrap(),
+            viewer: self._fields.14,
             extra_data: Some(extra_data),
         }
     }
 }
 
 fn deserialize_view_article_publication_theme_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+fn deserialize_view_article_publication_viewer_state_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+fn deserialize_view_article_viewer_state_extra_data<'de, S, D>(
     deserializer: D,
 ) -> Result<
     core::option::Option<
@@ -4656,9 +5470,14 @@ pub struct ViewGalleryBuilder<
         core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
         core::option::Option<i64>,
         core::option::Option<Vec<crate::generated::app_bsky::actor::ProfileViewBasic<S>>>,
+        core::option::Option<i64>,
+        core::option::Option<S>,
         core::option::Option<S>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
+        core::option::Option<
+            crate::generated::app_bsky::embed::external::ViewGalleryViewerState<S>,
+        >,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -4683,7 +5502,7 @@ impl ViewGalleryBuilder<view_gallery_state::Empty, jacquard_common::DefaultStr> 
         ViewGalleryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -4696,7 +5515,7 @@ impl<S: jacquard_common::BosStr> ViewGalleryBuilder<view_gallery_state::Empty, S
         ViewGalleryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -4849,6 +5668,32 @@ impl<St: view_gallery_state::State, S: jacquard_common::BosStr> ViewGalleryBuild
     }
 }
 
+impl<St: view_gallery_state::State, S: jacquard_common::BosStr> ViewGalleryBuilder<St, S> {
+    /// Set the `photoCount` field (optional)
+    pub fn photo_count(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.8 = value.into();
+        self
+    }
+    /// Set the `photoCount` field to an Option value (optional)
+    pub fn maybe_photo_count(mut self, value: Option<i64>) -> Self {
+        self._fields.8 = value;
+        self
+    }
+}
+
+impl<St: view_gallery_state::State, S: jacquard_common::BosStr> ViewGalleryBuilder<St, S> {
+    /// Set the `providerId` field (optional)
+    pub fn provider_id(mut self, value: impl Into<Option<S>>) -> Self {
+        self._fields.9 = value.into();
+        self
+    }
+    /// Set the `providerId` field to an Option value (optional)
+    pub fn maybe_provider_id(mut self, value: Option<S>) -> Self {
+        self._fields.9 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> ViewGalleryBuilder<St, S>
 where
     St: view_gallery_state::State,
@@ -4859,7 +5704,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> ViewGalleryBuilder<view_gallery_state::SetTitle<St>, S> {
-        self._fields.8 = ::core::option::Option::Some(value.into());
+        self._fields.10 = ::core::option::Option::Some(value.into());
         ViewGalleryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -4874,7 +5719,7 @@ impl<St: view_gallery_state::State, S: jacquard_common::BosStr> ViewGalleryBuild
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.9 = value.into();
+        self._fields.11 = value.into();
         self
     }
     /// Set the `updatedAt` field to an Option value (optional)
@@ -4882,7 +5727,7 @@ impl<St: view_gallery_state::State, S: jacquard_common::BosStr> ViewGalleryBuild
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.9 = value;
+        self._fields.11 = value;
         self
     }
 }
@@ -4897,12 +5742,31 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::UriValue<S>>,
     ) -> ViewGalleryBuilder<view_gallery_state::SetUri<St>, S> {
-        self._fields.10 = ::core::option::Option::Some(value.into());
+        self._fields.12 = ::core::option::Option::Some(value.into());
         ViewGalleryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: view_gallery_state::State, S: jacquard_common::BosStr> ViewGalleryBuilder<St, S> {
+    /// Set the `viewer` field (optional)
+    pub fn viewer(
+        mut self,
+        value: impl Into<Option<crate::generated::app_bsky::embed::external::ViewGalleryViewerState<S>>>,
+    ) -> Self {
+        self._fields.13 = value.into();
+        self
+    }
+    /// Set the `viewer` field to an Option value (optional)
+    pub fn maybe_viewer(
+        mut self,
+        value: Option<crate::generated::app_bsky::embed::external::ViewGalleryViewerState<S>>,
+    ) -> Self {
+        self._fields.13 = value;
+        self
     }
 }
 
@@ -4925,9 +5789,12 @@ where
             labels: self._fields.5,
             like_count: self._fields.6,
             likers: self._fields.7,
-            title: self._fields.8.unwrap(),
-            updated_at: self._fields.9,
-            uri: self._fields.10.unwrap(),
+            photo_count: self._fields.8,
+            provider_id: self._fields.9,
+            title: self._fields.10.unwrap(),
+            updated_at: self._fields.11,
+            uri: self._fields.12.unwrap(),
+            viewer: self._fields.13,
             extra_data: Default::default(),
         }
     }
@@ -4948,9 +5815,12 @@ where
             labels: self._fields.5,
             like_count: self._fields.6,
             likers: self._fields.7,
-            title: self._fields.8.unwrap(),
-            updated_at: self._fields.9,
-            uri: self._fields.10.unwrap(),
+            photo_count: self._fields.8,
+            provider_id: self._fields.9,
+            title: self._fields.10.unwrap(),
+            updated_at: self._fields.11,
+            uri: self._fields.12.unwrap(),
+            viewer: self._fields.13,
             extra_data: Some(extra_data),
         }
     }
@@ -5184,6 +6054,30 @@ where
     }
 }
 
+fn deserialize_view_gallery_viewer_state_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
 fn deserialize_view_livestream_extra_data<'de, S, D>(
     deserializer: D,
 ) -> Result<
@@ -5300,6 +6194,8 @@ pub struct ViewLivestreamBuilder<
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<S>,
         core::option::Option<jacquard_common::types::string::Datetime>,
+        core::option::Option<S>,
+        core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -5326,7 +6222,7 @@ impl ViewLivestreamBuilder<view_livestream_state::Empty, jacquard_common::Defaul
         ViewLivestreamBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -5339,7 +6235,7 @@ impl<S: jacquard_common::BosStr> ViewLivestreamBuilder<view_livestream_state::Em
         ViewLivestreamBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -5499,12 +6395,44 @@ impl<St: view_livestream_state::State, S: jacquard_common::BosStr> ViewLivestrea
 }
 
 impl<St: view_livestream_state::State, S: jacquard_common::BosStr> ViewLivestreamBuilder<St, S> {
+    /// Set the `lastSeenAt` field (optional)
+    pub fn last_seen_at(
+        mut self,
+        value: impl Into<Option<jacquard_common::types::string::Datetime>>,
+    ) -> Self {
+        self._fields.8 = value.into();
+        self
+    }
+    /// Set the `lastSeenAt` field to an Option value (optional)
+    pub fn maybe_last_seen_at(
+        mut self,
+        value: Option<jacquard_common::types::string::Datetime>,
+    ) -> Self {
+        self._fields.8 = value;
+        self
+    }
+}
+
+impl<St: view_livestream_state::State, S: jacquard_common::BosStr> ViewLivestreamBuilder<St, S> {
+    /// Set the `providerId` field (optional)
+    pub fn provider_id(mut self, value: impl Into<Option<S>>) -> Self {
+        self._fields.9 = value.into();
+        self
+    }
+    /// Set the `providerId` field to an Option value (optional)
+    pub fn maybe_provider_id(mut self, value: Option<S>) -> Self {
+        self._fields.9 = value;
+        self
+    }
+}
+
+impl<St: view_livestream_state::State, S: jacquard_common::BosStr> ViewLivestreamBuilder<St, S> {
     /// Set the `startedAt` field (optional)
     pub fn started_at(
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.8 = value.into();
+        self._fields.10 = value.into();
         self
     }
     /// Set the `startedAt` field to an Option value (optional)
@@ -5512,7 +6440,7 @@ impl<St: view_livestream_state::State, S: jacquard_common::BosStr> ViewLivestrea
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.8 = value;
+        self._fields.10 = value;
         self
     }
 }
@@ -5527,7 +6455,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> ViewLivestreamBuilder<view_livestream_state::SetTitle<St>, S> {
-        self._fields.9 = ::core::option::Option::Some(value.into());
+        self._fields.11 = ::core::option::Option::Some(value.into());
         ViewLivestreamBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -5542,7 +6470,7 @@ impl<St: view_livestream_state::State, S: jacquard_common::BosStr> ViewLivestrea
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.10 = value.into();
+        self._fields.12 = value.into();
         self
     }
     /// Set the `updatedAt` field to an Option value (optional)
@@ -5550,7 +6478,7 @@ impl<St: view_livestream_state::State, S: jacquard_common::BosStr> ViewLivestrea
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.10 = value;
+        self._fields.12 = value;
         self
     }
 }
@@ -5565,7 +6493,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::UriValue<S>>,
     ) -> ViewLivestreamBuilder<view_livestream_state::SetUri<St>, S> {
-        self._fields.11 = ::core::option::Option::Some(value.into());
+        self._fields.13 = ::core::option::Option::Some(value.into());
         ViewLivestreamBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -5593,10 +6521,12 @@ where
             ended_at: self._fields.5,
             image: self._fields.6,
             labels: self._fields.7,
-            started_at: self._fields.8,
-            title: self._fields.9.unwrap(),
-            updated_at: self._fields.10,
-            uri: self._fields.11.unwrap(),
+            last_seen_at: self._fields.8,
+            provider_id: self._fields.9,
+            started_at: self._fields.10,
+            title: self._fields.11.unwrap(),
+            updated_at: self._fields.12,
+            uri: self._fields.13.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -5617,10 +6547,12 @@ where
             ended_at: self._fields.5,
             image: self._fields.6,
             labels: self._fields.7,
-            started_at: self._fields.8,
-            title: self._fields.9.unwrap(),
-            updated_at: self._fields.10,
-            uri: self._fields.11.unwrap(),
+            last_seen_at: self._fields.8,
+            provider_id: self._fields.9,
+            started_at: self._fields.10,
+            title: self._fields.11.unwrap(),
+            updated_at: self._fields.12,
+            uri: self._fields.13.unwrap(),
             extra_data: Some(extra_data),
         }
     }

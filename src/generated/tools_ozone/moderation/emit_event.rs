@@ -244,6 +244,12 @@ pub struct ReportAction<S: jacquard_common::BosStr = jacquard_common::DefaultStr
     /// Note to send to reporter(s) when actioning their report
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub note: core::option::Option<S>,
+    /// Expands report targeting to include owned subjects of these types. Requires event subject to be an account. Mutually exclusive with `subjects`.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub subject_types: core::option::Option<Vec<ReportActionSubjectTypes<S>>>,
+    /// Expands report targeting to include additional subjects. Requires event subject to be an account. Mutually exclusive with `subjectTypes`.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub subjects: core::option::Option<Vec<ReportActionSubjectsItem<S>>>,
     /// Target reports matching these report types on the subject (fully qualified NSIDs). Excludes assigned and escalated reports.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub types: core::option::Option<Vec<S>>,
@@ -259,6 +265,108 @@ pub struct ReportAction<S: jacquard_common::BosStr = jacquard_common::DefaultStr
             jacquard_common::types::value::Data<S>,
         >,
     >,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReportActionSubjectTypes<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    Account,
+    Record,
+    Message,
+    Conversation,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> ReportActionSubjectTypes<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Account => "account",
+            Self::Record => "record",
+            Self::Message => "message",
+            Self::Conversation => "conversation",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "account" => Self::Account,
+            "record" => Self::Record,
+            "message" => Self::Message,
+            "conversation" => Self::Conversation,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for ReportActionSubjectTypes<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for ReportActionSubjectTypes<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for ReportActionSubjectTypes<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for ReportActionSubjectTypes<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for ReportActionSubjectTypes<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for ReportActionSubjectTypes<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = ReportActionSubjectTypes<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            ReportActionSubjectTypes::Account => ReportActionSubjectTypes::Account,
+            ReportActionSubjectTypes::Record => ReportActionSubjectTypes::Record,
+            ReportActionSubjectTypes::Message => ReportActionSubjectTypes::Message,
+            ReportActionSubjectTypes::Conversation => ReportActionSubjectTypes::Conversation,
+            ReportActionSubjectTypes::Other(v) => ReportActionSubjectTypes::Other(v.into_static()),
+        }
+    }
+}
+
+#[jacquard_derive::open_union]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    tag = "$type",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub enum ReportActionSubjectsItem<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(rename = "com.atproto.admin.defs#repoRef")]
+    RepoRef(Box<crate::generated::com_atproto::admin::RepoRef<S>>),
+    #[serde(rename = "com.atproto.repo.strongRef")]
+    StrongRef(Box<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>),
 }
 
 /** Response marker for the `tools.ozone.moderation.emitEvent` procedure.
@@ -302,6 +410,26 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Rep
         lexicon_doc_tools_ozone_moderation_emitEvent()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.subject_types {
+            #[allow(unused_comparisons)]
+            if value.len() > 4usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("subject_types"),
+                    max: 4usize,
+                    actual: value.len(),
+                });
+            }
+        }
+        if let Some(ref value) = self.subjects {
+            #[allow(unused_comparisons)]
+            if value.len() > 100usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("subjects"),
+                    max: 100usize,
+                    actual: value.len(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -816,6 +944,44 @@ fn lexicon_doc_tools_ozone_moderation_emitEvent() -> jacquard_lexicon::lexicon::
                                         "Note to send to reporter(s) when actioning their report",
                                     ),
                                 ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "subjectTypes",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Expands report targeting to include owned subjects of these types. Requires event subject to be an account. Mutually exclusive with `subjects`.",
+                                    ),
+                                ),
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::String(::jacquard_lexicon::lexicon::LexString {
+                                    ..Default::default()
+                                }),
+                                max_length: Some(4usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "subjects",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Expands report targeting to include additional subjects. Requires event subject to be an account. Mutually exclusive with `subjectTypes`.",
+                                    ),
+                                ),
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Union(::jacquard_lexicon::lexicon::LexRefUnion {
+                                    refs: vec![
+                                        ::jacquard_common::CowStr::new_static("com.atproto.admin.defs#repoRef"),
+                                        ::jacquard_common::CowStr::new_static("com.atproto.repo.strongRef")
+                                    ],
+                                    ..Default::default()
+                                }),
+                                max_length: Some(100usize),
                                 ..Default::default()
                             }),
                         );
