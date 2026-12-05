@@ -63,6 +63,7 @@ pub struct AnnouncementBanner<S: jacquard_common::BosStr = jacquard_common::Defa
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct AppCard<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// The profile banner when available, otherwise the editorial background image.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub background_image: core::option::Option<jacquard_common::types::string::UriValue<S>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
@@ -71,10 +72,16 @@ pub struct AppCard<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub description: core::option::Option<S>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub id: core::option::Option<S>,
+    /// The profile avatar when available, otherwise the editorial logo.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub logo: core::option::Option<jacquard_common::types::string::UriValue<S>>,
+    /// Deprecated. Retained for compatibility.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub overlay_color: core::option::Option<S>,
+    /// The app's optional Bluesky account profile. Omitted when no profile is configured or the profile is unavailable.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub profile: core::option::Option<crate::generated::app_bsky::actor::ProfileViewDetailed<S>>,
+    /// Deprecated. Retained for compatibility.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub text_color: core::option::Option<S>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
@@ -103,8 +110,16 @@ pub struct AppCard<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct ArticleItem<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// The Bluesky post associated with the article, as declared by its author. The referenced post may not be available.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub bsky_post_ref:
+        core::option::Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>,
+    /// Deprecated. Retained for compatibility; always false.
     pub featured: bool,
     pub view: crate::generated::app_bsky::embed::external::ViewArticle<S>,
+    /// The hydrated Bluesky post associated with the article, as declared by its author. Omitted when the post is unavailable to the viewer.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub view_bsky_post: core::option::Option<crate::generated::app_bsky::feed::PostView<S>>,
     #[serde(
         flatten,
         default,
@@ -154,6 +169,7 @@ pub struct ArticleList<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct GalleryItem<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Deprecated. Retained for compatibility; always false.
     pub featured: bool,
     pub view: crate::generated::app_bsky::embed::external::ViewGallery<S>,
     #[serde(
@@ -205,8 +221,16 @@ pub struct GalleryList<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct LivestreamItem<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// The Bluesky post that announced the livestream, as declared by its author. The referenced post may not be available.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub bsky_post_ref:
+        core::option::Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>,
+    /// Deprecated. Retained for compatibility; always false.
     pub featured: bool,
     pub view: crate::generated::app_bsky::embed::external::ViewLivestream<S>,
+    /// The hydrated Bluesky post that announced the livestream, as declared by its author. Omitted when the post is unavailable to the viewer.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub view_bsky_post: core::option::Option<crate::generated::app_bsky::feed::PostView<S>>,
     #[serde(
         flatten,
         default,
@@ -251,17 +275,10 @@ pub struct LivestreamList<S: jacquard_common::BosStr = jacquard_common::DefaultS
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
 )]
-#[serde(
-    rename_all = "camelCase",
-    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
-)]
-pub struct GetAtmosphereExploreTab<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
-    #[serde(skip_serializing_if = "core::option::Option::is_none")]
-    pub country_code: core::option::Option<S>,
+#[serde(rename_all = "camelCase")]
+pub struct GetAtmosphereExploreTab {
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub langs: core::option::Option<Vec<jacquard_common::types::string::Language>>,
-    #[serde(skip_serializing_if = "core::option::Option::is_none")]
-    pub region_code: core::option::Option<S>,
 }
 
 #[derive(
@@ -304,6 +321,7 @@ pub struct GetAtmosphereExploreTabOutput<S: jacquard_common::BosStr = jacquard_c
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct PublicationItem<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Deprecated. Retained for compatibility; always false.
     pub featured: bool,
     pub view: crate::generated::app_bsky::embed::external::ViewArticlePublication<S>,
     #[serde(
@@ -640,7 +658,7 @@ impl jacquard_common::xrpc::XrpcResp for GetAtmosphereExploreTabResponse {
     type Err = jacquard_common::xrpc::GenericError;
 }
 
-impl<S: jacquard_common::BosStr> jacquard_common::xrpc::XrpcRequest for GetAtmosphereExploreTab<S> {
+impl jacquard_common::xrpc::XrpcRequest for GetAtmosphereExploreTab {
     const NSID: &'static str = "app.bsky.unspecced.getAtmosphereExploreTab";
     const METHOD: jacquard_common::xrpc::XrpcMethod = jacquard_common::xrpc::XrpcMethod::Query;
     type Response = GetAtmosphereExploreTabResponse;
@@ -648,12 +666,12 @@ impl<S: jacquard_common::BosStr> jacquard_common::xrpc::XrpcRequest for GetAtmos
 
 /** Endpoint marker for the `app.bsky.unspecced.getAtmosphereExploreTab` query.
 
-Path: `/xrpc/app.bsky.unspecced.getAtmosphereExploreTab`. The request payload type is `GetAtmosphereExploreTab<S>`; send that request with `jacquard::Client` or use this marker through lower-level `XrpcEndpoint` APIs.*/
+Path: `/xrpc/app.bsky.unspecced.getAtmosphereExploreTab`. The request payload type is `GetAtmosphereExploreTab`; send that request with `jacquard::Client` or use this marker through lower-level `XrpcEndpoint` APIs.*/
 pub struct GetAtmosphereExploreTabRequest;
 impl jacquard_common::xrpc::XrpcEndpoint for GetAtmosphereExploreTabRequest {
     const PATH: &'static str = "/xrpc/app.bsky.unspecced.getAtmosphereExploreTab";
     const METHOD: jacquard_common::xrpc::XrpcMethod = jacquard_common::xrpc::XrpcMethod::Query;
-    type Request<S: jacquard_common::BosStr> = GetAtmosphereExploreTab<S>;
+    type Request<S: jacquard_common::BosStr> = GetAtmosphereExploreTab;
     type Response = GetAtmosphereExploreTabResponse;
 }
 
@@ -806,112 +824,133 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereExploreTab(
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("appCard"),
-                ::jacquard_lexicon::lexicon::LexUserType::Object(
-                    ::jacquard_lexicon::lexicon::LexObject {
-                        properties: {
-                            #[allow(unused_mut)]
-                            let mut map = ::alloc::collections::BTreeMap::new();
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "backgroundImage",
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "backgroundImage",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The profile banner when available, otherwise the editorial background image.",
+                                    ),
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
-                                        ),
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("category"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "category",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "description",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("id"),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "logo",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The profile avatar when available, otherwise the editorial logo.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "description",
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "overlayColor",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Deprecated. Retained for compatibility.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("id"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "profile",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "app.bsky.actor.defs#profileViewDetailed",
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("logo"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
-                                        ),
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "textColor",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Deprecated. Retained for compatibility.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "overlayColor",
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "title",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "url",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("textColor"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("title"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("url"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
-                                        ),
-                                        max_length: Some(4096usize),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map
-                        },
-                        ..Default::default()
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map
                     },
-                ),
+                    ..Default::default()
+                }),
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("articleItem"),
@@ -924,6 +963,19 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereExploreTab(
                         properties: {
                             #[allow(unused_mut)]
                             let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "bskyPostRef",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "com.atproto.repo.strongRef",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
                             map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static("featured"),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(
@@ -938,6 +990,19 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereExploreTab(
                                     ::jacquard_lexicon::lexicon::LexRef {
                                         r#ref: ::jacquard_common::CowStr::new_static(
                                             "app.bsky.embed.external#viewArticle",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "viewBskyPost",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "app.bsky.feed.defs#postView",
                                         ),
                                         ..Default::default()
                                     },
@@ -1083,6 +1148,19 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereExploreTab(
                             #[allow(unused_mut)]
                             let mut map = ::alloc::collections::BTreeMap::new();
                             map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "bskyPostRef",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "com.atproto.repo.strongRef",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static("featured"),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(
                                     ::jacquard_lexicon::lexicon::LexBoolean {
@@ -1096,6 +1174,19 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereExploreTab(
                                     ::jacquard_lexicon::lexicon::LexRef {
                                         r#ref: ::jacquard_common::CowStr::new_static(
                                             "app.bsky.embed.external#viewLivestream",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "viewBskyPost",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static(
+                                            "app.bsky.feed.defs#postView",
                                         ),
                                         ..Default::default()
                                     },
@@ -1160,19 +1251,6 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereExploreTab(
                                 let mut map = ::alloc::collections::BTreeMap::new();
                                 map.insert(
                                     ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                        "countryCode",
-                                    ),
-                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                        description: Some(
-                                            ::jacquard_common::CowStr::new_static(
-                                                "The ISO 3166-1 alpha-2 country code used to select curated content.",
-                                            ),
-                                        ),
-                                        ..Default::default()
-                                    }),
-                                );
-                                map.insert(
-                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                         "langs",
                                     ),
                                     ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::Array(::jacquard_lexicon::lexicon::LexPrimitiveArray {
@@ -1182,19 +1260,6 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereExploreTab(
                                             ),
                                             ..Default::default()
                                         }),
-                                        ..Default::default()
-                                    }),
-                                );
-                                map.insert(
-                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                        "regionCode",
-                                    ),
-                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                        description: Some(
-                                            ::jacquard_common::CowStr::new_static(
-                                                "The ISO 3166-2 region code used to select curated content.",
-                                            ),
-                                        ),
                                         ..Default::default()
                                     }),
                                 );
@@ -1392,8 +1457,10 @@ pub struct ArticleItemBuilder<
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
+        core::option::Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>,
         core::option::Option<bool>,
         core::option::Option<crate::generated::app_bsky::embed::external::ViewArticle<S>>,
+        core::option::Option<crate::generated::app_bsky::feed::PostView<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -1417,7 +1484,7 @@ impl ArticleItemBuilder<article_item_state::Empty, jacquard_common::DefaultStr> 
     pub fn new() -> Self {
         ArticleItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -1428,9 +1495,28 @@ impl<S: jacquard_common::BosStr> ArticleItemBuilder<article_item_state::Empty, S
     pub fn builder() -> Self {
         ArticleItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: article_item_state::State, S: jacquard_common::BosStr> ArticleItemBuilder<St, S> {
+    /// Set the `bskyPostRef` field (optional)
+    pub fn bsky_post_ref(
+        mut self,
+        value: impl Into<Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `bskyPostRef` field to an Option value (optional)
+    pub fn maybe_bsky_post_ref(
+        mut self,
+        value: Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -1444,7 +1530,7 @@ where
         mut self,
         value: impl Into<bool>,
     ) -> ArticleItemBuilder<article_item_state::SetFeatured<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         ArticleItemBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -1463,12 +1549,31 @@ where
         mut self,
         value: impl Into<crate::generated::app_bsky::embed::external::ViewArticle<S>>,
     ) -> ArticleItemBuilder<article_item_state::SetView<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         ArticleItemBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: article_item_state::State, S: jacquard_common::BosStr> ArticleItemBuilder<St, S> {
+    /// Set the `viewBskyPost` field (optional)
+    pub fn view_bsky_post(
+        mut self,
+        value: impl Into<Option<crate::generated::app_bsky::feed::PostView<S>>>,
+    ) -> Self {
+        self._fields.3 = value.into();
+        self
+    }
+    /// Set the `viewBskyPost` field to an Option value (optional)
+    pub fn maybe_view_bsky_post(
+        mut self,
+        value: Option<crate::generated::app_bsky::feed::PostView<S>>,
+    ) -> Self {
+        self._fields.3 = value;
+        self
     }
 }
 
@@ -1481,8 +1586,10 @@ where
     /// Build the final struct.
     pub fn build(self) -> ArticleItem<S> {
         ArticleItem {
-            featured: self._fields.0.unwrap(),
-            view: self._fields.1.unwrap(),
+            bsky_post_ref: self._fields.0,
+            featured: self._fields.1.unwrap(),
+            view: self._fields.2.unwrap(),
+            view_bsky_post: self._fields.3,
             extra_data: Default::default(),
         }
     }
@@ -1495,8 +1602,10 @@ where
         >,
     ) -> ArticleItem<S> {
         ArticleItem {
-            featured: self._fields.0.unwrap(),
-            view: self._fields.1.unwrap(),
+            bsky_post_ref: self._fields.0,
+            featured: self._fields.1.unwrap(),
+            view: self._fields.2.unwrap(),
+            view_bsky_post: self._fields.3,
             extra_data: Some(extra_data),
         }
     }
@@ -2102,8 +2211,10 @@ pub struct LivestreamItemBuilder<
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
+        core::option::Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>,
         core::option::Option<bool>,
         core::option::Option<crate::generated::app_bsky::embed::external::ViewLivestream<S>>,
+        core::option::Option<crate::generated::app_bsky::feed::PostView<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -2128,7 +2239,7 @@ impl LivestreamItemBuilder<livestream_item_state::Empty, jacquard_common::Defaul
     pub fn new() -> Self {
         LivestreamItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -2139,9 +2250,28 @@ impl<S: jacquard_common::BosStr> LivestreamItemBuilder<livestream_item_state::Em
     pub fn builder() -> Self {
         LivestreamItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: livestream_item_state::State, S: jacquard_common::BosStr> LivestreamItemBuilder<St, S> {
+    /// Set the `bskyPostRef` field (optional)
+    pub fn bsky_post_ref(
+        mut self,
+        value: impl Into<Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `bskyPostRef` field to an Option value (optional)
+    pub fn maybe_bsky_post_ref(
+        mut self,
+        value: Option<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -2155,7 +2285,7 @@ where
         mut self,
         value: impl Into<bool>,
     ) -> LivestreamItemBuilder<livestream_item_state::SetFeatured<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         LivestreamItemBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -2174,12 +2304,31 @@ where
         mut self,
         value: impl Into<crate::generated::app_bsky::embed::external::ViewLivestream<S>>,
     ) -> LivestreamItemBuilder<livestream_item_state::SetView<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         LivestreamItemBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: livestream_item_state::State, S: jacquard_common::BosStr> LivestreamItemBuilder<St, S> {
+    /// Set the `viewBskyPost` field (optional)
+    pub fn view_bsky_post(
+        mut self,
+        value: impl Into<Option<crate::generated::app_bsky::feed::PostView<S>>>,
+    ) -> Self {
+        self._fields.3 = value.into();
+        self
+    }
+    /// Set the `viewBskyPost` field to an Option value (optional)
+    pub fn maybe_view_bsky_post(
+        mut self,
+        value: Option<crate::generated::app_bsky::feed::PostView<S>>,
+    ) -> Self {
+        self._fields.3 = value;
+        self
     }
 }
 
@@ -2192,8 +2341,10 @@ where
     /// Build the final struct.
     pub fn build(self) -> LivestreamItem<S> {
         LivestreamItem {
-            featured: self._fields.0.unwrap(),
-            view: self._fields.1.unwrap(),
+            bsky_post_ref: self._fields.0,
+            featured: self._fields.1.unwrap(),
+            view: self._fields.2.unwrap(),
+            view_bsky_post: self._fields.3,
             extra_data: Default::default(),
         }
     }
@@ -2206,8 +2357,10 @@ where
         >,
     ) -> LivestreamItem<S> {
         LivestreamItem {
-            featured: self._fields.0.unwrap(),
-            view: self._fields.1.unwrap(),
+            bsky_post_ref: self._fields.0,
+            featured: self._fields.1.unwrap(),
+            view: self._fields.2.unwrap(),
+            view_bsky_post: self._fields.3,
             extra_data: Some(extra_data),
         }
     }
@@ -2412,89 +2565,45 @@ pub mod get_atmosphere_explore_tab_state {
 }
 
 /// Builder for constructing an instance of this type.
-pub struct GetAtmosphereExploreTabBuilder<
-    St: get_atmosphere_explore_tab_state::State,
-    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
-> {
+pub struct GetAtmosphereExploreTabBuilder<St: get_atmosphere_explore_tab_state::State> {
     _state: ::core::marker::PhantomData<fn() -> St>,
-    _fields: (
-        core::option::Option<S>,
-        core::option::Option<Vec<jacquard_common::types::string::Language>>,
-        core::option::Option<S>,
-    ),
-    _type: ::core::marker::PhantomData<fn() -> S>,
+    _fields: (core::option::Option<Vec<jacquard_common::types::string::Language>>,),
 }
 
-impl GetAtmosphereExploreTab<jacquard_common::DefaultStr> {
-    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
-    pub fn new() -> GetAtmosphereExploreTabBuilder<
-        get_atmosphere_explore_tab_state::Empty,
-        jacquard_common::DefaultStr,
-    > {
+impl GetAtmosphereExploreTab {
+    /// Create a new builder for this type.
+    pub fn new() -> GetAtmosphereExploreTabBuilder<get_atmosphere_explore_tab_state::Empty> {
         GetAtmosphereExploreTabBuilder::new()
     }
 }
 
-impl<S: jacquard_common::BosStr> GetAtmosphereExploreTab<S> {
-    /// Create a new builder for this type
-    pub fn builder() -> GetAtmosphereExploreTabBuilder<get_atmosphere_explore_tab_state::Empty, S> {
-        GetAtmosphereExploreTabBuilder::builder()
-    }
-}
-
-impl
-    GetAtmosphereExploreTabBuilder<
-        get_atmosphere_explore_tab_state::Empty,
-        jacquard_common::DefaultStr,
-    >
-{
+impl GetAtmosphereExploreTabBuilder<get_atmosphere_explore_tab_state::Empty> {
     /// Create a new builder with all fields unset, using the default string type, if needed
     pub fn new() -> Self {
         GetAtmosphereExploreTabBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None),
-            _type: ::core::marker::PhantomData,
+            _fields: (None,),
         }
     }
 }
 
-impl<S: jacquard_common::BosStr>
-    GetAtmosphereExploreTabBuilder<get_atmosphere_explore_tab_state::Empty, S>
-{
+impl GetAtmosphereExploreTabBuilder<get_atmosphere_explore_tab_state::Empty> {
     /// Create a new builder with all fields unset
     pub fn builder() -> Self {
         GetAtmosphereExploreTabBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None),
-            _type: ::core::marker::PhantomData,
+            _fields: (None,),
         }
     }
 }
 
-impl<St: get_atmosphere_explore_tab_state::State, S: jacquard_common::BosStr>
-    GetAtmosphereExploreTabBuilder<St, S>
-{
-    /// Set the `countryCode` field (optional)
-    pub fn country_code(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.0 = value.into();
-        self
-    }
-    /// Set the `countryCode` field to an Option value (optional)
-    pub fn maybe_country_code(mut self, value: Option<S>) -> Self {
-        self._fields.0 = value;
-        self
-    }
-}
-
-impl<St: get_atmosphere_explore_tab_state::State, S: jacquard_common::BosStr>
-    GetAtmosphereExploreTabBuilder<St, S>
-{
+impl<St: get_atmosphere_explore_tab_state::State> GetAtmosphereExploreTabBuilder<St> {
     /// Set the `langs` field (optional)
     pub fn langs(
         mut self,
         value: impl Into<Option<Vec<jacquard_common::types::string::Language>>>,
     ) -> Self {
-        self._fields.1 = value.into();
+        self._fields.0 = value.into();
         self
     }
     /// Set the `langs` field to an Option value (optional)
@@ -2502,36 +2611,19 @@ impl<St: get_atmosphere_explore_tab_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<Vec<jacquard_common::types::string::Language>>,
     ) -> Self {
-        self._fields.1 = value;
+        self._fields.0 = value;
         self
     }
 }
 
-impl<St: get_atmosphere_explore_tab_state::State, S: jacquard_common::BosStr>
-    GetAtmosphereExploreTabBuilder<St, S>
-{
-    /// Set the `regionCode` field (optional)
-    pub fn region_code(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.2 = value.into();
-        self
-    }
-    /// Set the `regionCode` field to an Option value (optional)
-    pub fn maybe_region_code(mut self, value: Option<S>) -> Self {
-        self._fields.2 = value;
-        self
-    }
-}
-
-impl<St, S: jacquard_common::BosStr> GetAtmosphereExploreTabBuilder<St, S>
+impl<St> GetAtmosphereExploreTabBuilder<St>
 where
     St: get_atmosphere_explore_tab_state::State,
 {
     /// Build the final struct.
-    pub fn build(self) -> GetAtmosphereExploreTab<S> {
+    pub fn build(self) -> GetAtmosphereExploreTab {
         GetAtmosphereExploreTab {
-            country_code: self._fields.0,
-            langs: self._fields.1,
-            region_code: self._fields.2,
+            langs: self._fields.0,
         }
     }
 }

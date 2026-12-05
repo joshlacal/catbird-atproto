@@ -18,6 +18,7 @@ pub mod get_feed_skeleton;
 pub mod get_likes;
 pub mod get_list_feed;
 pub mod get_post_thread;
+pub mod get_post_versions;
 pub mod get_posts;
 pub mod get_quotes;
 pub mod get_reposted_by;
@@ -431,9 +432,15 @@ pub struct Interaction<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     pub feed_context: core::option::Option<S>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub item: core::option::Option<jacquard_common::types::string::AtUri<S>>,
+    /// Additional data for the interaction, with an application-defined structure.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub payload: core::option::Option<jacquard_common::types::value::Data<S>>,
     /// Unique identifier per request that may be passed back alongside interactions.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub req_id: core::option::Option<S>,
+    /// The view in which the interaction occurred.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub view_context: core::option::Option<InteractionViewContext<S>>,
     #[serde(
         flatten,
         default,
@@ -462,6 +469,8 @@ pub enum InteractionEvent<S: jacquard_common::BosStr = jacquard_common::DefaultS
     InteractionReply,
     InteractionQuote,
     InteractionShare,
+    InteractionFollow,
+    InteractionUnspecced,
     Other(S),
 }
 
@@ -480,6 +489,8 @@ impl<S: jacquard_common::BosStr> InteractionEvent<S> {
             Self::InteractionReply => "app.bsky.feed.defs#interactionReply",
             Self::InteractionQuote => "app.bsky.feed.defs#interactionQuote",
             Self::InteractionShare => "app.bsky.feed.defs#interactionShare",
+            Self::InteractionFollow => "app.bsky.feed.defs#interactionFollow",
+            Self::InteractionUnspecced => "app.bsky.feed.defs#interactionUnspecced",
             Self::Other(s) => s.as_ref(),
         }
     }
@@ -498,6 +509,8 @@ impl<S: jacquard_common::BosStr> InteractionEvent<S> {
             "app.bsky.feed.defs#interactionReply" => Self::InteractionReply,
             "app.bsky.feed.defs#interactionQuote" => Self::InteractionQuote,
             "app.bsky.feed.defs#interactionShare" => Self::InteractionShare,
+            "app.bsky.feed.defs#interactionFollow" => Self::InteractionFollow,
+            "app.bsky.feed.defs#interactionUnspecced" => Self::InteractionUnspecced,
             _ => Self::Other(s),
         }
     }
@@ -562,8 +575,110 @@ where
             InteractionEvent::InteractionReply => InteractionEvent::InteractionReply,
             InteractionEvent::InteractionQuote => InteractionEvent::InteractionQuote,
             InteractionEvent::InteractionShare => InteractionEvent::InteractionShare,
+            InteractionEvent::InteractionFollow => InteractionEvent::InteractionFollow,
+            InteractionEvent::InteractionUnspecced => InteractionEvent::InteractionUnspecced,
             InteractionEvent::Other(v) => InteractionEvent::Other(v.into_static()),
         }
+    }
+}
+
+/// The view in which the interaction occurred.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum InteractionViewContext<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    Feed,
+    Thread,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> InteractionViewContext<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Feed => "feed",
+            Self::Thread => "thread",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "feed" => Self::Feed,
+            "thread" => Self::Thread,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for InteractionViewContext<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for InteractionViewContext<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for InteractionViewContext<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for InteractionViewContext<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for InteractionViewContext<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for InteractionViewContext<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = InteractionViewContext<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            InteractionViewContext::Feed => InteractionViewContext::Feed,
+            InteractionViewContext::Thread => InteractionViewContext::Thread,
+            InteractionViewContext::Other(v) => InteractionViewContext::Other(v.into_static()),
+        }
+    }
+}
+
+/// User followed the author of the feed item
+
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Hash,
+)]
+pub struct InteractionFollow;
+impl core::fmt::Display for InteractionFollow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "interactionFollow")
     }
 }
 
@@ -681,6 +796,25 @@ impl core::fmt::Display for InteractionShare {
     }
 }
 
+/// Application-defined interaction with the feed item
+
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Hash,
+)]
+pub struct InteractionUnspecced;
+impl core::fmt::Display for InteractionUnspecced {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "interactionUnspecced")
+    }
+}
+
 /// The post's likers whom you also follow
 
 #[derive(
@@ -746,6 +880,9 @@ pub struct PostView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     /// Debug information for internal development
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub debug: core::option::Option<jacquard_common::types::value::Data<S>>,
+    /// Present if the post has been edited. Timestamp when the version of the post in this view was indexed. indexedAt is unchanged by edits.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub edited_at: core::option::Option<jacquard_common::types::string::Datetime>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub embed: core::option::Option<PostViewEmbed<S>>,
     pub indexed_at: jacquard_common::types::string::Datetime,
@@ -763,6 +900,9 @@ pub struct PostView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub threadgate: core::option::Option<crate::generated::app_bsky::feed::ThreadgateView<S>>,
     pub uri: jacquard_common::types::string::AtUri<S>,
+    /// Approximate number of times the post has been viewed. Only included in authenticated responses to the post's author when eligible to see the count. Counts less than 100 are omitted.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub view_count: core::option::Option<i64>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub viewer: core::option::Option<crate::generated::app_bsky::feed::ViewerState<S>>,
     #[serde(
@@ -1398,6 +1538,16 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Int
                 return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
                     path: jacquard_lexicon::validation::ValidationPath::from_field("req_id"),
                     max: 100usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.view_context {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 64usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("view_context"),
+                    max: 64usize,
                     actual: <str>::len(value.as_ref()),
                 });
             }
@@ -2285,6 +2435,14 @@ fn lexicon_doc_app_bsky_feed_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'st
                         );
                         map.insert(
                             ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "payload",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Unknown(::jacquard_lexicon::lexicon::LexUnknown {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                 "reqId",
                             ),
                             ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
@@ -2297,10 +2455,32 @@ fn lexicon_doc_app_bsky_feed_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'st
                                 ..Default::default()
                             }),
                         );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "viewContext",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The view in which the interaction occurred.",
+                                    ),
+                                ),
+                                max_length: Some(64usize),
+                                ..Default::default()
+                            }),
+                        );
                         map
                     },
                     ..Default::default()
                 }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("interactionFollow"),
+                ::jacquard_lexicon::lexicon::LexUserType::Token(
+                    ::jacquard_lexicon::lexicon::LexToken {
+                        ..Default::default()
+                    },
+                ),
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("interactionLike"),
@@ -2344,6 +2524,14 @@ fn lexicon_doc_app_bsky_feed_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'st
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("interactionShare"),
+                ::jacquard_lexicon::lexicon::LexUserType::Token(
+                    ::jacquard_lexicon::lexicon::LexToken {
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("interactionUnspecced"),
                 ::jacquard_lexicon::lexicon::LexUserType::Token(
                     ::jacquard_lexicon::lexicon::LexToken {
                         ..Default::default()
@@ -2434,199 +2622,199 @@ fn lexicon_doc_app_bsky_feed_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'st
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("postView"),
-                ::jacquard_lexicon::lexicon::LexUserType::Object(
-                    ::jacquard_lexicon::lexicon::LexObject {
-                        required: Some(vec![
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    required: Some(
+                        vec![
                             ::jacquard_common::deps::smol_str::SmolStr::new_static("uri"),
                             ::jacquard_common::deps::smol_str::SmolStr::new_static("cid"),
                             ::jacquard_common::deps::smol_str::SmolStr::new_static("author"),
                             ::jacquard_common::deps::smol_str::SmolStr::new_static("record"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("indexedAt"),
-                        ]),
-                        properties: {
-                            #[allow(unused_mut)]
-                            let mut map = ::alloc::collections::BTreeMap::new();
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("author"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
-                                    ::jacquard_lexicon::lexicon::LexRef {
-                                        r#ref: ::jacquard_common::CowStr::new_static(
-                                            "app.bsky.actor.defs#profileViewBasic",
-                                        ),
-                                        ..Default::default()
-                                    },
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("indexedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "author",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "app.bsky.actor.defs#profileViewBasic",
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "bookmarkCount",
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "bookmarkCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "cid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Cid,
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
-                                    ::jacquard_lexicon::lexicon::LexInteger {
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "debug",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Unknown(::jacquard_lexicon::lexicon::LexUnknown {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "editedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Present if the post has been edited. Timestamp when the version of the post in this view was indexed. indexedAt is unchanged by edits.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("cid"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Cid,
-                                        ),
-                                        ..Default::default()
-                                    },
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("debug"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Unknown(
-                                    ::jacquard_lexicon::lexicon::LexUnknown {
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "embed",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Union(::jacquard_lexicon::lexicon::LexRefUnion {
+                                refs: vec![
+                                    ::jacquard_common::CowStr::new_static("app.bsky.embed.images#view"),
+                                    ::jacquard_common::CowStr::new_static("app.bsky.embed.video#view"),
+                                    ::jacquard_common::CowStr::new_static("app.bsky.embed.gallery#view"),
+                                    ::jacquard_common::CowStr::new_static("app.bsky.embed.external#view"),
+                                    ::jacquard_common::CowStr::new_static("app.bsky.embed.record#view"),
+                                    ::jacquard_common::CowStr::new_static("app.bsky.embed.recordWithMedia#view")
+                                ],
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "indexedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("embed"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Union(
-                                    ::jacquard_lexicon::lexicon::LexRefUnion {
-                                        refs: vec![
-                                            ::jacquard_common::CowStr::new_static(
-                                                "app.bsky.embed.images#view",
-                                            ),
-                                            ::jacquard_common::CowStr::new_static(
-                                                "app.bsky.embed.video#view",
-                                            ),
-                                            ::jacquard_common::CowStr::new_static(
-                                                "app.bsky.embed.gallery#view",
-                                            ),
-                                            ::jacquard_common::CowStr::new_static(
-                                                "app.bsky.embed.external#view",
-                                            ),
-                                            ::jacquard_common::CowStr::new_static(
-                                                "app.bsky.embed.record#view",
-                                            ),
-                                            ::jacquard_common::CowStr::new_static(
-                                                "app.bsky.embed.recordWithMedia#view",
-                                            ),
-                                        ],
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "labels",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Array(::jacquard_lexicon::lexicon::LexArray {
+                                items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static(
+                                        "com.atproto.label.defs#label",
+                                    ),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "likeCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "quoteCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "record",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Unknown(::jacquard_lexicon::lexicon::LexUnknown {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "replyCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "repostCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "threadgate",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#threadgateView",
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("indexedAt"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "uri",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::AtUri,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("labels"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Array(
-                                    ::jacquard_lexicon::lexicon::LexArray {
-                                        items: ::jacquard_lexicon::lexicon::LexArrayItem::Ref(
-                                            ::jacquard_lexicon::lexicon::LexRef {
-                                                r#ref: ::jacquard_common::CowStr::new_static(
-                                                    "com.atproto.label.defs#label",
-                                                ),
-                                                ..Default::default()
-                                            },
-                                        ),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "viewCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "viewer",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#viewerState",
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("likeCount"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
-                                    ::jacquard_lexicon::lexicon::LexInteger {
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "quoteCount",
-                                ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
-                                    ::jacquard_lexicon::lexicon::LexInteger {
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("record"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Unknown(
-                                    ::jacquard_lexicon::lexicon::LexUnknown {
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "replyCount",
-                                ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
-                                    ::jacquard_lexicon::lexicon::LexInteger {
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "repostCount",
-                                ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
-                                    ::jacquard_lexicon::lexicon::LexInteger {
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "threadgate",
-                                ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
-                                    ::jacquard_lexicon::lexicon::LexRef {
-                                        r#ref: ::jacquard_common::CowStr::new_static(
-                                            "#threadgateView",
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("uri"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::AtUri,
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("viewer"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
-                                    ::jacquard_lexicon::lexicon::LexRef {
-                                        r#ref: ::jacquard_common::CowStr::new_static(
-                                            "#viewerState",
-                                        ),
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map
-                        },
-                        ..Default::default()
+                                ..Default::default()
+                            }),
+                        );
+                        map
                     },
-                ),
+                    ..Default::default()
+                }),
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("reasonPin"),
@@ -4649,6 +4837,7 @@ pub struct PostViewBuilder<
         core::option::Option<i64>,
         core::option::Option<jacquard_common::types::string::Cid<S>>,
         core::option::Option<jacquard_common::types::value::Data<S>>,
+        core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<PostViewEmbed<S>>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
@@ -4659,6 +4848,7 @@ pub struct PostViewBuilder<
         core::option::Option<i64>,
         core::option::Option<crate::generated::app_bsky::feed::ThreadgateView<S>>,
         core::option::Option<jacquard_common::types::string::AtUri<S>>,
+        core::option::Option<i64>,
         core::option::Option<crate::generated::app_bsky::feed::ViewerState<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -4685,7 +4875,7 @@ impl PostViewBuilder<post_view_state::Empty, jacquard_common::DefaultStr> {
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None,
+                None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -4699,7 +4889,7 @@ impl<S: jacquard_common::BosStr> PostViewBuilder<post_view_state::Empty, S> {
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None,
+                None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -4774,14 +4964,33 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
 }
 
 impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
+    /// Set the `editedAt` field (optional)
+    pub fn edited_at(
+        mut self,
+        value: impl Into<Option<jacquard_common::types::string::Datetime>>,
+    ) -> Self {
+        self._fields.4 = value.into();
+        self
+    }
+    /// Set the `editedAt` field to an Option value (optional)
+    pub fn maybe_edited_at(
+        mut self,
+        value: Option<jacquard_common::types::string::Datetime>,
+    ) -> Self {
+        self._fields.4 = value;
+        self
+    }
+}
+
+impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
     /// Set the `embed` field (optional)
     pub fn embed(mut self, value: impl Into<Option<PostViewEmbed<S>>>) -> Self {
-        self._fields.4 = value.into();
+        self._fields.5 = value.into();
         self
     }
     /// Set the `embed` field to an Option value (optional)
     pub fn maybe_embed(mut self, value: Option<PostViewEmbed<S>>) -> Self {
-        self._fields.4 = value;
+        self._fields.5 = value;
         self
     }
 }
@@ -4796,7 +5005,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Datetime>,
     ) -> PostViewBuilder<post_view_state::SetIndexedAt<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         PostViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -4811,7 +5020,7 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
         mut self,
         value: impl Into<Option<Vec<crate::generated::com_atproto::label::Label<S>>>>,
     ) -> Self {
-        self._fields.6 = value.into();
+        self._fields.7 = value.into();
         self
     }
     /// Set the `labels` field to an Option value (optional)
@@ -4819,7 +5028,7 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
         mut self,
         value: Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
     ) -> Self {
-        self._fields.6 = value;
+        self._fields.7 = value;
         self
     }
 }
@@ -4827,12 +5036,12 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
 impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
     /// Set the `likeCount` field (optional)
     pub fn like_count(mut self, value: impl Into<Option<i64>>) -> Self {
-        self._fields.7 = value.into();
+        self._fields.8 = value.into();
         self
     }
     /// Set the `likeCount` field to an Option value (optional)
     pub fn maybe_like_count(mut self, value: Option<i64>) -> Self {
-        self._fields.7 = value;
+        self._fields.8 = value;
         self
     }
 }
@@ -4840,12 +5049,12 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
 impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
     /// Set the `quoteCount` field (optional)
     pub fn quote_count(mut self, value: impl Into<Option<i64>>) -> Self {
-        self._fields.8 = value.into();
+        self._fields.9 = value.into();
         self
     }
     /// Set the `quoteCount` field to an Option value (optional)
     pub fn maybe_quote_count(mut self, value: Option<i64>) -> Self {
-        self._fields.8 = value;
+        self._fields.9 = value;
         self
     }
 }
@@ -4860,7 +5069,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::value::Data<S>>,
     ) -> PostViewBuilder<post_view_state::SetRecord<St>, S> {
-        self._fields.9 = ::core::option::Option::Some(value.into());
+        self._fields.10 = ::core::option::Option::Some(value.into());
         PostViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -4872,12 +5081,12 @@ where
 impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
     /// Set the `replyCount` field (optional)
     pub fn reply_count(mut self, value: impl Into<Option<i64>>) -> Self {
-        self._fields.10 = value.into();
+        self._fields.11 = value.into();
         self
     }
     /// Set the `replyCount` field to an Option value (optional)
     pub fn maybe_reply_count(mut self, value: Option<i64>) -> Self {
-        self._fields.10 = value;
+        self._fields.11 = value;
         self
     }
 }
@@ -4885,12 +5094,12 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
 impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
     /// Set the `repostCount` field (optional)
     pub fn repost_count(mut self, value: impl Into<Option<i64>>) -> Self {
-        self._fields.11 = value.into();
+        self._fields.12 = value.into();
         self
     }
     /// Set the `repostCount` field to an Option value (optional)
     pub fn maybe_repost_count(mut self, value: Option<i64>) -> Self {
-        self._fields.11 = value;
+        self._fields.12 = value;
         self
     }
 }
@@ -4901,7 +5110,7 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::feed::ThreadgateView<S>>>,
     ) -> Self {
-        self._fields.12 = value.into();
+        self._fields.13 = value.into();
         self
     }
     /// Set the `threadgate` field to an Option value (optional)
@@ -4909,7 +5118,7 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
         mut self,
         value: Option<crate::generated::app_bsky::feed::ThreadgateView<S>>,
     ) -> Self {
-        self._fields.12 = value;
+        self._fields.13 = value;
         self
     }
 }
@@ -4924,7 +5133,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::AtUri<S>>,
     ) -> PostViewBuilder<post_view_state::SetUri<St>, S> {
-        self._fields.13 = ::core::option::Option::Some(value.into());
+        self._fields.14 = ::core::option::Option::Some(value.into());
         PostViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -4934,12 +5143,25 @@ where
 }
 
 impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
+    /// Set the `viewCount` field (optional)
+    pub fn view_count(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.15 = value.into();
+        self
+    }
+    /// Set the `viewCount` field to an Option value (optional)
+    pub fn maybe_view_count(mut self, value: Option<i64>) -> Self {
+        self._fields.15 = value;
+        self
+    }
+}
+
+impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St, S> {
     /// Set the `viewer` field (optional)
     pub fn viewer(
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::feed::ViewerState<S>>>,
     ) -> Self {
-        self._fields.14 = value.into();
+        self._fields.16 = value.into();
         self
     }
     /// Set the `viewer` field to an Option value (optional)
@@ -4947,7 +5169,7 @@ impl<St: post_view_state::State, S: jacquard_common::BosStr> PostViewBuilder<St,
         mut self,
         value: Option<crate::generated::app_bsky::feed::ViewerState<S>>,
     ) -> Self {
-        self._fields.14 = value;
+        self._fields.16 = value;
         self
     }
 }
@@ -4968,17 +5190,19 @@ where
             bookmark_count: self._fields.1,
             cid: self._fields.2.unwrap(),
             debug: self._fields.3,
-            embed: self._fields.4,
-            indexed_at: self._fields.5.unwrap(),
-            labels: self._fields.6,
-            like_count: self._fields.7,
-            quote_count: self._fields.8,
-            record: self._fields.9.unwrap(),
-            reply_count: self._fields.10,
-            repost_count: self._fields.11,
-            threadgate: self._fields.12,
-            uri: self._fields.13.unwrap(),
-            viewer: self._fields.14,
+            edited_at: self._fields.4,
+            embed: self._fields.5,
+            indexed_at: self._fields.6.unwrap(),
+            labels: self._fields.7,
+            like_count: self._fields.8,
+            quote_count: self._fields.9,
+            record: self._fields.10.unwrap(),
+            reply_count: self._fields.11,
+            repost_count: self._fields.12,
+            threadgate: self._fields.13,
+            uri: self._fields.14.unwrap(),
+            view_count: self._fields.15,
+            viewer: self._fields.16,
             extra_data: Default::default(),
         }
     }
@@ -4995,17 +5219,19 @@ where
             bookmark_count: self._fields.1,
             cid: self._fields.2.unwrap(),
             debug: self._fields.3,
-            embed: self._fields.4,
-            indexed_at: self._fields.5.unwrap(),
-            labels: self._fields.6,
-            like_count: self._fields.7,
-            quote_count: self._fields.8,
-            record: self._fields.9.unwrap(),
-            reply_count: self._fields.10,
-            repost_count: self._fields.11,
-            threadgate: self._fields.12,
-            uri: self._fields.13.unwrap(),
-            viewer: self._fields.14,
+            edited_at: self._fields.4,
+            embed: self._fields.5,
+            indexed_at: self._fields.6.unwrap(),
+            labels: self._fields.7,
+            like_count: self._fields.8,
+            quote_count: self._fields.9,
+            record: self._fields.10.unwrap(),
+            reply_count: self._fields.11,
+            repost_count: self._fields.12,
+            threadgate: self._fields.13,
+            uri: self._fields.14.unwrap(),
+            view_count: self._fields.15,
+            viewer: self._fields.16,
             extra_data: Some(extra_data),
         }
     }

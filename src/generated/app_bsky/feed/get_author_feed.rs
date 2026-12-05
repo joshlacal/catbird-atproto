@@ -5,11 +5,12 @@
 // This file was automatically generated from Lexicon schemas.
 // Any manual changes will be overwritten on the next regeneration.
 
-/// Combinations of post/repost types to include in response.
+/// Combinations of post/repost types to include in response. The posts_and_replies_only filter includes authored top-level posts and replies, but excludes reposts.
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GetAuthorFeedFilter<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     PostsWithReplies,
+    PostsAndRepliesOnly,
     PostsNoReplies,
     PostsWithMedia,
     PostsAndAuthorThreads,
@@ -21,6 +22,7 @@ impl<S: jacquard_common::BosStr> GetAuthorFeedFilter<S> {
     pub fn as_str(&self) -> &str {
         match self {
             Self::PostsWithReplies => "posts_with_replies",
+            Self::PostsAndRepliesOnly => "posts_and_replies_only",
             Self::PostsNoReplies => "posts_no_replies",
             Self::PostsWithMedia => "posts_with_media",
             Self::PostsAndAuthorThreads => "posts_and_author_threads",
@@ -32,6 +34,7 @@ impl<S: jacquard_common::BosStr> GetAuthorFeedFilter<S> {
     pub fn from_value(s: S) -> Self {
         match s.as_ref() {
             "posts_with_replies" => Self::PostsWithReplies,
+            "posts_and_replies_only" => Self::PostsAndRepliesOnly,
             "posts_no_replies" => Self::PostsNoReplies,
             "posts_with_media" => Self::PostsWithMedia,
             "posts_and_author_threads" => Self::PostsAndAuthorThreads,
@@ -89,6 +92,7 @@ where
     fn into_static(self) -> Self::Output {
         match self {
             GetAuthorFeedFilter::PostsWithReplies => GetAuthorFeedFilter::PostsWithReplies,
+            GetAuthorFeedFilter::PostsAndRepliesOnly => GetAuthorFeedFilter::PostsAndRepliesOnly,
             GetAuthorFeedFilter::PostsNoReplies => GetAuthorFeedFilter::PostsNoReplies,
             GetAuthorFeedFilter::PostsWithMedia => GetAuthorFeedFilter::PostsWithMedia,
             GetAuthorFeedFilter::PostsAndAuthorThreads => {

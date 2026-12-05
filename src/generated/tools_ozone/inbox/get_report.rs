@@ -6,6 +6,218 @@
 // Any manual changes will be overwritten on the next regeneration.
 
 #[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Default,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct AccountStatus<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Current enforcement by this moderation service.
+    pub enforcement: AccountStatusEnforcement<S>,
+    /// Last known account hosting state, omitted when unknown.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub hosting: core::option::Option<AccountStatusHosting<S>>,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_account_status_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Current enforcement by this moderation service.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AccountStatusEnforcement<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    None,
+    Suspended,
+    Takendown,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> AccountStatusEnforcement<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::None => "none",
+            Self::Suspended => "suspended",
+            Self::Takendown => "takendown",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "none" => Self::None,
+            "suspended" => Self::Suspended,
+            "takendown" => Self::Takendown,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for AccountStatusEnforcement<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for AccountStatusEnforcement<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for AccountStatusEnforcement<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for AccountStatusEnforcement<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for AccountStatusEnforcement<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for AccountStatusEnforcement<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = AccountStatusEnforcement<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            AccountStatusEnforcement::None => AccountStatusEnforcement::None,
+            AccountStatusEnforcement::Suspended => AccountStatusEnforcement::Suspended,
+            AccountStatusEnforcement::Takendown => AccountStatusEnforcement::Takendown,
+            AccountStatusEnforcement::Other(v) => AccountStatusEnforcement::Other(v.into_static()),
+        }
+    }
+}
+
+/// Last known account hosting state, omitted when unknown.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AccountStatusHosting<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    Active,
+    Deleted,
+    Deactivated,
+    Suspended,
+    Takendown,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> AccountStatusHosting<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Active => "active",
+            Self::Deleted => "deleted",
+            Self::Deactivated => "deactivated",
+            Self::Suspended => "suspended",
+            Self::Takendown => "takendown",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "active" => Self::Active,
+            "deleted" => Self::Deleted,
+            "deactivated" => Self::Deactivated,
+            "suspended" => Self::Suspended,
+            "takendown" => Self::Takendown,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for AccountStatusHosting<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for AccountStatusHosting<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for AccountStatusHosting<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for AccountStatusHosting<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for AccountStatusHosting<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for AccountStatusHosting<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = AccountStatusHosting<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            AccountStatusHosting::Active => AccountStatusHosting::Active,
+            AccountStatusHosting::Deleted => AccountStatusHosting::Deleted,
+            AccountStatusHosting::Deactivated => AccountStatusHosting::Deactivated,
+            AccountStatusHosting::Suspended => AccountStatusHosting::Suspended,
+            AccountStatusHosting::Takendown => AccountStatusHosting::Takendown,
+            AccountStatusHosting::Other(v) => AccountStatusHosting::Other(v.into_static()),
+        }
+    }
+}
+
+#[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
 )]
 #[serde(
@@ -99,7 +311,38 @@ impl core::fmt::Display for GetReportError {
     rename_all = "camelCase",
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
+pub struct RecordStatus<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Whether the record has been deleted by its repository, omitted when unknown.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub deleted: core::option::Option<bool>,
+    /// Whether this moderation service has taken down the record.
+    pub takendown: bool,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_record_status_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
 pub struct ReportView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Current status of the reported account or record owner, independent of the report's resolution.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub account_status:
+        core::option::Option<crate::generated::tools_ozone::inbox::get_report::AccountStatus<S>>,
     pub created_at: jacquard_common::types::string::Datetime,
     /// Report ID (report table ID), used by Ozone's report detail page.
     pub id: i64,
@@ -114,6 +357,10 @@ pub struct ReportView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> 
     pub src: jacquard_common::types::string::Did<S>,
     pub status: ReportViewStatus<S>,
     pub subject: ReportViewSubject<S>,
+    /// Current status of a reported record, when known.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub subject_status:
+        core::option::Option<crate::generated::tools_ozone::inbox::get_report::RecordStatus<S>>,
     pub updated_at: jacquard_common::types::string::Datetime,
     #[serde(
         flatten,
@@ -424,6 +671,21 @@ where
     }
 }
 
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for AccountStatus<S> {
+    fn nsid() -> &'static str {
+        "tools.ozone.inbox.getReport"
+    }
+    fn def_name() -> &'static str {
+        "accountStatus"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_tools_ozone_inbox_getReport()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
+}
+
 /** Response marker for the `tools.ozone.inbox.getReport` query.
 
 Implements `jacquard_common::xrpc::XrpcResp`; successful bodies decode as `Self::Output<S>`, which is `GetReportOutput<S>` for this endpoint.*/
@@ -450,6 +712,21 @@ impl jacquard_common::xrpc::XrpcEndpoint for GetReportRequest {
     const METHOD: jacquard_common::xrpc::XrpcMethod = jacquard_common::xrpc::XrpcMethod::Query;
     type Request<S: jacquard_common::BosStr> = GetReport<S>;
     type Response = GetReportResponse;
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for RecordStatus<S> {
+    fn nsid() -> &'static str {
+        "tools.ozone.inbox.getReport"
+    }
+    fn def_name() -> &'static str {
+        "recordStatus"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_tools_ozone_inbox_getReport()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
 }
 
 impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for ReportView<S> {
@@ -509,6 +786,359 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Res
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
         Ok(())
+    }
+}
+
+fn deserialize_account_status_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+fn lexicon_doc_tools_ozone_inbox_getReport() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+    ::jacquard_lexicon::lexicon::LexiconDoc {
+        lexicon: ::jacquard_lexicon::lexicon::Lexicon::Lexicon1,
+        id: ::jacquard_common::CowStr::new_static("tools.ozone.inbox.getReport"),
+        defs: {
+            let mut map = ::alloc::collections::BTreeMap::new();
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("accountStatus"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("enforcement")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "enforcement",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Current enforcement by this moderation service.",
+                                    ),
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "hosting",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Last known account hosting state, omitted when unknown.",
+                                    ),
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("main"),
+                ::jacquard_lexicon::lexicon::LexUserType::XrpcQuery(::jacquard_lexicon::lexicon::LexXrpcQuery {
+                    parameters: Some(
+                        ::jacquard_lexicon::lexicon::LexXrpcQueryParameter::Params(::jacquard_lexicon::lexicon::LexXrpcParameters {
+                            required: Some(
+                                vec![
+                                    ::jacquard_common::deps::smol_str::SmolStr::new_static("id")
+                                ],
+                            ),
+                            properties: {
+                                #[allow(unused_mut)]
+                                let mut map = ::alloc::collections::BTreeMap::new();
+                                map.insert(
+                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                        "did",
+                                    ),
+                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                        description: Some(
+                                            ::jacquard_common::CowStr::new_static(
+                                                "Reporter to preview. Defaults to the authenticated account; another account requires an active moderator, triage, or admin credential.",
+                                            ),
+                                        ),
+                                        format: Some(
+                                            ::jacquard_lexicon::lexicon::LexStringFormat::Did,
+                                        ),
+                                        ..Default::default()
+                                    }),
+                                );
+                                map.insert(
+                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                        "id",
+                                    ),
+                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                        ..Default::default()
+                                    }),
+                                );
+                                map
+                            },
+                            ..Default::default()
+                        }),
+                    ),
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("recordStatus"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("takendown"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("deleted"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(
+                                    ::jacquard_lexicon::lexicon::LexBoolean {
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("takendown"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(
+                                    ::jacquard_lexicon::lexicon::LexBoolean {
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("reportView"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("src"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("id"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("reasonType"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("subject"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("status"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("createdAt"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("updatedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "accountStatus",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#accountStatus",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "createdAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("id"),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "reason",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                max_length: Some(20000usize),
+                                max_graphemes: Some(2000usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "reasonType",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The exact fully-qualified reason NSID submitted with and stored on the report.",
+                                    ),
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "record",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Unknown(::jacquard_lexicon::lexicon::LexUnknown {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "src",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "DID of the moderation service that received the report.",
+                                    ),
+                                ),
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Did,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "status",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "subject",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Union(::jacquard_lexicon::lexicon::LexRefUnion {
+                                refs: vec![
+                                    ::jacquard_common::CowStr::new_static("com.atproto.admin.defs#repoRef"),
+                                    ::jacquard_common::CowStr::new_static("com.atproto.repo.strongRef"),
+                                    ::jacquard_common::CowStr::new_static("chat.bsky.convo.defs#messageRef"),
+                                    ::jacquard_common::CowStr::new_static("chat.bsky.convo.defs#convoRef")
+                                ],
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "subjectStatus",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "#recordStatus",
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "updatedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("resolutionView"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("outcome"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("resolvedAt")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "actionTaken",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Public action associated with this report's resolution. See the public action vocabulary table.",
+                                    ),
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "outcome",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "resolvedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "scope",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map
+        },
+        ..Default::default()
     }
 }
 
@@ -632,6 +1262,169 @@ where
         GetReport {
             did: self._fields.0,
             id: self._fields.1.unwrap(),
+        }
+    }
+}
+
+fn deserialize_record_status_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+pub mod record_status_state {
+
+    pub use crate::builder_types::{IsSet, IsUnset, Set, Unset};
+    #[allow(unused)]
+    use ::core::marker::PhantomData;
+    mod sealed {
+        pub trait Sealed {}
+    }
+    /// State trait tracking which required fields have been set
+    pub trait State: sealed::Sealed {
+        type Takendown;
+    }
+    /// Empty state - all required fields are unset
+    pub struct Empty(());
+    impl sealed::Sealed for Empty {}
+    impl State for Empty {
+        type Takendown = Unset;
+    }
+    ///State transition - sets the `takendown` field to Set
+    pub struct SetTakendown<St: State = Empty>(PhantomData<fn() -> St>);
+    impl<St: State> sealed::Sealed for SetTakendown<St> {}
+    impl<St: State> State for SetTakendown<St> {
+        type Takendown = Set<members::takendown>;
+    }
+    /// Marker types for field names
+    #[allow(non_camel_case_types)]
+    pub mod members {
+        ///Marker type for the `takendown` field
+        pub struct takendown(());
+    }
+}
+
+/// Builder for constructing an instance of this type.
+pub struct RecordStatusBuilder<
+    St: record_status_state::State,
+    S: jacquard_common::BosStr = jacquard_common::DefaultStr,
+> {
+    _state: ::core::marker::PhantomData<fn() -> St>,
+    _fields: (core::option::Option<bool>, core::option::Option<bool>),
+    _type: ::core::marker::PhantomData<fn() -> S>,
+}
+
+impl RecordStatus<jacquard_common::DefaultStr> {
+    /// Create a new builder for this type, using the default string type (DefaultStr = SmolStr) if needed
+    pub fn new() -> RecordStatusBuilder<record_status_state::Empty, jacquard_common::DefaultStr> {
+        RecordStatusBuilder::new()
+    }
+}
+
+impl<S: jacquard_common::BosStr> RecordStatus<S> {
+    /// Create a new builder for this type
+    pub fn builder() -> RecordStatusBuilder<record_status_state::Empty, S> {
+        RecordStatusBuilder::builder()
+    }
+}
+
+impl RecordStatusBuilder<record_status_state::Empty, jacquard_common::DefaultStr> {
+    /// Create a new builder with all fields unset, using the default string type, if needed
+    pub fn new() -> Self {
+        RecordStatusBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> RecordStatusBuilder<record_status_state::Empty, S> {
+    /// Create a new builder with all fields unset
+    pub fn builder() -> Self {
+        RecordStatusBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: (None, None),
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St: record_status_state::State, S: jacquard_common::BosStr> RecordStatusBuilder<St, S> {
+    /// Set the `deleted` field (optional)
+    pub fn deleted(mut self, value: impl Into<Option<bool>>) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `deleted` field to an Option value (optional)
+    pub fn maybe_deleted(mut self, value: Option<bool>) -> Self {
+        self._fields.0 = value;
+        self
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> RecordStatusBuilder<St, S>
+where
+    St: record_status_state::State,
+    St::Takendown: record_status_state::IsUnset,
+{
+    /// Set the `takendown` field (required)
+    pub fn takendown(
+        mut self,
+        value: impl Into<bool>,
+    ) -> RecordStatusBuilder<record_status_state::SetTakendown<St>, S> {
+        self._fields.1 = ::core::option::Option::Some(value.into());
+        RecordStatusBuilder {
+            _state: ::core::marker::PhantomData,
+            _fields: self._fields,
+            _type: ::core::marker::PhantomData,
+        }
+    }
+}
+
+impl<St, S: jacquard_common::BosStr> RecordStatusBuilder<St, S>
+where
+    St: record_status_state::State,
+    St::Takendown: record_status_state::IsSet,
+{
+    /// Build the final struct.
+    pub fn build(self) -> RecordStatus<S> {
+        RecordStatus {
+            deleted: self._fields.0,
+            takendown: self._fields.1.unwrap(),
+            extra_data: Default::default(),
+        }
+    }
+    /// Build the final struct with custom extra_data.
+    pub fn build_with_data(
+        self,
+        extra_data: alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    ) -> RecordStatus<S> {
+        RecordStatus {
+            deleted: self._fields.0,
+            takendown: self._fields.1.unwrap(),
+            extra_data: Some(extra_data),
         }
     }
 }
@@ -801,6 +1594,7 @@ pub struct ReportViewBuilder<
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
+        core::option::Option<crate::generated::tools_ozone::inbox::get_report::AccountStatus<S>>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<i64>,
         core::option::Option<S>,
@@ -809,6 +1603,7 @@ pub struct ReportViewBuilder<
         core::option::Option<jacquard_common::types::string::Did<S>>,
         core::option::Option<ReportViewStatus<S>>,
         core::option::Option<ReportViewSubject<S>>,
+        core::option::Option<crate::generated::tools_ozone::inbox::get_report::RecordStatus<S>>,
         core::option::Option<jacquard_common::types::string::Datetime>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -833,7 +1628,9 @@ impl ReportViewBuilder<report_view_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -844,9 +1641,30 @@ impl<S: jacquard_common::BosStr> ReportViewBuilder<report_view_state::Empty, S> 
     pub fn builder() -> Self {
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: report_view_state::State, S: jacquard_common::BosStr> ReportViewBuilder<St, S> {
+    /// Set the `accountStatus` field (optional)
+    pub fn account_status(
+        mut self,
+        value: impl Into<Option<crate::generated::tools_ozone::inbox::get_report::AccountStatus<S>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `accountStatus` field to an Option value (optional)
+    pub fn maybe_account_status(
+        mut self,
+        value: Option<crate::generated::tools_ozone::inbox::get_report::AccountStatus<S>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -860,7 +1678,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Datetime>,
     ) -> ReportViewBuilder<report_view_state::SetCreatedAt<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -879,7 +1697,7 @@ where
         mut self,
         value: impl Into<i64>,
     ) -> ReportViewBuilder<report_view_state::SetId<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -891,12 +1709,12 @@ where
 impl<St: report_view_state::State, S: jacquard_common::BosStr> ReportViewBuilder<St, S> {
     /// Set the `reason` field (optional)
     pub fn reason(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.2 = value.into();
+        self._fields.3 = value.into();
         self
     }
     /// Set the `reason` field to an Option value (optional)
     pub fn maybe_reason(mut self, value: Option<S>) -> Self {
-        self._fields.2 = value;
+        self._fields.3 = value;
         self
     }
 }
@@ -911,7 +1729,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> ReportViewBuilder<report_view_state::SetReasonType<St>, S> {
-        self._fields.3 = ::core::option::Option::Some(value.into());
+        self._fields.4 = ::core::option::Option::Some(value.into());
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -926,12 +1744,12 @@ impl<St: report_view_state::State, S: jacquard_common::BosStr> ReportViewBuilder
         mut self,
         value: impl Into<Option<jacquard_common::types::value::Data<S>>>,
     ) -> Self {
-        self._fields.4 = value.into();
+        self._fields.5 = value.into();
         self
     }
     /// Set the `record` field to an Option value (optional)
     pub fn maybe_record(mut self, value: Option<jacquard_common::types::value::Data<S>>) -> Self {
-        self._fields.4 = value;
+        self._fields.5 = value;
         self
     }
 }
@@ -946,7 +1764,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Did<S>>,
     ) -> ReportViewBuilder<report_view_state::SetSrc<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -965,7 +1783,7 @@ where
         mut self,
         value: impl Into<ReportViewStatus<S>>,
     ) -> ReportViewBuilder<report_view_state::SetStatus<St>, S> {
-        self._fields.6 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -984,12 +1802,31 @@ where
         mut self,
         value: impl Into<ReportViewSubject<S>>,
     ) -> ReportViewBuilder<report_view_state::SetSubject<St>, S> {
-        self._fields.7 = ::core::option::Option::Some(value.into());
+        self._fields.8 = ::core::option::Option::Some(value.into());
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: report_view_state::State, S: jacquard_common::BosStr> ReportViewBuilder<St, S> {
+    /// Set the `subjectStatus` field (optional)
+    pub fn subject_status(
+        mut self,
+        value: impl Into<Option<crate::generated::tools_ozone::inbox::get_report::RecordStatus<S>>>,
+    ) -> Self {
+        self._fields.9 = value.into();
+        self
+    }
+    /// Set the `subjectStatus` field to an Option value (optional)
+    pub fn maybe_subject_status(
+        mut self,
+        value: Option<crate::generated::tools_ozone::inbox::get_report::RecordStatus<S>>,
+    ) -> Self {
+        self._fields.9 = value;
+        self
     }
 }
 
@@ -1003,7 +1840,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Datetime>,
     ) -> ReportViewBuilder<report_view_state::SetUpdatedAt<St>, S> {
-        self._fields.8 = ::core::option::Option::Some(value.into());
+        self._fields.10 = ::core::option::Option::Some(value.into());
         ReportViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -1026,15 +1863,17 @@ where
     /// Build the final struct.
     pub fn build(self) -> ReportView<S> {
         ReportView {
-            created_at: self._fields.0.unwrap(),
-            id: self._fields.1.unwrap(),
-            reason: self._fields.2,
-            reason_type: self._fields.3.unwrap(),
-            record: self._fields.4,
-            src: self._fields.5.unwrap(),
-            status: self._fields.6.unwrap(),
-            subject: self._fields.7.unwrap(),
-            updated_at: self._fields.8.unwrap(),
+            account_status: self._fields.0,
+            created_at: self._fields.1.unwrap(),
+            id: self._fields.2.unwrap(),
+            reason: self._fields.3,
+            reason_type: self._fields.4.unwrap(),
+            record: self._fields.5,
+            src: self._fields.6.unwrap(),
+            status: self._fields.7.unwrap(),
+            subject: self._fields.8.unwrap(),
+            subject_status: self._fields.9,
+            updated_at: self._fields.10.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -1047,250 +1886,19 @@ where
         >,
     ) -> ReportView<S> {
         ReportView {
-            created_at: self._fields.0.unwrap(),
-            id: self._fields.1.unwrap(),
-            reason: self._fields.2,
-            reason_type: self._fields.3.unwrap(),
-            record: self._fields.4,
-            src: self._fields.5.unwrap(),
-            status: self._fields.6.unwrap(),
-            subject: self._fields.7.unwrap(),
-            updated_at: self._fields.8.unwrap(),
+            account_status: self._fields.0,
+            created_at: self._fields.1.unwrap(),
+            id: self._fields.2.unwrap(),
+            reason: self._fields.3,
+            reason_type: self._fields.4.unwrap(),
+            record: self._fields.5,
+            src: self._fields.6.unwrap(),
+            status: self._fields.7.unwrap(),
+            subject: self._fields.8.unwrap(),
+            subject_status: self._fields.9,
+            updated_at: self._fields.10.unwrap(),
             extra_data: Some(extra_data),
         }
-    }
-}
-
-fn lexicon_doc_tools_ozone_inbox_getReport() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
-    ::jacquard_lexicon::lexicon::LexiconDoc {
-        lexicon: ::jacquard_lexicon::lexicon::Lexicon::Lexicon1,
-        id: ::jacquard_common::CowStr::new_static("tools.ozone.inbox.getReport"),
-        defs: {
-            let mut map = ::alloc::collections::BTreeMap::new();
-            map.insert(
-                ::jacquard_common::deps::smol_str::SmolStr::new_static("main"),
-                ::jacquard_lexicon::lexicon::LexUserType::XrpcQuery(::jacquard_lexicon::lexicon::LexXrpcQuery {
-                    parameters: Some(
-                        ::jacquard_lexicon::lexicon::LexXrpcQueryParameter::Params(::jacquard_lexicon::lexicon::LexXrpcParameters {
-                            required: Some(
-                                vec![
-                                    ::jacquard_common::deps::smol_str::SmolStr::new_static("id")
-                                ],
-                            ),
-                            properties: {
-                                #[allow(unused_mut)]
-                                let mut map = ::alloc::collections::BTreeMap::new();
-                                map.insert(
-                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                        "did",
-                                    ),
-                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                        description: Some(
-                                            ::jacquard_common::CowStr::new_static(
-                                                "Reporter to preview. Defaults to the authenticated account; another account requires an active moderator, triage, or admin credential.",
-                                            ),
-                                        ),
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Did,
-                                        ),
-                                        ..Default::default()
-                                    }),
-                                );
-                                map.insert(
-                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                        "id",
-                                    ),
-                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
-                                        ..Default::default()
-                                    }),
-                                );
-                                map
-                            },
-                            ..Default::default()
-                        }),
-                    ),
-                    ..Default::default()
-                }),
-            );
-            map.insert(
-                ::jacquard_common::deps::smol_str::SmolStr::new_static("reportView"),
-                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
-                    required: Some(
-                        vec![
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("src"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("id"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("reasonType"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("subject"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("status"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("createdAt"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("updatedAt")
-                        ],
-                    ),
-                    properties: {
-                        #[allow(unused_mut)]
-                        let mut map = ::alloc::collections::BTreeMap::new();
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "createdAt",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                format: Some(
-                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                ),
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("id"),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "reason",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                max_length: Some(20000usize),
-                                max_graphemes: Some(2000usize),
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "reasonType",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                description: Some(
-                                    ::jacquard_common::CowStr::new_static(
-                                        "The exact fully-qualified reason NSID submitted with and stored on the report.",
-                                    ),
-                                ),
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "record",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::Unknown(::jacquard_lexicon::lexicon::LexUnknown {
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "src",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                description: Some(
-                                    ::jacquard_common::CowStr::new_static(
-                                        "DID of the moderation service that received the report.",
-                                    ),
-                                ),
-                                format: Some(
-                                    ::jacquard_lexicon::lexicon::LexStringFormat::Did,
-                                ),
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "status",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "subject",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::Union(::jacquard_lexicon::lexicon::LexRefUnion {
-                                refs: vec![
-                                    ::jacquard_common::CowStr::new_static("com.atproto.admin.defs#repoRef"),
-                                    ::jacquard_common::CowStr::new_static("com.atproto.repo.strongRef"),
-                                    ::jacquard_common::CowStr::new_static("chat.bsky.convo.defs#messageRef"),
-                                    ::jacquard_common::CowStr::new_static("chat.bsky.convo.defs#convoRef")
-                                ],
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "updatedAt",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                format: Some(
-                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                ),
-                                ..Default::default()
-                            }),
-                        );
-                        map
-                    },
-                    ..Default::default()
-                }),
-            );
-            map.insert(
-                ::jacquard_common::deps::smol_str::SmolStr::new_static("resolutionView"),
-                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
-                    required: Some(
-                        vec![
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("outcome"),
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("resolvedAt")
-                        ],
-                    ),
-                    properties: {
-                        #[allow(unused_mut)]
-                        let mut map = ::alloc::collections::BTreeMap::new();
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "actionTaken",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                description: Some(
-                                    ::jacquard_common::CowStr::new_static(
-                                        "Public action associated with this report's resolution. See the public action vocabulary table.",
-                                    ),
-                                ),
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "outcome",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "resolvedAt",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                format: Some(
-                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                ),
-                                ..Default::default()
-                            }),
-                        );
-                        map.insert(
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                "scope",
-                            ),
-                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
-                                ..Default::default()
-                            }),
-                        );
-                        map
-                    },
-                    ..Default::default()
-                }),
-            );
-            map
-        },
-        ..Default::default()
     }
 }
 

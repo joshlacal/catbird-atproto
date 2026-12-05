@@ -1248,6 +1248,12 @@ pub struct ConversationInventoryState<S: jacquard_common::BosStr = jacquard_comm
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub direct_request:
         core::option::Option<crate::generated::blue_catbird::chat::DirectRequestState<S>>,
+    /// Optional hint: the latest entry seq the sequencing DS had allocated for this conversation when the page was served (read in the same statement as pendingLeafRecoveryCount, at or after the inventory snapshot). A client may skip getEntries for this conversation only when lastSeq and pendingLeafRecoveryCount are both present, lastSeq is at or below its local high-water seq, and pendingLeafRecoveryCount is 0. Absent means unknown: fetch as before. Never evidence of absence or removal.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub last_seq: core::option::Option<i64>,
+    /// Optional hint, present exactly when lastSeq is: the number of open, unexpired leaf-recovery requests in this conversation when the page was served. Nonzero means recovery work may be pending, so a client must not skip getEntries on lastSeq alone.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub pending_leaf_recovery_count: core::option::Option<i64>,
     pub state: crate::generated::blue_catbird::chat::ConversationState<S>,
     #[serde(
         flatten,
@@ -11398,6 +11404,46 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
         lexicon_doc_blue_catbird_chat_defs()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.last_seq {
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("last_seq"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.last_seq {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("last_seq"),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.pending_leaf_recovery_count {
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_leaf_recovery_count",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.pending_leaf_recovery_count {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "pending_leaf_recovery_count",
+                    ),
+                    min: 0i64,
+                    actual: *value,
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -32441,6 +32487,28 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                                         r#ref: ::jacquard_common::CowStr::new_static(
                                             "#directRequestState",
                                         ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("lastSeq"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
+                                    ::jacquard_lexicon::lexicon::LexInteger {
+                                        minimum: Some(0i64),
+                                        maximum: Some(9007199254740991i64),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "pendingLeafRecoveryCount",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
+                                    ::jacquard_lexicon::lexicon::LexInteger {
+                                        minimum: Some(0i64),
+                                        maximum: Some(9007199254740991i64),
                                         ..Default::default()
                                     },
                                 ),
@@ -62931,6 +62999,8 @@ pub struct ConversationInventoryStateBuilder<
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
         core::option::Option<crate::generated::blue_catbird::chat::DirectRequestState<S>>,
+        core::option::Option<i64>,
+        core::option::Option<i64>,
         core::option::Option<crate::generated::blue_catbird::chat::ConversationState<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -62964,7 +63034,7 @@ impl
     pub fn new() -> Self {
         ConversationInventoryStateBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -62977,7 +63047,7 @@ impl<S: jacquard_common::BosStr>
     pub fn builder() -> Self {
         ConversationInventoryStateBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -63004,6 +63074,36 @@ impl<St: conversation_inventory_state_state::State, S: jacquard_common::BosStr>
     }
 }
 
+impl<St: conversation_inventory_state_state::State, S: jacquard_common::BosStr>
+    ConversationInventoryStateBuilder<St, S>
+{
+    /// Set the `lastSeq` field (optional)
+    pub fn last_seq(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.1 = value.into();
+        self
+    }
+    /// Set the `lastSeq` field to an Option value (optional)
+    pub fn maybe_last_seq(mut self, value: Option<i64>) -> Self {
+        self._fields.1 = value;
+        self
+    }
+}
+
+impl<St: conversation_inventory_state_state::State, S: jacquard_common::BosStr>
+    ConversationInventoryStateBuilder<St, S>
+{
+    /// Set the `pendingLeafRecoveryCount` field (optional)
+    pub fn pending_leaf_recovery_count(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.2 = value.into();
+        self
+    }
+    /// Set the `pendingLeafRecoveryCount` field to an Option value (optional)
+    pub fn maybe_pending_leaf_recovery_count(mut self, value: Option<i64>) -> Self {
+        self._fields.2 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> ConversationInventoryStateBuilder<St, S>
 where
     St: conversation_inventory_state_state::State,
@@ -63015,7 +63115,7 @@ where
         value: impl Into<crate::generated::blue_catbird::chat::ConversationState<S>>,
     ) -> ConversationInventoryStateBuilder<conversation_inventory_state_state::SetState<St>, S>
     {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.3 = ::core::option::Option::Some(value.into());
         ConversationInventoryStateBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -63033,7 +63133,9 @@ where
     pub fn build(self) -> ConversationInventoryState<S> {
         ConversationInventoryState {
             direct_request: self._fields.0,
-            state: self._fields.1.unwrap(),
+            last_seq: self._fields.1,
+            pending_leaf_recovery_count: self._fields.2,
+            state: self._fields.3.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -63047,7 +63149,9 @@ where
     ) -> ConversationInventoryState<S> {
         ConversationInventoryState {
             direct_request: self._fields.0,
-            state: self._fields.1.unwrap(),
+            last_seq: self._fields.1,
+            pending_leaf_recovery_count: self._fields.2,
+            state: self._fields.3.unwrap(),
             extra_data: Some(extra_data),
         }
     }
