@@ -6,7 +6,7 @@ Current reproduction details are recorded below; historical provenance follows. 
 
 ## Canonical regeneration
 
-There is one canonical regeneration command: `Scripts/regenerate.py`, run with the `gen-lexicons` binary built from mls-ds `codegen/` (the `mls-codegen` crate). Run it from this repository with `Petrel`, `PetrelCatbird` and `mls-ds` checked out beside it; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default. Running `mls-codegen` straight into `src/generated`, or the workspace-level `scripts/regenerate-atproto-types.sh`, skips the namespace gate and does not pin the `rustfmt` edition, so neither reproduces the committed tree.
+There is one canonical regeneration command: `Scripts/regenerate.py`, run with the `gen-lexicons` binary built from mls-ds `codegen/` (the `mls-codegen` crate). Run it from this repository with `Petrel`, `PetrelCatbird` and `mls-ds` checked out beside it; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default. From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh check` builds the binary and delegates to `Scripts/regenerate.py check`. Use `generate` for an intentional update after checkpointing this repository. Running `mls-codegen` directly into `src/generated` skips the namespace gate and the wrapper’s `rustfmt --edition 2021` step.
 
 The generator must come from mls-ds at or after all three of these generator fixes (mls-ds main `2df124d6` contains them):
 

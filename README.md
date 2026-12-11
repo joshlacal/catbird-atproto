@@ -1,15 +1,11 @@
 # catbird-atproto
 
-Shared generated AT Protocol Lexicon type surface (`716` generated Rust modules) for every Rust crate in the Catbird stack (`catbird-mls`, `catbird-mls-web`, `labyrinth`, `mls-ds`, `nest`, `catmos`, `catmos-cli`, and `BIRDaemon`).
+This Cargo workspace contains two libraries. The root `catbird-atproto` crate exposes Jacquard-generated AT Protocol types for compatibility and contract tests. The `atproto-spaces` crate provides Spaces cryptography, tokens, synchronization and host support. Its protocol types come from Petrel. Check out `Petrel/` beside this repository so Cargo can resolve that workspace member’s path dependencies. [Workspace manifest](Cargo.toml) · [Spaces manifest](atproto-spaces/Cargo.toml)
 
-## Namespaces & Features
+## Choose the types your code uses
 
-- **Upstream Bluesky & AT Protocol:** Core `app_bsky` and `com_atproto` lexicons, with AT Protocol Spaces (`space`, `memberspace`, `managedspace`, `personalspace`) gated behind the `namespace-atproto-space` Cargo feature.
-- **Clean-slate MLS chat:** `blue_catbird::chat` v2 messaging, `I13` receipts, device records, and encrypted group invite-link & join-request types.
-- **Labyrinth history archive:** `blue_catbird::labyrinth` mailbox, epoch, recovery, and Space archive record definitions.
+For Petrel-based applications, use `petrel-api` for public schemas and `petrel-catbird` for Catbird’s overlay. For a Jacquard consumer, use the modules exported by `catbird_atproto`. The defaults enable `namespace-bluecatbird` (`app_bsky` and `blue_catbird`) and `namespace-atproto-space` for the four permissioned-data namespaces. Enable `namespace-site-standard` for `site_standard`, or `streaming` for Jacquard WebSockets and DAG-CBOR support. [Crate exports](src/lib.rs) · [Rust API reference](https://joshlacal.github.io/catbird-atproto/)
 
-Regenerate exclusively via `Scripts/regenerate.py` (see [AGENTS.md](AGENTS.md) and [CODEGEN_PROVENANCE.md](CODEGEN_PROVENANCE.md)). Never hand-edit `src/generated/`.
+## Check a schema change
 
-## Documentation
-
-Rust API documentation: <https://joshlacal.github.io/catbird-atproto/> (rustdoc, rebuilt from `main`; start at `catbird_atproto`).
+With the sibling repositories in the Catbird workspace, run `./scripts/regenerate-atproto-types.sh check` from the **workspace root**. It builds the generator from `mls-ds`, stages output from the Petrel and PetrelCatbird schemas and compares it with `src/generated/`. For an intentional update, checkpoint this repository first and use the wrapper’s `generate` action. [Reproduction instructions and pinned inputs](CODEGEN_PROVENANCE.md)
