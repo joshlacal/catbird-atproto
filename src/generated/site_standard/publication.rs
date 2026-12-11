@@ -35,7 +35,7 @@ pub struct Publication<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub preferences:
         core::option::Option<crate::generated::site_standard::publication::Preferences<S>>,
-    /// Base publication url (ex: https://standard.site). The canonical document URL is formed by combining this value with the document path.
+    /// Base publication url (ex: <https://standard.site>). The canonical document URL is formed by combining this value with the document path.
     pub url: jacquard_common::types::string::UriValue<S>,
     #[serde(
         flatten,

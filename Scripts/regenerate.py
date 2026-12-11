@@ -8,6 +8,7 @@ only to temporary staging and verifies the complete committed generated tree.
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,8 +24,7 @@ def fingerprint(root):
 def normalize_projection(stage):
     # Namespace feature gates belong to the reproducible projection rather than
     # one-off edits to the generated module index. mls-codegen has no option to
-    # gate a namespace module behind a Cargo feature, so this is the one
-    # documented post-generation step. Byte codecs for named bytes refs and the
+    # gate a namespace module behind a Cargo feature. Byte codecs for named bytes refs and the
     # raw labyrinthRelay output codec come from mls-codegen itself.
     index = stage / "com_atproto.rs"
     text = index.read_text()
@@ -34,6 +34,17 @@ def normalize_projection(stage):
             raise ValueError(f"Expected one generated {namespace} module")
         text = text.replace(marker, '#[cfg(feature = "namespace-atproto-space")]\n' + marker)
     index.write_text(text)
+
+
+def format_schema_comment(match):
+    # The same descriptions also appear in runtime schema strings. Only the
+    # /// comments are Markdown consumed by rustdoc.
+    comment = match.group(2)
+    comment = re.sub(r"^(\[I\d+\])(?= )", r"`\1`", comment)
+    # Quoted record-key and signing-input formats contain <placeholders>.
+    comment = re.sub(r"(?<!`)'([^'`\n]*<[^'<>`\n]+>[^'`\n]*)'(?!`)", r"`\1`", comment)
+    comment = re.sub(r"\(ex: (https?://[^\s<>()`]+)\)", r"(ex: <\1>)", comment)
+    return match.group(1) + comment
 
 
 def main():
@@ -51,6 +62,11 @@ def main():
     paths = sorted(stage.rglob("*.rs"))
     for offset in range(0, len(paths), 80):
         subprocess.run(["rustfmt", "--edition", "2021", *map(str, paths[offset:offset + 80])], check=True)
+    for path in paths:
+        source = path.read_text()
+        rendered = re.sub(r"^([ \t]*/// )(.*)$", format_schema_comment, source, flags=re.MULTILINE)
+        if rendered != source:
+            path.write_text(rendered)
     target = ROOT / "src/generated"
     if args.action == "check":
         expected, actual = fingerprint(stage), fingerprint(target)

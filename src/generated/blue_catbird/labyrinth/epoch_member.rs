@@ -5,7 +5,7 @@
 // This file was automatically generated from Lexicon schemas.
 // Any manual changes will be overwritten on the next regeneration.
 
-/// Membership of one device in one epoch (SPEC §5.4-5.5). rkey = '<12-digit epoch>-<hex deviceKeyPubkey>'. Separate from the epoch record so adding a device never rewrites shared state. Immutable.
+/// Membership of one device in one epoch (SPEC §5.4-5.5). rkey = `<12-digit epoch>-<hex deviceKeyPubkey>`. Separate from the epoch record so adding a device never rewrites shared state. Immutable.
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,

@@ -88,7 +88,7 @@ pub struct AccessEndedEvent<S: jacquard_common::BosStr = jacquard_common::Defaul
     >,
 }
 
-/// [I13] Sequencer-recorded control entry indicating that deletedDid deleted their account and removed their writer repo from the conversation Space. sequencerAuthority is the sequencer's signed evidence of exactly this entry; every home stores and returns it verbatim.
+/// `[I13]` Sequencer-recorded control entry indicating that deletedDid deleted their account and removed their writer repo from the conversation Space. sequencerAuthority is the sequencer's signed evidence of exactly this entry; every home stores and returns it verbatim.
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
@@ -166,7 +166,7 @@ pub struct AccountDeletionActorWrite<S: jacquard_common::BosStr = jacquard_commo
     >,
 }
 
-/// [I13] The sequencer's attestation that it sequenced one exact accountDeletedEntry, signed with its dedicated receipt key and never its service-auth key. sequencerDid equals the entry's sequencerDid and keyId is exactly sequencerDid#mls-receipt-1, resolved from the sequencer's DID document. signature is low-S ES256 r||s over UTF8(catbird-mls-account-deletion-v1\0) followed by, for each of the entry's sequencerDid, conversationId, deletedDid, seq as decimal text, entryId and receivedAt (the deletion instant), its u32 big-endian UTF-8 byte length and its UTF-8 bytes. Clients verify it before hiding deletedDid's restored history.
+/// `[I13]` The sequencer's attestation that it sequenced one exact accountDeletedEntry, signed with its dedicated receipt key and never its service-auth key. sequencerDid equals the entry's sequencerDid and keyId is exactly sequencerDid#mls-receipt-1, resolved from the sequencer's DID document. signature is low-S ES256 r||s over UTF8(catbird-mls-account-deletion-v1\0) followed by, for each of the entry's sequencerDid, conversationId, deletedDid, seq as decimal text, entryId and receivedAt (the deletion instant), its u32 big-endian UTF-8 byte length and its UTF-8 bytes. Clients verify it before hiding deletedDid's restored history.
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
@@ -286,7 +286,7 @@ pub struct AddressableDevice<S: jacquard_common::BosStr = jacquard_common::Defau
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct ApplicationAad<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
-    /// [I13] HMAC-SHA256(key = frameNonce, data = canonicalPayloadBytes) bound into live MLS AAD and echoed in sequencerReceipt.
+    /// `[I13]` HMAC-SHA256(key = frameNonce, data = canonicalPayloadBytes) bound into live MLS AAD and echoed in sequencerReceipt.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     #[serde(default, with = "jacquard_common::opt_serde_bytes_helper")]
     pub archive_commitment: core::option::Option<jacquard_common::deps::bytes::Bytes>,
@@ -7128,7 +7128,7 @@ pub struct ResetRequestedEvent<S: jacquard_common::BosStr = jacquard_common::Def
     >,
 }
 
-/// [I13] Sequencer receipt signed by {sequencerDid}#mls-receipt-1 binding live MLS applicationAad.archiveCommitment to Labyrinth history.
+/// `[I13]` Sequencer receipt signed by {sequencerDid}#mls-receipt-1 binding live MLS applicationAad.archiveCommitment to Labyrinth history.
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,

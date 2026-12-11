@@ -6,7 +6,7 @@ Current reproduction details are recorded below; historical provenance follows. 
 
 ## Canonical regeneration
 
-There is one canonical regeneration command: `Scripts/regenerate.py`, run with the `gen-lexicons` binary built from mls-ds `codegen/` (the `mls-codegen` crate). Run it from this repository with `Petrel`, `PetrelCatbird` and `mls-ds` checked out beside it; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default. Running `mls-codegen` straight into `src/generated`, or the workspace-level `scripts/regenerate-atproto-types.sh`, skips the namespace gate and does not pin the `rustfmt` edition, so neither reproduces the committed tree.
+There is one canonical regeneration command: `Scripts/regenerate.py`, run with the `gen-lexicons` binary built from mls-ds `codegen/` (the `mls-codegen` crate). Run it from this repository with `Petrel`, `PetrelCatbird` and `mls-ds` checked out beside it; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default. From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh check` builds the binary and delegates to `Scripts/regenerate.py check`. Use `generate` for an intentional update after checkpointing this repository. Running `mls-codegen` directly into `src/generated` skips the namespace gate and the wrapper’s `rustfmt --edition 2021` step.
 
 The generator must come from mls-ds at or after all three of these generator fixes (mls-ds main `2df124d6` contains them):
 
@@ -28,9 +28,22 @@ cargo test --locked --features streaming,namespace-atproto-space
 cargo clippy --locked --all-targets --all-features
 ```
 
-`Scripts/regenerate.py` runs the generator into temporary staging. It then gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` modules in `com_atproto.rs` behind the `namespace-atproto-space` feature. That gate is the only post-generation step, because `mls-codegen` has no option to put a module behind a Cargo feature. Next it formats every file with `rustfmt --edition 2021`. `generate` then replaces `src/generated` and keeps the previous tree in the temporary directory. `check` compares every generated file, including unexpected stale files, with the committed tree and changes nothing.
+`Scripts/regenerate.py` runs the generator into temporary staging. It then gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` modules in `com_atproto.rs` behind the `namespace-atproto-space` feature. The generator has no option to put a module behind a Cargo feature. The wrapper then formats the files with `rustfmt --edition 2021` and marks up schema labels, quoted placeholders and example URLs in `///` comments for rustdoc. `generate` then replaces `src/generated` and keeps the previous tree in the temporary directory. `check` compares every generated file, including unexpected stale files, with the committed tree and changes nothing.
 
-## Current generation (deviceAdded push wake, 2026-12-05)
+## Current generation (rustdoc rendering, 2026-12-11)
+
+Using the generator revision and the two schema revisions recorded below, the unmodified wrapper reproduced all 743 files from December 5. The updated wrapper renders invariant labels such as `[I13]` and quoted record-key or signing-input formats as code. It also makes the sample publication URL clickable.
+
+Nine documentation comment lines changed across six generated files. Every Rust declaration and embedded schema string matched the prior projection. An independent `check` with the same inputs reproduced all 743 files byte for byte.
+
+| Output | SHA-256 |
+| --- | --- |
+| `Scripts/regenerate.py` | `e0e77dff51dd7b4f7e4de64469583b830fa67d95e9ac3ff37397023baa1df288` |
+| Generated tree | `42dc8e5017abc13b0d1b78ff53ba2208c04dbe1fbf8ed0d052987564453fed15` |
+
+The tree digest hashes one line per file in Python `pathlib` sort order. Each line contains the file’s SHA-256, two spaces, its path relative to `src/generated`, and LF.
+
+## Previous generation (deviceAdded push wake, 2026-12-05)
 
 Petrel `5ad521cc156284a82aae1a6617d72954fcc5a53b` and PetrelCatbird `4b1a159d9e403a8d65cbda241533a5218abcb8a8` supply the core and overlay lexicons,
 with `gen-lexicons` built from mls-ds `6258b442966cc735597396677880fd944f4032e7`, whose Jacquard dependency now

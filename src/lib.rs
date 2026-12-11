@@ -1,3 +1,10 @@
+//! Jacquard-compatible AT Protocol and Catbird Lexicon types.
+//!
+//! The default features expose the Bluesky, Catbird and permissioned Spaces
+//! namespaces. The `namespace-site-standard` feature adds the Site Standard
+//! types. This crate's sibling `atproto-spaces` library provides the
+//! Petrel-backed Spaces host and synchronization runtime.
+
 #![allow(non_snake_case)]
 
 extern crate alloc;
