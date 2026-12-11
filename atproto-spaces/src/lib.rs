@@ -1,7 +1,11 @@
-//! ATProto Spaces (`atproto#5187` / November 12, 2026 alpha) shared Rust implementation.
+//! AT Protocol Spaces host, synchronization, credential and cryptography support
+//! for native Rust and `wasm32-unknown-unknown`. This crate uses Petrel's
+//! protocol types. Check out `Petrel/` beside `catbird-atproto/` to resolve
+//! its Cargo path dependencies.
 //!
-//! Designed to compile cleanly on both native targets and `wasm32-unknown-unknown`
-//! with zero `tokio` dependencies.
+//! Space references use `at:space/{authority}/{space_type}/{skey}`. Use
+//! [`from_legacy_space_uri`] to translate an older `at://` space URI before
+//! validating it.
 
 pub mod credential_cache;
 pub mod did_resolver;
