@@ -61,7 +61,7 @@ python3 Scripts/regenerate.py generate --generator "$GEN"
 python3 Scripts/regenerate.py check --generator "$GEN"   # a second run must match byte for byte
 ```
 
-The script runs the generator into a temporary directory and gates `com_atproto::{space, memberspace, managedspace, personalspace}` behind the `namespace-atproto-space` feature. That gate is the one post-generation step, because `mls-codegen` cannot put a module behind a Cargo feature. It then runs `rustfmt --edition 2021`. `generate` replaces `src/generated/` and keeps the previous tree in the temporary directory; `check` compares every file with `src/generated/` and changes nothing. The script never rewrites generated declarations: fix generator bugs in `mls-ds/codegen`.
+The script runs the generator into a temporary directory and gates `com_atproto::{space, memberspace, managedspace, personalspace}` behind the `namespace-atproto-space` feature. It then runs `rustfmt --edition 2021` and formats plain-text contract labels, record-key placeholders and example URLs for rustdoc. This last step touches only `///` comments. `generate` replaces `src/generated/` and keeps the previous tree in the temporary directory; `check` compares every file with `src/generated/` and changes nothing. The script never rewrites generated declarations: fix generator bugs in `mls-ds/codegen`.
 
 From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh generate` and `./scripts/regenerate-atproto-types.sh check` build the binary and call the same Python wrapper. A bare `mls-codegen` invocation skips the namespace gate and formatting step. `CODEGEN_PROVENANCE.md` records the current generator revision, input corpus and output hashes; update it with every regeneration.
 

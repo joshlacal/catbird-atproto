@@ -114,7 +114,7 @@ pub struct TransportSender<S: jacquard_common::BosStr = jacquard_common::Default
     /// Ephemeral Hawk auth key (X25519).
     #[serde(with = "jacquard_common::serde_bytes_helper")]
     pub ephemeral_auth_pubkey: jacquard_common::deps::bytes::Bytes,
-    /// Ed25519 over 'minos.structured_signature.mek_distribution.ephemeral_auth:k=<hex>;mek_id=<hex>'.
+    /// Ed25519 over `minos.structured_signature.mek_distribution.ephemeral_auth:k=<hex>;mek_id=<hex>`.
     #[serde(with = "jacquard_common::serde_bytes_helper")]
     pub sig: jacquard_common::deps::bytes::Bytes,
     /// Sender chat device Ed25519 key.
