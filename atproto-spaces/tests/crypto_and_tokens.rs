@@ -15,8 +15,9 @@ use atproto_spaces::mac::{
 };
 use atproto_spaces::star::{read_star_repo, write_star_repo, StarRecordEntry};
 use atproto_spaces::tokens::{
-    mint_space_token, verify_space_token, SpaceKeyResolver, SpaceSigningKey, SpaceTokenClaims,
-    SpaceTokenKind, SpaceVerifyingKey,
+    mint_delegated_space_credential, mint_space_token, verify_delegated_space_credential,
+    verify_space_token, SpaceKeyResolver, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind,
+    SpaceVerifyingKey,
 };
 use atproto_spaces::{is_valid_did, is_valid_nsid, SpaceBlobLocator, SpaceUri};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -701,6 +702,61 @@ fn verify_space_token_retries_once_on_rotated_did_web_key() {
             .expect_err("wrong key after refresh must fail");
         assert_eq!(always_wrong.calls.load(Ordering::SeqCst), 2);
         let _ = err;
+    });
+}
+
+#[test]
+fn delegated_space_credential_verifies_for_expected_issuer_and_fails_closed_for_default() {
+    pollster_block_on(async {
+        let host_did = "did:web:spaces.catbird.blue";
+        let owner_did = "did:plc:alice00000000000000000000";
+        let space_uri = format!("at:space/{owner_did}/blue.catbird.labyrinth.conversation/conv1-1");
+        let host_sk = SpaceSigningKey::random_p256();
+        let ephemeral = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let cnf_kid = encode_p256_did_key(&ephemeral.public_key());
+        let now_sec = 1_762_000_000u64;
+
+        let claims = SpaceTokenClaims {
+            iss: host_did.to_string(),
+            sub: space_uri,
+            aud: None,
+            iat: now_sec,
+            exp: now_sec + 600,
+            jti: "delegated-cred-001".to_string(),
+            cnf_kid: Some(cnf_kid),
+        };
+
+        // Default self-hosted Space credential minting/verification still fails closed.
+        assert!(mint_space_token(SpaceTokenKind::Credential, &host_sk, &claims).is_err());
+
+        let jwt = mint_delegated_space_credential(&host_sk, &claims, host_did)
+            .expect("mint delegated credential");
+
+        let resolver = atproto_spaces::did_resolver::StaticDidResolver::new();
+        resolver.insert(atproto_spaces::did_resolver::DidDocument::with_keys(
+            host_did,
+            host_sk.verifying_key(),
+            None,
+            "https://spaces.catbird.blue",
+        ));
+
+        assert!(
+            verify_space_token(SpaceTokenKind::Credential, &jwt, &resolver, now_sec)
+                .await
+                .is_err(),
+            "standard verify_space_token must still reject iss != space.authority"
+        );
+        assert!(
+            verify_delegated_space_credential(&jwt, "did:web:other.example", &resolver, now_sec)
+                .await
+                .is_err(),
+            "wrong expected_issuer must fail"
+        );
+
+        let verified = verify_delegated_space_credential(&jwt, host_did, &resolver, now_sec)
+            .await
+            .expect("verify delegated credential");
+        assert_eq!(verified, claims);
     });
 }
 
