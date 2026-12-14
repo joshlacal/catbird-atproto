@@ -17,6 +17,7 @@ petrel-core = { path = "../../Petrel/rust/petrel-core" }
 petrel-api = { path = "../../Petrel/rust/petrel-api", default-features = false, features = ["com_atproto"] }
 ciborium = "0.2"
 cid = "0.11"
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "0.12"
 hmac = "0.12"
 http = "1"
@@ -36,6 +37,7 @@ thiserror = "1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde", "js"] }
 web-time = "1"
+zeroize = { version = "1", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

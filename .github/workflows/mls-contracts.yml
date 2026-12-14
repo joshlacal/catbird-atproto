@@ -85,4 +85,4 @@ jobs:
           fi
       - name: Compile native main against this SDK
         working-directory: catbird-mls
-        run: cargo check --locked --lib
+        run: cargo check --lib

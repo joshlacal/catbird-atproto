@@ -7,6 +7,7 @@
 //! [`from_legacy_space_uri`] to translate an older `at://` space URI before
 //! validating it.
 
+pub mod capability;
 pub mod credential_cache;
 pub mod did_resolver;
 pub mod host;
@@ -19,6 +20,11 @@ pub mod star;
 pub mod sync_engine;
 pub mod tokens;
 pub mod vectors;
+
+pub use capability::{
+    derive_space_read_capability_keypair, mint_space_read_cap_jwt, verify_space_read_cap_jwt,
+    SpaceReadCapClaims, SPACE_READ_CAP_MAX_LIFETIME_SECS, SPACE_READ_CAP_SALT, SPACE_READ_CAP_TYP,
+};
 
 use cid::Cid;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

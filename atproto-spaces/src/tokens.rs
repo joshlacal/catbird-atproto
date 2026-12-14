@@ -208,7 +208,37 @@ pub fn mint_space_token(
     signing_key: &SpaceSigningKey,
     claims: &SpaceTokenClaims,
 ) -> Result<String> {
-    validate_claims_shape(kind, signing_key.alg(), Some(signing_key.kid()), claims)?;
+    mint_space_token_inner(kind, signing_key, claims, None)
+}
+
+/// Mint a signed `atproto-space-credential+jwt` issued by an explicit delegated Space host
+/// (`expected_issuer`), where `expected_issuer` may differ from `space.authority`.
+pub fn mint_delegated_space_credential(
+    signing_key: &SpaceSigningKey,
+    claims: &SpaceTokenClaims,
+    expected_issuer: &str,
+) -> Result<String> {
+    mint_space_token_inner(
+        SpaceTokenKind::Credential,
+        signing_key,
+        claims,
+        Some(expected_issuer),
+    )
+}
+
+fn mint_space_token_inner(
+    kind: SpaceTokenKind,
+    signing_key: &SpaceSigningKey,
+    claims: &SpaceTokenClaims,
+    expected_credential_issuer: Option<&str>,
+) -> Result<String> {
+    validate_claims_shape(
+        kind,
+        signing_key.alg(),
+        Some(signing_key.kid()),
+        claims,
+        expected_credential_issuer,
+    )?;
 
     let header = JoseHeader {
         alg: signing_key.alg().to_string(),
@@ -249,7 +279,22 @@ pub fn inspect_untrusted_space_token(
     jwt: &str,
     now_sec: u64,
 ) -> Result<(String, SpaceTokenClaims)> {
-    let parsed = parse_and_validate_untrusted(kind, jwt, now_sec)?;
+    let parsed = parse_and_validate_untrusted(kind, jwt, now_sec, None)?;
+    Ok((parsed.header.alg, parsed.claims))
+}
+
+/// Inspect and structurally validate an untrusted delegated Space credential before key lookup.
+pub fn inspect_untrusted_delegated_space_credential(
+    jwt: &str,
+    expected_issuer: &str,
+    now_sec: u64,
+) -> Result<(String, SpaceTokenClaims)> {
+    let parsed = parse_and_validate_untrusted(
+        SpaceTokenKind::Credential,
+        jwt,
+        now_sec,
+        Some(expected_issuer),
+    )?;
     Ok((parsed.header.alg, parsed.claims))
 }
 
@@ -261,7 +306,35 @@ pub async fn verify_space_token(
     resolver: &dyn SpaceKeyResolver,
     now_sec: u64,
 ) -> Result<SpaceTokenClaims> {
-    let parsed = parse_and_validate_untrusted(kind, jwt, now_sec)?;
+    verify_space_token_inner(kind, jwt, resolver, now_sec, None).await
+}
+
+/// Verify a delegated `atproto-space-credential+jwt` strictly issued by `expected_issuer`,
+/// resolving `expected_issuer`'s `#atproto` key and retrying once on signature mismatch.
+pub async fn verify_delegated_space_credential(
+    jwt: &str,
+    expected_issuer: &str,
+    resolver: &dyn SpaceKeyResolver,
+    now_sec: u64,
+) -> Result<SpaceTokenClaims> {
+    verify_space_token_inner(
+        SpaceTokenKind::Credential,
+        jwt,
+        resolver,
+        now_sec,
+        Some(expected_issuer),
+    )
+    .await
+}
+
+async fn verify_space_token_inner(
+    kind: SpaceTokenKind,
+    jwt: &str,
+    resolver: &dyn SpaceKeyResolver,
+    now_sec: u64,
+    expected_credential_issuer: Option<&str>,
+) -> Result<SpaceTokenClaims> {
+    let parsed = parse_and_validate_untrusted(kind, jwt, now_sec, expected_credential_issuer)?;
     let key_lookup_id = match kind {
         SpaceTokenKind::ClientAttestation => {
             let kid = parsed.header.kid.as_deref().unwrap_or_default();
@@ -306,6 +379,7 @@ fn parse_and_validate_untrusted(
     kind: SpaceTokenKind,
     jwt: &str,
     now_sec: u64,
+    expected_credential_issuer: Option<&str>,
 ) -> Result<UntrustedTokenParts> {
     if jwt.is_empty() || jwt.len() > MAX_COMPACT_JWT_BYTES {
         return Err(token_err(kind, "empty or oversized compact JWT"));
@@ -368,7 +442,13 @@ fn parse_and_validate_untrusted(
         cnf_kid: wire.cnf.map(|c| c.kid),
     };
 
-    validate_claims_shape(kind, &header.alg, header.kid.as_deref(), &claims)?;
+    validate_claims_shape(
+        kind,
+        &header.alg,
+        header.kid.as_deref(),
+        &claims,
+        expected_credential_issuer,
+    )?;
     validate_claims_timestamps(kind, &claims, now_sec)?;
 
     Ok(UntrustedTokenParts {
@@ -384,6 +464,7 @@ fn validate_claims_shape(
     alg: &str,
     kid: Option<&str>,
     claims: &SpaceTokenClaims,
+    expected_credential_issuer: Option<&str>,
 ) -> Result<()> {
     if !is_valid_jti(&claims.jti) {
         return Err(token_err(kind, "invalid or oversized jti"));
@@ -434,11 +515,29 @@ fn validate_claims_shape(
             }
             let space = SpaceUri::parse(&claims.sub)
                 .map_err(|_| token_err(kind, "credential sub must be a valid Space URI"))?;
-            if claims.iss != space.authority {
-                return Err(token_err(
-                    kind,
-                    "credential iss must match Space authority DID",
-                ));
+            match expected_credential_issuer {
+                Some(expected_iss) => {
+                    if !is_valid_did(expected_iss) {
+                        return Err(token_err(
+                            kind,
+                            "expected credential issuer must be a valid DID",
+                        ));
+                    }
+                    if claims.iss != expected_iss {
+                        return Err(token_err(
+                            kind,
+                            "credential iss does not match expected delegated Space host DID",
+                        ));
+                    }
+                }
+                None => {
+                    if claims.iss != space.authority {
+                        return Err(token_err(
+                            kind,
+                            "credential iss must match Space authority DID",
+                        ));
+                    }
+                }
             }
             if claims.aud.is_some() {
                 return Err(token_err(kind, "space credential must not carry aud"));
