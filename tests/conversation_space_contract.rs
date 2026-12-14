@@ -1,50 +1,44 @@
-use catbird_atproto::blue_catbird::labyrinth::{
-    delete_space_generation::{DeleteSpaceGeneration, DeleteSpaceGenerationOutput},
-    find_meks::FindMeksError,
-    get_attachment_blob::GetAttachmentBlobError,
-    get_space_membership::GetSpaceMembershipOutput,
-    get_thread_storage::GetThreadStorageOutput,
-    list_space_batches::ListSpaceBatches,
-    SpaceBatchView,
+use catbird_atproto::blue_catbird::chat::request_leaf_recovery::RequestLeafRecoveryError;
+use catbird_atproto::blue_catbird::chat::{
+    DeviceView, LeafRecoveryRequestBody, LeafRecoveryRequestBodyAdmissionProof, LeafRecoveryView,
+    LeafRecoveryViewAdmissionProof,
 };
+use catbird_atproto::blue_catbird::partridge::get_chat_device_keys::{
+    ChatDeviceKey, ChatDeviceKeyStatus, ChatDeviceKeyVerificationTier,
+};
+use catbird_atproto::blue_catbird::partridge::get_recovery_share::{
+    GetRecoveryShare, GetRecoveryShareOutput,
+};
+use catbird_atproto::blue_catbird::partridge::get_recovery_share_capabilities::GetRecoveryShareCapabilitiesOutput;
+use catbird_atproto::blue_catbird::partridge::publish_epoch_head::PublishEpochHead;
+use catbird_atproto::blue_catbird::partridge::virtual_device::VirtualDevice;
+use catbird_atproto::blue_catbird::partridge::SpaceBatchView;
 
 const GENERATION: &str = "a4c334f4-1581-4f8c-9767-e6e7e23e70e2";
-const SPACE: &str = "at:space/did:plc:authority/blue.catbird.labyrinth.thread/conversation";
+const DEV_ID: &str = "22222222-3333-4444-8555-666666666666";
+const APPROVER_DEV_ID: &str = "11111111-2222-4333-8444-555555555555";
+const SPACE: &str = "at:space/did:plc:authority/blue.catbird.partridge.conversation/conv-0";
 
 fn decode<T: serde::de::DeserializeOwned>(value: &serde_json::Value) -> serde_json::Result<T> {
     serde_json::from_str(&value.to_string())
 }
 
-#[test]
-fn placement_preserves_space_and_immutable_generation() {
-    let value = serde_json::json!({
-        "placement": "space", "generation": GENERATION, "space": SPACE
-    });
-    let parsed: GetThreadStorageOutput = decode(&value).unwrap();
-    assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
-    let legacy = serde_json::json!({"placement": "mlsds", "generation": GENERATION});
-    let parsed: GetThreadStorageOutput = decode(&legacy).unwrap();
-    assert!(parsed.space.is_none());
-    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
-}
-
-#[test]
-fn reference_pages_require_the_selected_generation() {
-    let params = serde_json::json!({"threadId": "conversation", "generation": GENERATION, "actorDeviceId": GENERATION});
-    let parsed: ListSpaceBatches = decode(&params).unwrap();
-    assert_eq!(parsed.generation.as_str(), GENERATION);
-    assert_eq!(parsed.actor_device_id.as_str(), GENERATION);
-    let missing_device = serde_json::json!({"threadId": "conversation", "generation": GENERATION});
-    assert!(decode::<ListSpaceBatches>(&missing_device)
-        .unwrap_err()
-        .to_string()
-        .contains("actorDeviceId"));
-    let error = decode::<ListSpaceBatches>(
-        &serde_json::json!({"threadId": "conversation", "actorDeviceId": GENERATION}),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("missing field `generation`"), "{error}");
+fn base64_std(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+        for _ in chunk.len()..3 {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[test]
@@ -73,39 +67,239 @@ fn immutable_reference_preserves_order_and_redaction_overlay() {
 }
 
 #[test]
-fn authority_membership_preserves_generation_and_current_chat_position() {
-    let value = serde_json::json!({"space": SPACE, "generation": GENERATION,
-        "user": "did:plc:member", "chatGeneration": 2, "chatSeq": 11});
-    let parsed: GetSpaceMembershipOutput = decode(&value).unwrap();
-    assert_eq!(parsed.chat_generation, 2);
-    assert_eq!(parsed.chat_seq, 11);
-    assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+fn publish_epoch_head_requires_promotion_sig() {
+    let b32 = base64_std(&[0x11; 32]);
+    let b64 = base64_std(&[0x22; 64]);
+    let b1216 = base64_std(&[0x33; 1216]);
+    let epoch = serde_json::json!({
+        "epochNumber": 1,
+        "authPubkey": {"$bytes": b32},
+        "encryptionPubkey": {"$bytes": b1216},
+        "signingPubkey": {"$bytes": b32},
+        "membersHash": {"$bytes": b32},
+        "epochHead": {"$bytes": b32},
+        "selfSig": {"$bytes": b64},
+        "attestation": {
+            "transportPubkey": {"$bytes": b32},
+            "sig": {"$bytes": b64}
+        }
+    });
+    let missing_sig = serde_json::json!({"epoch": epoch});
+    assert!(decode::<PublishEpochHead>(&missing_sig)
+        .unwrap_err()
+        .to_string()
+        .contains("promotionSig"));
+    let valid = serde_json::json!({
+        "epoch": epoch,
+        "promotionSig": {"$bytes": b64}
+    });
+    let parsed: PublishEpochHead = decode(&valid).unwrap();
+    assert_eq!(parsed.promotion_sig.len(), 64);
 }
 
 #[test]
-fn permanent_deletion_is_bound_to_the_exact_space_generation() {
-    let request = serde_json::json!({"space": SPACE, "generation": GENERATION});
-    let parsed: DeleteSpaceGeneration = decode(&request).unwrap();
-    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
-    assert!(decode::<DeleteSpaceGeneration>(&serde_json::json!({"space": SPACE})).is_err());
-
-    let response = serde_json::json!({"space": SPACE, "generation": GENERATION, "deleted": true});
-    let parsed: DeleteSpaceGenerationOutput = decode(&response).unwrap();
-    assert!(parsed.deleted);
-    assert_eq!(serde_json::to_value(parsed).unwrap(), response);
+fn chat_device_key_requires_device_id_and_carries_optional_status_and_tier() {
+    let b32 = base64_std(&[0x44; 32]);
+    let missing_id = serde_json::json!({
+        "keyId": "key-1",
+        "signingPublicKey": {"$bytes": b32},
+        "createdAt": "2026-12-14T10:00:00Z"
+    });
+    assert!(decode::<ChatDeviceKey>(&missing_id)
+        .unwrap_err()
+        .to_string()
+        .contains("deviceId"));
+    let valid = serde_json::json!({
+        "deviceId": DEV_ID,
+        "keyId": "key-1",
+        "signingPublicKey": {"$bytes": b32},
+        "createdAt": "2026-12-14T10:00:00Z",
+        "status": "active",
+        "verificationTier": "verified"
+    });
+    let parsed: ChatDeviceKey = decode(&valid).unwrap();
+    assert_eq!(parsed.device_id.as_str(), DEV_ID);
+    assert_eq!(parsed.status, Some(ChatDeviceKeyStatus::Active));
+    assert_eq!(
+        parsed.verification_tier,
+        Some(ChatDeviceKeyVerificationTier::Verified)
+    );
 }
 
 #[test]
-fn deleted_generation_is_a_typed_error_on_both_remaining_read_paths() {
-    let wire =
-        serde_json::json!({"error": "SpaceDeleted", "message": "generation permanently deleted"});
-    let meks: FindMeksError = decode(&wire).unwrap();
-    let attachment: GetAttachmentBlobError = decode(&wire).unwrap();
-    assert!(matches!(meks, FindMeksError::SpaceDeleted(_)));
+fn virtual_device_accepts_optional_rp_id() {
+    let b16 = base64_std(&[0x01; 16]);
+    let b32 = base64_std(&[0x02; 32]);
+    let b64 = base64_std(&[0x03; 64]);
+    let b1216 = base64_std(&[0x04; 1216]);
+    let wire = serde_json::json!({
+        "formatVersion": 2,
+        "vdeviceId": {"$bytes": b16},
+        "encryptedDeviceKeyPriv": {"$bytes": b64},
+        "encryptedEpochStorageKeyPriv": {"$bytes": b64},
+        "encryptedEpochRootKey": {"$bytes": b64},
+        "encryptedEpochNumber": {"$bytes": b32},
+        "deviceKeyPubkey": {"$bytes": b32},
+        "epochStorageKeyPubkey": {"$bytes": b1216},
+        "epochStorageKeySig": {"$bytes": b64},
+        "mechanism": "passkey",
+        "rpId": "passkey.catbird.blue",
+        "createdAt": "2026-12-14T10:00:00Z"
+    });
+    let parsed: VirtualDevice = decode(&wire).unwrap();
+    assert_eq!(parsed.rp_id.as_deref(), Some("passkey.catbird.blue"));
+}
+
+#[test]
+fn recovery_share_v2_hybrid_pq_contract() {
+    let caps: GetRecoveryShareCapabilitiesOutput = decode(&serde_json::json!({
+        "supported": true,
+        "version": 2,
+        "hpkeSuite": "HYBRID_MLKEM768_X25519_HKDF_SHA256_AES_256_GCM",
+        "keyId": "kek-v2"
+    }))
+    .unwrap();
+    assert_eq!(caps.version, 2);
+    assert_eq!(
+        caps.hpke_suite.as_str(),
+        "HYBRID_MLKEM768_X25519_HKDF_SHA256_AES_256_GCM"
+    );
+
+    let req: GetRecoveryShare = decode(&serde_json::json!({
+        "vdeviceId": {"$bytes": base64_std(&[0x10; 16])},
+        "fetchToken": {"$bytes": base64_std(&[0x20; 32])},
+        "recipientPublicKey": {"$bytes": base64_std(&[0x30; 1216])}
+    }))
+    .unwrap();
+    assert_eq!(req.recipient_public_key.len(), 1216);
+
+    let resp: GetRecoveryShareOutput = decode(&serde_json::json!({
+        "vdeviceId": {"$bytes": base64_std(&[0x10; 16])},
+        "enc": {"$bytes": base64_std(&[0x40; 1120])},
+        "sealedShare": {"$bytes": base64_std(&[0x50; 48])}
+    }))
+    .unwrap();
+    assert_eq!(resp.enc.len(), 1120);
+    assert_eq!(resp.sealed_share.len(), 48);
+}
+
+#[test]
+fn device_view_verification_tier_and_leaf_recovery_admission_proofs() {
+    let b32 = base64_std(&[0x55; 32]);
+    let b64 = base64_std(&[0x66; 64]);
+    let device_wire = serde_json::json!({
+        "deviceId": DEV_ID,
+        "keyId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signaturePublicKey": {"$bytes": b32},
+        "authGeneration": 1,
+        "status": "active",
+        "verificationTier": "unattested",
+        "createdAt": "2026-12-14T10:00:00.000Z",
+        "updatedAt": "2026-12-14T10:00:00.000Z",
+        "availablePackageCount": 5,
+        "reservedPackageCount": 0
+    });
+    let dv: DeviceView = decode(&device_wire).unwrap();
+    assert_eq!(dv.verification_tier.as_str(), "unattested");
+
+    let mut missing_tier = device_wire;
+    missing_tier
+        .as_object_mut()
+        .unwrap()
+        .remove("verificationTier");
+    assert!(decode::<DeviceView>(&missing_tier)
+        .unwrap_err()
+        .to_string()
+        .contains("verificationTier"));
+
+    let coords = serde_json::json!({
+        "conversationId": GENERATION,
+        "generation": 0,
+        "stateVersion": 2,
+        "groupId": {"$bytes": b32},
+        "epoch": 1,
+        "groupContextHash": {"$bytes": b32},
+        "confirmationTag": {"$bytes": b32},
+        "lifecycle": "active"
+    });
+    let sibling_proof = serde_json::json!({
+        "$type": "blue.catbird.chat.defs#siblingLeafApproval",
+        "approverDeviceId": APPROVER_DEV_ID,
+        "approverKeyId": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "approverSigningPublicKey": {"$bytes": b32},
+        "requesterDeviceId": DEV_ID,
+        "requesterSigningPublicKey": {"$bytes": b32},
+        "requesterAuthGeneration": 1,
+        "issuedAt": "2026-12-14T10:00:00.000Z",
+        "signature": {"$bytes": b64}
+    });
+    let body_wire = serde_json::json!({
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\u{0000}",
+        "recoveryRequestId": GENERATION,
+        "actorDid": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        "actorDeviceId": DEV_ID,
+        "keyId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "authGeneration": 1,
+        "prior": coords,
+        "recoveryKind": "add",
+        "idempotencyKey": GENERATION,
+        "signedAt": "2026-12-14T10:00:00.000Z",
+        "admissionProof": sibling_proof
+    });
+    let body: LeafRecoveryRequestBody = decode(&body_wire).unwrap();
     assert!(matches!(
-        attachment,
-        GetAttachmentBlobError::SpaceDeleted(_)
+        body.admission_proof,
+        Some(LeafRecoveryRequestBodyAdmissionProof::SiblingLeafApproval(
+            _
+        ))
     ));
-    assert_eq!(serde_json::to_value(meks).unwrap(), wire);
-    assert_eq!(serde_json::to_value(attachment).unwrap(), wire);
+
+    let recovery_proof = serde_json::json!({
+        "$type": "blue.catbird.chat.defs#recoveryChainProof",
+        "epochNumber": 3,
+        "epochHead": {"$bytes": b32},
+        "promotionSig": {"$bytes": b64}
+    });
+    let view_wire = serde_json::json!({
+        "recoveryRequestId": GENERATION,
+        "conversationId": GENERATION,
+        "requesterDid": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        "requesterDeviceId": DEV_ID,
+        "recoveryKind": "add",
+        "boundCoordinate": coords,
+        "reservation": {
+            "recoveryRequestId": GENERATION,
+            "conversationId": GENERATION,
+            "boundCoordinate": coords,
+            "requesterDid": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+            "requesterDeviceId": DEV_ID,
+            "requesterKeyId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "requesterAuthGeneration": 1,
+            "keyPackageRef": {"$bytes": b32},
+            "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
+            "purpose": "leafRecovery",
+            "status": "active",
+            "expiresAt": "2026-12-14T10:05:00.000Z",
+            "keyPackage": {
+                "framing": "mlsMessage",
+                "contentType": "keyPackage",
+                "bytes": {"$bytes": b64},
+                "sha256": {"$bytes": b32},
+                "keyPackageRef": {"$bytes": b32}
+            }
+        },
+        "status": "open",
+        "requestedAt": "2026-12-14T10:00:00.000Z",
+        "expiresAt": "2026-12-14T10:05:00.000Z",
+        "admissionProof": recovery_proof
+    });
+    let view: LeafRecoveryView = decode(&view_wire).unwrap();
+    assert!(matches!(
+        view.admission_proof,
+        Some(LeafRecoveryViewAdmissionProof::RecoveryChainProof(_))
+    ));
+
+    let err_wire = serde_json::json!({"error": "DeviceUnattested", "message": "unattested device"});
+    let err: RequestLeafRecoveryError = decode(&err_wire).unwrap();
+    assert!(matches!(err, RequestLeafRecoveryError::DeviceUnattested(_)));
 }

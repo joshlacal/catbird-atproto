@@ -95,6 +95,9 @@ pub struct BskyAppStatePref<S: jacquard_common::BosStr = jacquard_common::Defaul
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub active_progress_guide:
         core::option::Option<crate::generated::app_bsky::actor::BskyAppProgressGuide<S>>,
+    /// Hide post view counts in the app. Defaults to false.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub hide_post_view_counts: core::option::Option<bool>,
     /// Indicates if the user is participating in the beta features program.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub is_beta_user: core::option::Option<bool>,
@@ -3492,6 +3495,14 @@ fn lexicon_doc_app_bsky_actor_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'s
                                 r#ref: ::jacquard_common::CowStr::new_static(
                                     "#bskyAppProgressGuide",
                                 ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "hidePostViewCounts",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(::jacquard_lexicon::lexicon::LexBoolean {
                                 ..Default::default()
                             }),
                         );

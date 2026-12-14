@@ -53,6 +53,85 @@ pub struct AppCard<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     >,
 }
 
+/// Use 'featured' to return up to 10 featured apps in curated order. Other values match the app card's category exactly. Omit to return all apps.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GetAtmosphereAppsCategory<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    Featured,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> GetAtmosphereAppsCategory<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Featured => "featured",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "featured" => Self::Featured,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for GetAtmosphereAppsCategory<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for GetAtmosphereAppsCategory<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for GetAtmosphereAppsCategory<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for GetAtmosphereAppsCategory<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for GetAtmosphereAppsCategory<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for GetAtmosphereAppsCategory<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = GetAtmosphereAppsCategory<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            GetAtmosphereAppsCategory::Featured => GetAtmosphereAppsCategory::Featured,
+            GetAtmosphereAppsCategory::Other(v) => {
+                GetAtmosphereAppsCategory::Other(v.into_static())
+            }
+        }
+    }
+}
+
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, jacquard_derive::IntoStatic,
 )]
@@ -63,7 +142,7 @@ pub struct AppCard<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
 pub struct GetAtmosphereApps<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     /// (max length: 100)
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
-    pub category: core::option::Option<S>,
+    pub category: core::option::Option<GetAtmosphereAppsCategory<S>>,
 }
 
 #[derive(
@@ -349,7 +428,7 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereApps(
                                     ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::String(::jacquard_lexicon::lexicon::LexString {
                                         description: Some(
                                             ::jacquard_common::CowStr::new_static(
-                                                "Only return apps with this category (exact match). Omit to return all apps.",
+                                                "Use 'featured' to return up to 10 featured apps in curated order. Other values match the app card's category exactly. Omit to return all apps.",
                                             ),
                                         ),
                                         max_length: Some(100usize),
@@ -395,7 +474,7 @@ pub struct GetAtmosphereAppsBuilder<
     S: jacquard_common::BosStr = jacquard_common::DefaultStr,
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
-    _fields: (core::option::Option<S>,),
+    _fields: (core::option::Option<GetAtmosphereAppsCategory<S>>,),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
 
@@ -441,12 +520,12 @@ impl<St: get_atmosphere_apps_state::State, S: jacquard_common::BosStr>
     GetAtmosphereAppsBuilder<St, S>
 {
     /// Set the `category` field (optional)
-    pub fn category(mut self, value: impl Into<Option<S>>) -> Self {
+    pub fn category(mut self, value: impl Into<Option<GetAtmosphereAppsCategory<S>>>) -> Self {
         self._fields.0 = value.into();
         self
     }
     /// Set the `category` field to an Option value (optional)
-    pub fn maybe_category(mut self, value: Option<S>) -> Self {
+    pub fn maybe_category(mut self, value: Option<GetAtmosphereAppsCategory<S>>) -> Self {
         self._fields.0 = value;
         self
     }

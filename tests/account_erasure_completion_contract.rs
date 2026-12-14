@@ -1,4 +1,4 @@
-use catbird_atproto::generated::blue_catbird::labyrinth::delete_account_data::{
+use catbird_atproto::generated::blue_catbird::partridge::delete_account_data::{
     DeleteAccountDataOutputErasureCompletion, DeleteAccountDataResponse,
 };
 use catbird_atproto::jacquard_common::{xrpc::XrpcResp, DefaultStr};

@@ -13,6 +13,8 @@
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct Item<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub feed_context: core::option::Option<S>,
     pub view: ItemView<S>,
     #[serde(
         flatten,
@@ -94,6 +96,16 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Ite
         lexicon_doc_app_bsky_unspecced_getAtmosphereRecommendedActivity()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.feed_context {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 2000usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("feed_context"),
+                    max: 2000usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -188,7 +200,7 @@ pub struct ItemBuilder<
     S: jacquard_common::BosStr = jacquard_common::DefaultStr,
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
-    _fields: (core::option::Option<ItemView<S>>,),
+    _fields: (core::option::Option<S>, core::option::Option<ItemView<S>>),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
 
@@ -211,7 +223,7 @@ impl ItemBuilder<item_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         ItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -222,9 +234,22 @@ impl<S: jacquard_common::BosStr> ItemBuilder<item_state::Empty, S> {
     pub fn builder() -> Self {
         ItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: item_state::State, S: jacquard_common::BosStr> ItemBuilder<St, S> {
+    /// Set the `feedContext` field (optional)
+    pub fn feed_context(mut self, value: impl Into<Option<S>>) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `feedContext` field to an Option value (optional)
+    pub fn maybe_feed_context(mut self, value: Option<S>) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -238,7 +263,7 @@ where
         mut self,
         value: impl Into<ItemView<S>>,
     ) -> ItemBuilder<item_state::SetView<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         ItemBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -255,7 +280,8 @@ where
     /// Build the final struct.
     pub fn build(self) -> Item<S> {
         Item {
-            view: self._fields.0.unwrap(),
+            feed_context: self._fields.0,
+            view: self._fields.1.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -268,7 +294,8 @@ where
         >,
     ) -> Item<S> {
         Item {
-            view: self._fields.0.unwrap(),
+            feed_context: self._fields.0,
+            view: self._fields.1.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -293,6 +320,17 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereRecommendedActivity(
                         properties: {
                             #[allow(unused_mut)]
                             let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "feedContext",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
+                                    ::jacquard_lexicon::lexicon::LexString {
+                                        max_length: Some(2000usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
                             map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static("view"),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::Union(

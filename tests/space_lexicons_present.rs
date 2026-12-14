@@ -1,4 +1,4 @@
-//! Verify all clean-slate + November 12 Spaces, Labyrinth PQ, Encrypted Circles,
+//! Verify all clean-slate + November 12 Spaces, Partridge PQ, Encrypted Circles,
 //! Chat pruning/relay, and Push Gateway lexicon bindings are generated in `catbird-atproto`.
 
 use catbird_atproto::blue_catbird::chat::{
@@ -6,10 +6,11 @@ use catbird_atproto::blue_catbird::chat::{
     create_conversation::CreateConversationError, register_push_gateway::RegisterPushGateway,
     relay_space_credential::RelaySpaceCredential, relay_space_read::RelaySpaceRead,
     AccountDeletedEntry, ApplicationAad, ApplicationEntry, ConversationEntry, DeviceApprovalBody,
-    DeviceView, SequencerReceipt, SignedDeviceApproval,
+    DeviceVerificationTier, DeviceView, RecoveryChainProof, SequencerReceipt, SiblingLeafApproval,
+    SignedDeviceApproval,
 };
 use catbird_atproto::blue_catbird::circle::encrypted as circle_encrypted;
-use catbird_atproto::blue_catbird::labyrinth::{
+use catbird_atproto::blue_catbird::partridge::{
     attachment_manifest::AttachmentManifest, author_redaction::AuthorRedaction, batch::Batch,
     circle_owner_state::CircleOwnerState, conversation, conversation_policy::ConversationPolicy,
     device::Device, epoch::Epoch, epoch_member::EpochMember, invite_link_secret::InviteLinkSecret,
@@ -26,7 +27,7 @@ use catbird_atproto::com_atproto::space::{
 };
 
 #[test]
-fn atproto_space_and_labyrinth_space_declarations_are_present() {
+fn atproto_space_and_partridge_space_declarations_are_present() {
     let _ = core::mem::size_of::<ApplyWrites>();
     let _ = core::mem::size_of::<AuthorizeSpaceSync>();
     let _ = core::mem::size_of::<ConfirmRegistration>();
@@ -39,33 +40,33 @@ fn atproto_space_and_labyrinth_space_declarations_are_present() {
     let _ = core::mem::size_of::<NotifySpaceUpdate>();
     let _ = core::mem::size_of::<RemoveWriter>();
 
-    assert_eq!(mailbox::NSID, "blue.catbird.labyrinth.mailbox");
+    assert_eq!(mailbox::NSID, "blue.catbird.partridge.mailbox");
     assert_eq!(mailbox::KEY_TYPE, "literal:self");
     assert_eq!(
         mailbox::COLLECTIONS,
         &[
-            "blue.catbird.labyrinth.device",
-            "blue.catbird.labyrinth.virtualDevice",
-            "blue.catbird.labyrinth.epoch",
-            "blue.catbird.labyrinth.epochMember",
-            "blue.catbird.labyrinth.otcSession",
-            "blue.catbird.labyrinth.ownerBatch",
-            "blue.catbird.labyrinth.attachmentManifest",
-            "blue.catbird.labyrinth.readState",
-            "blue.catbird.labyrinth.circleOwnerState",
-            "blue.catbird.labyrinth.inviteLinkSecret",
+            "blue.catbird.partridge.device",
+            "blue.catbird.partridge.virtualDevice",
+            "blue.catbird.partridge.epoch",
+            "blue.catbird.partridge.epochMember",
+            "blue.catbird.partridge.otcSession",
+            "blue.catbird.partridge.ownerBatch",
+            "blue.catbird.partridge.attachmentManifest",
+            "blue.catbird.partridge.readState",
+            "blue.catbird.partridge.circleOwnerState",
+            "blue.catbird.partridge.inviteLinkSecret",
         ]
     );
 
-    assert_eq!(conversation::NSID, "blue.catbird.labyrinth.conversation");
+    assert_eq!(conversation::NSID, "blue.catbird.partridge.conversation");
     assert_eq!(conversation::KEY_TYPE, "any");
     assert_eq!(
         conversation::COLLECTIONS,
         &[
-            "blue.catbird.labyrinth.batch",
-            "blue.catbird.labyrinth.mek",
-            "blue.catbird.labyrinth.attachmentManifest",
-            "blue.catbird.labyrinth.authorRedaction",
+            "blue.catbird.partridge.batch",
+            "blue.catbird.partridge.mek",
+            "blue.catbird.partridge.attachmentManifest",
+            "blue.catbird.partridge.authorRedaction",
         ]
     );
 
@@ -73,7 +74,7 @@ fn atproto_space_and_labyrinth_space_declarations_are_present() {
 }
 
 #[test]
-fn clean_slate_labyrinth_chat_and_push_types_roundtrip() {
+fn clean_slate_partridge_chat_and_push_types_roundtrip() {
     let _ = core::mem::size_of::<ConversationPolicy>();
     let _ = core::mem::size_of::<AttachmentManifest>();
     let _ = core::mem::size_of::<AuthorRedaction>();
@@ -125,6 +126,9 @@ fn clean_slate_labyrinth_chat_and_push_types_roundtrip() {
         let _ = &dv.device_name;
         let _ = &dv.last_active_at;
         let _ = &dv.dormant_at;
+        let _: &DeviceVerificationTier = &dv.verification_tier;
+        let _ = core::mem::size_of::<SiblingLeafApproval>();
+        let _ = core::mem::size_of::<RecoveryChainProof>();
         let _: i64 = rs.epoch;
         let _: i64 = cos.epoch;
         let _: i64 = ils.epoch;
@@ -132,5 +136,6 @@ fn clean_slate_labyrinth_chat_and_push_types_roundtrip() {
         let _ = &ep.revocations;
         let _ = &ep.revocations_sig;
         let _ = &vd.metadata_sig;
+        let _ = &vd.rp_id;
     };
 }

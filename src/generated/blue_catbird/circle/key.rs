@@ -27,7 +27,7 @@ pub struct Key<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     /// One sealed copy of the content key per recipient, sender included. At most 512 so the record stays under the 1 MB write cap.
     pub recipients: Vec<jacquard_common::deps::bytes::Bytes>,
     /// The enrolled sender that sealed this key, authenticated by its mailbox auth key.
-    pub sender: crate::generated::blue_catbird::labyrinth::mek::LabyrinthSender<S>,
+    pub sender: crate::generated::blue_catbird::partridge::mek::PartridgeSender<S>,
     #[serde(
         flatten,
         default,
@@ -393,7 +393,7 @@ pub struct KeyBuilder<
         core::option::Option<i64>,
         core::option::Option<KeyReason<S>>,
         core::option::Option<Vec<jacquard_common::deps::bytes::Bytes>>,
-        core::option::Option<crate::generated::blue_catbird::labyrinth::mek::LabyrinthSender<S>>,
+        core::option::Option<crate::generated::blue_catbird::partridge::mek::PartridgeSender<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -537,7 +537,7 @@ where
     /// Set the `sender` field (required)
     pub fn sender(
         mut self,
-        value: impl Into<crate::generated::blue_catbird::labyrinth::mek::LabyrinthSender<S>>,
+        value: impl Into<crate::generated::blue_catbird::partridge::mek::PartridgeSender<S>>,
     ) -> KeyBuilder<key_state::SetSender<St>, S> {
         self._fields.5 = ::core::option::Option::Some(value.into());
         KeyBuilder {
@@ -697,7 +697,7 @@ fn lexicon_doc_blue_catbird_circle_key() -> jacquard_lexicon::lexicon::LexiconDo
                                         ),
                                     ),
                                     refs: vec![
-                                        ::jacquard_common::CowStr::new_static("blue.catbird.labyrinth.mek#labyrinthSender")
+                                        ::jacquard_common::CowStr::new_static("blue.catbird.partridge.mek#partridgeSender")
                                     ],
                                     closed: Some(true),
                                     ..Default::default()

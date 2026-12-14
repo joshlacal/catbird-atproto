@@ -55,7 +55,7 @@ fn signed_operation_expiry_accepts_absent_message_and_roundtrips() {
 
 #[cfg(feature = "namespace-bluecatbird")]
 #[test]
-fn participant_view_carries_optional_labyrinth_head() {
+fn participant_view_carries_optional_partridge_head() {
     use catbird_atproto::generated::blue_catbird::chat::ParticipantView;
 
     let head = [7u8; 32];
@@ -64,23 +64,23 @@ fn participant_view_carries_optional_labyrinth_head() {
         "role": "member",
         "status": "active",
         "leafCount": 1,
-        "labyrinthHead": {
+        "partridgeHead": {
             "epochNumber": 3,
             "epochHead": {"$bytes": base64_std(&head)},
             "attestationKeyId": "key-1",
         },
     });
     let view: ParticipantView = serde_json::from_value(wire.clone()).unwrap();
-    let decoded = view.labyrinth_head.as_ref().expect("labyrinthHead decoded");
+    let decoded = view.partridge_head.as_ref().expect("partridgeHead decoded");
     assert_eq!(decoded.epoch_number, 3);
     assert_eq!(decoded.epoch_head.as_ref(), &head[..]);
     assert_eq!(decoded.attestation_key_id.as_str(), "key-1");
     assert_eq!(serde_json::to_value(&view).unwrap(), wire);
 
     let mut without = wire;
-    without.as_object_mut().unwrap().remove("labyrinthHead");
+    without.as_object_mut().unwrap().remove("partridgeHead");
     let view: ParticipantView = serde_json::from_value(without.clone()).unwrap();
-    assert!(view.labyrinth_head.is_none());
+    assert!(view.partridge_head.is_none());
     assert_eq!(serde_json::to_value(&view).unwrap(), without);
 }
 
@@ -97,16 +97,16 @@ fn declaration_protocol_version_two_is_known() {
 
 #[cfg(feature = "namespace-bluecatbird")]
 #[test]
-fn labyrinth_namespace_exports_representative_dtos() {
+fn partridge_namespace_exports_representative_dtos() {
     fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
 
     assert_serde::<
-        catbird_atproto::blue_catbird::labyrinth::get_epoch_head::GetEpochHeadOutput<
+        catbird_atproto::blue_catbird::partridge::get_epoch_head::GetEpochHeadOutput<
             jacquard_common::DefaultStr,
         >,
     >();
     assert_serde::<
-        catbird_atproto::blue_catbird::labyrinth::EpochPublic<jacquard_common::DefaultStr>,
+        catbird_atproto::blue_catbird::partridge::EpochPublic<jacquard_common::DefaultStr>,
     >();
 }
 
@@ -186,7 +186,7 @@ fn invite_link_and_join_add_surface_exports_all_nine_endpoints_and_entries() {
         >,
     >();
     assert_serde::<
-        catbird_atproto::blue_catbird::labyrinth::invite_link_secret::InviteLinkSecret<
+        catbird_atproto::blue_catbird::partridge::invite_link_secret::InviteLinkSecret<
             jacquard_common::DefaultStr,
         >,
     >();
