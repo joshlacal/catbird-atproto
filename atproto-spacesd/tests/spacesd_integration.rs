@@ -146,7 +146,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
         .register_owner_space_key(ALICE, alice_sk.verifying_key());
 
     let space_uri =
-        format!("at:space/{ALICE}/blue.catbird.labyrinth.conversation/{CONV_ID}-{GENERATION}");
+        format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-{GENERATION}");
     let gen_secret = [0x99u8; 32];
     let (_cap_sk, cap_pk) = derive_space_read_capability_keypair(&gen_secret, CONV_ID, GENERATION);
     let cap_pubkey_hex = hex::encode(cap_pk);
@@ -182,7 +182,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
         "com.atproto.space.putRecord",
     );
     let record_val = json!({
-        "$type": "blue.catbird.labyrinth.batch",
+        "$type": "blue.catbird.partridge.batch",
         "ciphertext": "opaque-sealed-payload",
         "seq": 1
     });
@@ -196,7 +196,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaaa",
             "record": record_val,
         }))
@@ -367,7 +367,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
         .query(&[
             ("space", space_uri.as_str()),
             ("repo", ALICE),
-            ("collection", "blue.catbird.labyrinth.batch"),
+            ("collection", "blue.catbird.partridge.batch"),
             ("rkey", "3l2aaaaaaaaaa"),
         ])
         .headers(to_reqwest_headers(&pop_get))
@@ -377,7 +377,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     assert_eq!(get_resp.status(), 200);
     let rec_hdrs = to_http_headers(get_resp.headers());
     let get_json: Value = get_resp.json().await.unwrap();
-    let expected_uri = format!("{space_uri}/{ALICE}/blue.catbird.labyrinth.batch/3l2aaaaaaaaaa");
+    let expected_uri = format!("{space_uri}/{ALICE}/blue.catbird.partridge.batch/3l2aaaaaaaaaa");
     assert_eq!(get_json["uri"], expected_uri);
     assert_eq!(get_json["value"], record_val);
     verify_record_mac(
@@ -403,8 +403,8 @@ async fn spacesd_rejects_jti_replay_and_wrong_audience_or_space() {
         .state()
         .register_owner_space_key(ALICE, alice_sk.verifying_key());
 
-    let space_a = format!("at:space/{ALICE}/blue.catbird.labyrinth.conversation/{CONV_ID}-1");
-    let space_b = format!("at:space/{ALICE}/blue.catbird.labyrinth.conversation/{CONV_ID}-2");
+    let space_a = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
+    let space_b = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-2");
     let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x55u8; 32], CONV_ID, 1);
 
     let reg_jwt = mint_owner_es256_bearer(
@@ -568,7 +568,7 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
         .state()
         .register_owner_ed25519_key(ALICE, alice_ed.verifying_key());
 
-    let space_uri = format!("at:space/{ALICE}/blue.catbird.labyrinth.conversation/{CONV_ID}-1");
+    let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
     let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x66u8; 32], CONV_ID, 1);
 
     let reg_jwt = mint_owner_ed25519_bearer(
@@ -609,7 +609,7 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaaa",
             "record": { "cipher": "abc" },
         }))
@@ -665,7 +665,7 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
         .query(&[
             ("space", space_uri.as_str()),
             ("repo", ALICE),
-            ("collection", "blue.catbird.labyrinth.batch"),
+            ("collection", "blue.catbird.partridge.batch"),
             ("rkey", "3l2aaaaaaaaaa"),
         ])
         .headers(to_reqwest_headers(&pop_before))
@@ -710,7 +710,7 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
         .query(&[
             ("space", space_uri.as_str()),
             ("repo", ALICE),
-            ("collection", "blue.catbird.labyrinth.batch"),
+            ("collection", "blue.catbird.partridge.batch"),
             ("rkey", "3l2aaaaaaaaaa"),
         ])
         .headers(to_reqwest_headers(&pop_after))
@@ -765,7 +765,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .state()
         .register_owner_space_key(MALLORY, mallory_sk.verifying_key());
 
-    let space_uri = format!("at:space/{ALICE}/blue.catbird.labyrinth.conversation/{CONV_ID}-1");
+    let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
     let (_, cap_pk) = derive_space_read_capability_keypair(&[0x33u8; 32], CONV_ID, 1);
 
     // (e) Non-owner Mallory cannot register capability for Alice's space
@@ -818,7 +818,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaaa",
             "record": { "cipher": "abc" },
         }))
@@ -843,7 +843,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaaa",
             "record": { "cipher": "abc" },
         }))
@@ -868,7 +868,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaab",
             "record": { "cipher": "v1" },
             "rev": "3l2zzzzzzzzzz",
@@ -887,7 +887,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaac",
             "record": { "cipher": "v2" },
             "rev": "3l2aaaaaaaaaa",
@@ -907,7 +907,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaad",
             "record": { "cipher": oversize },
         }))
@@ -932,7 +932,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
-            "collection": "blue.catbird.labyrinth.batch",
+            "collection": "blue.catbird.partridge.batch",
             "rkey": "3l2aaaaaaaaab",
         }))
         .send()
@@ -989,7 +989,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .query(&[
             ("space", space_uri.as_str()),
             ("repo", ALICE),
-            ("collection", "blue.catbird.labyrinth.batch"),
+            ("collection", "blue.catbird.partridge.batch"),
             ("rkey", "3l2aaaaaaaaab"),
         ])
         .headers(to_reqwest_headers(&pop))
@@ -1041,7 +1041,7 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
         let _ = axum::serve(id_listener, id_app).await;
     });
 
-    let space_uri = format!("at:space/{alice_did}/blue.catbird.labyrinth.conversation/{CONV_ID}-1");
+    let space_uri = format!("at:space/{alice_did}/blue.catbird.partridge.conversation/{CONV_ID}-1");
     let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0xaa; 32], CONV_ID, 1);
     let client = reqwest::Client::new();
 
@@ -1089,7 +1089,7 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
                 .json(&json!({
                     "space": space_uri,
                     "repo": alice_did,
-                    "collection": "blue.catbird.labyrinth.batch",
+                    "collection": "blue.catbird.partridge.batch",
                     "rkey": "3l2aaaaaaaaaa",
                     "record": { "persisted": true },
                 }))
@@ -1152,7 +1152,7 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
         .query(&[
             ("space", space_uri.as_str()),
             ("repo", alice_did.as_str()),
-            ("collection", "blue.catbird.labyrinth.batch"),
+            ("collection", "blue.catbird.partridge.batch"),
             ("rkey", "3l2aaaaaaaaaa"),
         ])
         .headers(to_reqwest_headers(&pop))

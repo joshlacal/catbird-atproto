@@ -175,9 +175,9 @@ pub struct SpaceUri {
 }
 
 impl SpaceUri {
-    pub const MAILBOX_SPACE_TYPE: &'static str = "blue.catbird.labyrinth.mailbox";
+    pub const MAILBOX_SPACE_TYPE: &'static str = "blue.catbird.partridge.mailbox";
     pub const MAILBOX_SKEY: &'static str = "self";
-    pub const CONVERSATION_SPACE_TYPE: &'static str = "blue.catbird.labyrinth.conversation";
+    pub const CONVERSATION_SPACE_TYPE: &'static str = "blue.catbird.partridge.conversation";
     pub const LEGACY_SPACE_COLLECTION: &'static str = "com.atproto.space.space";
 
     pub fn new(authority: &str, space_type: &str, skey: &str) -> Result<Self> {
@@ -186,12 +186,12 @@ impl SpaceUri {
         ))
     }
 
-    /// Canonical personal mailbox Space (`at:space/{did}/blue.catbird.labyrinth.mailbox/self`).
+    /// Canonical personal mailbox Space (`at:space/{did}/blue.catbird.partridge.mailbox/self`).
     pub fn mailbox(did: &str) -> Result<Self> {
         Self::new(did, Self::MAILBOX_SPACE_TYPE, Self::MAILBOX_SKEY)
     }
 
-    /// Canonical conversation Space (`at:space/{authority_did}/blue.catbird.labyrinth.conversation/{skey}`).
+    /// Canonical conversation Space (`at:space/{authority_did}/blue.catbird.partridge.conversation/{skey}`).
     pub fn conversation(authority_did: &str, skey: &str) -> Result<Self> {
         Self::new(authority_did, Self::CONVERSATION_SPACE_TYPE, skey)
     }

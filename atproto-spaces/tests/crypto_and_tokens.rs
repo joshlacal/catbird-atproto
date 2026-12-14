@@ -196,16 +196,16 @@ fn structured_commit_and_record_macs_verify_canonicalize_and_reject_tampering() 
 #[test]
 fn space_uris_parse_strictly_normalize_legacy_leniently_and_space_blob_locators_roundtrip() {
     let canonical =
-        "at:space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation/01980a11-2";
+        "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11-2";
     let legacy_alpha =
-        "at://did:web:mls.catbird.blue/space/blue.catbird.labyrinth.conversation/01980a11-2";
+        "at://did:web:mls.catbird.blue/space/blue.catbird.partridge.conversation/01980a11-2";
     assert_eq!(atproto_spaces::SPACE_URI_PREFIX, "at:space/");
 
     // New form parses (strict and lenient) and prints unchanged.
     let parsed = SpaceUri::parse(canonical).expect("new form parses");
     assert_eq!(parsed.as_str(), canonical);
     assert_eq!(parsed.authority, "did:web:mls.catbird.blue");
-    assert_eq!(parsed.space_type, "blue.catbird.labyrinth.conversation");
+    assert_eq!(parsed.space_type, "blue.catbird.partridge.conversation");
     assert_eq!(parsed.rkey, "01980a11-2");
     assert_eq!(parsed.to_hedged_uri(), canonical);
     assert_eq!(parsed.to_string(), canonical);
@@ -218,19 +218,19 @@ fn space_uris_parse_strictly_normalize_legacy_leniently_and_space_blob_locators_
     );
     assert_eq!(
         parsed.to_legacy_space_record_uri(),
-        "at://did:web:mls.catbird.blue/com.atproto.space.space/blue.catbird.labyrinth.conversation:01980a11-2"
+        "at://did:web:mls.catbird.blue/com.atproto.space.space/blue.catbird.partridge.conversation:01980a11-2"
     );
 
     // Old (spaces alpha) form and earlier hedged spellings are rejected strictly.
     for input in [
         legacy_alpha,
-        "at://space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation/01980a11-2",
-        "at://did:web:mls.catbird.blue/com.atproto.space.space/blue.catbird.labyrinth.conversation:01980a11-2",
+        "at://space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11-2",
+        "at://did:web:mls.catbird.blue/com.atproto.space.space/blue.catbird.partridge.conversation:01980a11-2",
         "at://did:web:mls.catbird.blue/com.atproto.space.space/01980a11-2",
-        "at:space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation/01980a11-2/",
-        "at:space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation/01980a11-2?x=1",
-        "at:space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation",
-        "at:space//blue.catbird.labyrinth.conversation/01980a11-2",
+        "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11-2/",
+        "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11-2?x=1",
+        "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation",
+        "at:space//blue.catbird.partridge.conversation/01980a11-2",
     ] {
         assert!(SpaceUri::parse(input).is_err(), "strict must reject {input}");
         if input != legacy_alpha {
@@ -254,20 +254,20 @@ fn space_uris_parse_strictly_normalize_legacy_leniently_and_space_blob_locators_
     assert_eq!(SpaceUri::parse_hedged(legacy_alpha).unwrap(), parsed);
     assert_eq!(
         atproto_spaces::from_legacy_space_uri(
-            "at://space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation/01980a11-2"
+            "at://space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11-2"
         ),
         None
     );
     assert_eq!(SpaceUri::parse_lenient(legacy_alpha).unwrap(), parsed);
     assert!(SpaceUri::parse_lenient(
-        "at://space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation/01980a11-2"
+        "at://space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11-2"
     )
     .is_err());
 
     // Handle authorities are rejected, strictly and leniently.
     for input in [
-        "at:space/alice.example.com/blue.catbird.labyrinth.conversation/01980a11-2",
-        "at://alice.example.com/space/blue.catbird.labyrinth.conversation/01980a11-2",
+        "at:space/alice.example.com/blue.catbird.partridge.conversation/01980a11-2",
+        "at://alice.example.com/space/blue.catbird.partridge.conversation/01980a11-2",
     ] {
         assert!(SpaceUri::parse(input).is_err(), "handle authority: {input}");
         assert!(
@@ -277,7 +277,7 @@ fn space_uris_parse_strictly_normalize_legacy_leniently_and_space_blob_locators_
     }
     assert!(SpaceUri::new(
         "alice.example.com",
-        "blue.catbird.labyrinth.conversation",
+        "blue.catbird.partridge.conversation",
         "x"
     )
     .is_err());
@@ -286,22 +286,22 @@ fn space_uris_parse_strictly_normalize_legacy_leniently_and_space_blob_locators_
     // and the Space prefix parses back to the same Space. A record URI is not a space ref.
     let author = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
     let record_uri = parsed
-        .record_uri(author, "blue.catbird.labyrinth.message", "3l2aaaaaaaaac")
+        .record_uri(author, "blue.catbird.partridge.batch", "3l2aaaaaaaaac")
         .unwrap();
     assert_eq!(
         record_uri,
-        format!("{canonical}/{author}/blue.catbird.labyrinth.message/3l2aaaaaaaaac")
+        format!("{canonical}/{author}/blue.catbird.partridge.batch/3l2aaaaaaaaac")
     );
     assert_eq!(
         atproto_spaces::from_legacy_space_uri(&format!(
-            "{legacy_alpha}/{author}/blue.catbird.labyrinth.message/3l2aaaaaaaaac"
+            "{legacy_alpha}/{author}/blue.catbird.partridge.batch/3l2aaaaaaaaac"
         ))
         .as_deref(),
         Some(record_uri.as_str())
     );
     let space_prefix = record_uri
         .strip_suffix(&format!(
-            "/{author}/blue.catbird.labyrinth.message/3l2aaaaaaaaac"
+            "/{author}/blue.catbird.partridge.batch/3l2aaaaaaaaac"
         ))
         .unwrap();
     assert_eq!(SpaceUri::parse(space_prefix).unwrap(), parsed);
@@ -309,7 +309,7 @@ fn space_uris_parse_strictly_normalize_legacy_leniently_and_space_blob_locators_
     assert!(parsed
         .record_uri(
             "alice.example.com",
-            "blue.catbird.labyrinth.message",
+            "blue.catbird.partridge.batch",
             "3l2aaaaaaaaac"
         )
         .is_err());
@@ -318,7 +318,7 @@ fn space_uris_parse_strictly_normalize_legacy_leniently_and_space_blob_locators_
         SpaceUri::mailbox("did:plc:ewvi7nxzyoun6zhxrhs64oiz")
             .unwrap()
             .as_str(),
-        "at:space/did:plc:ewvi7nxzyoun6zhxrhs64oiz/blue.catbird.labyrinth.mailbox/self"
+        "at:space/did:plc:ewvi7nxzyoun6zhxrhs64oiz/blue.catbird.partridge.mailbox/self"
     );
     assert_eq!(
         SpaceUri::conversation("did:web:mls.catbird.blue", "01980a11-2")
@@ -421,7 +421,7 @@ fn space_uri_authority_and_type_follow_atproto_did_and_nsid_syntax() {
         "app.bsky.feed.post",
         "a-b.c-d.e",
         "com.1example.group",
-        "blue.catbird.labyrinth.mailbox",
+        "blue.catbird.partridge.mailbox",
     ] {
         assert!(is_valid_nsid(nsid), "{nsid}");
     }
@@ -710,7 +710,7 @@ fn delegated_space_credential_verifies_for_expected_issuer_and_fails_closed_for_
     pollster_block_on(async {
         let host_did = "did:web:spaces.catbird.blue";
         let owner_did = "did:plc:alice00000000000000000000";
-        let space_uri = format!("at:space/{owner_did}/blue.catbird.labyrinth.conversation/conv1-1");
+        let space_uri = format!("at:space/{owner_did}/blue.catbird.partridge.conversation/conv1-1");
         let host_sk = SpaceSigningKey::random_p256();
         let ephemeral = P256SecretKey::random(&mut rand::rngs::OsRng);
         let cnf_kid = encode_p256_did_key(&ephemeral.public_key());
