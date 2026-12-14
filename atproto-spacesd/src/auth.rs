@@ -14,7 +14,7 @@ use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use serde::Deserialize;
 use std::future::Future;
 use std::pin::pin;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::task::{Context, Poll, Waker};
 
 #[derive(Debug, Clone)]
 pub enum OwnerVerifyingKey {
@@ -646,16 +646,7 @@ pub(crate) fn authenticate_read_credential(
 }
 
 fn poll_ready_sync<F: Future>(fut: F) -> F::Output {
-    fn raw_waker() -> RawWaker {
-        fn clone(_: *const ()) -> RawWaker {
-            raw_waker()
-        }
-        fn noop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    let waker = unsafe { Waker::from_raw(raw_waker()) };
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut fut = pin!(fut);
     match fut.as_mut().poll(&mut cx) {
         Poll::Ready(out) => out,

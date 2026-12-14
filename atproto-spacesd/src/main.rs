@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use atproto_spacesd::{router, SpacesdDb, SpacesdState};
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -7,6 +7,8 @@
 //! [`from_legacy_space_uri`] to translate an older `at://` space URI before
 //! validating it.
 
+#![forbid(unsafe_code)]
+
 pub mod capability;
 pub mod credential_cache;
 pub mod did_resolver;
