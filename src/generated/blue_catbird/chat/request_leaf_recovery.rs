@@ -157,6 +157,12 @@ pub enum RequestLeafRecoveryError {
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
+    /// Caller device is pending_approval or unattested and may not request add leaf recovery into existing conversations.
+    #[serde(rename = "DeviceUnattested")]
+    DeviceUnattested(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
     /// Catch-all for unknown error codes.
     #[serde(untagged)]
     Other {
@@ -297,6 +303,13 @@ impl core::fmt::Display for RequestLeafRecoveryError {
             }
             Self::RateLimited(msg) => {
                 write!(f, "RateLimited")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::DeviceUnattested(msg) => {
+                write!(f, "DeviceUnattested")?;
                 if let Some(msg) = msg {
                     write!(f, ": {}", msg)?;
                 }

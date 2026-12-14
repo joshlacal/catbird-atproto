@@ -3,6 +3,8 @@
 //! Zero MLS or Labyrinth protocol knowledge. Hosts personal mailbox Spaces and owner-authority
 //! conversation shards with domain-separated Ed25519 capability grants (`catbird-space-read-cap+jwt`).
 
+#![forbid(unsafe_code)]
+
 pub mod auth;
 pub mod db;
 pub mod handlers;

@@ -19,6 +19,9 @@ pub struct Item<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub lease_token: S,
     pub reason: S,
     pub recipient_did: jacquard_common::types::string::Did<S>,
+    /// Original duration of an account suspension, when available.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub suspension_duration_hours: core::option::Option<i64>,
     pub target: ItemTarget<S>,
     #[serde(
         flatten,
@@ -202,6 +205,17 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Ite
         lexicon_doc_tools_ozone_inbox_claimPushNotifications()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.suspension_duration_hours {
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "suspension_duration_hours",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -407,6 +421,7 @@ pub struct ItemBuilder<
         core::option::Option<S>,
         core::option::Option<S>,
         core::option::Option<jacquard_common::types::string::Did<S>>,
+        core::option::Option<i64>,
         core::option::Option<ItemTarget<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -431,7 +446,7 @@ impl ItemBuilder<item_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         ItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -442,7 +457,7 @@ impl<S: jacquard_common::BosStr> ItemBuilder<item_state::Empty, S> {
     pub fn builder() -> Self {
         ItemBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -556,6 +571,19 @@ where
     }
 }
 
+impl<St: item_state::State, S: jacquard_common::BosStr> ItemBuilder<St, S> {
+    /// Set the `suspensionDurationHours` field (optional)
+    pub fn suspension_duration_hours(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.6 = value.into();
+        self
+    }
+    /// Set the `suspensionDurationHours` field to an Option value (optional)
+    pub fn maybe_suspension_duration_hours(mut self, value: Option<i64>) -> Self {
+        self._fields.6 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> ItemBuilder<St, S>
 where
     St: item_state::State,
@@ -566,7 +594,7 @@ where
         mut self,
         value: impl Into<ItemTarget<S>>,
     ) -> ItemBuilder<item_state::SetTarget<St>, S> {
-        self._fields.6 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         ItemBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -595,7 +623,8 @@ where
             lease_token: self._fields.3.unwrap(),
             reason: self._fields.4.unwrap(),
             recipient_did: self._fields.5.unwrap(),
-            target: self._fields.6.unwrap(),
+            suspension_duration_hours: self._fields.6,
+            target: self._fields.7.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -614,7 +643,8 @@ where
             lease_token: self._fields.3.unwrap(),
             reason: self._fields.4.unwrap(),
             recipient_did: self._fields.5.unwrap(),
-            target: self._fields.6.unwrap(),
+            suspension_duration_hours: self._fields.6,
+            target: self._fields.7.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -697,6 +727,17 @@ fn lexicon_doc_tools_ozone_inbox_claimPushNotifications(
                                         format: Some(
                                             ::jacquard_lexicon::lexicon::LexStringFormat::Did,
                                         ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "suspensionDurationHours",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(
+                                    ::jacquard_lexicon::lexicon::LexInteger {
+                                        minimum: Some(1i64),
                                         ..Default::default()
                                     },
                                 ),

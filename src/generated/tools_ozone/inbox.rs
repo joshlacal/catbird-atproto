@@ -200,11 +200,17 @@ where
 pub struct AppealView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub appealable_until: core::option::Option<jacquard_common::types::string::Datetime>,
+    /// The action linked when the appeal was filed, when known.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub appealed_action: core::option::Option<AppealViewAppealedAction<S>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub appealed_at: core::option::Option<jacquard_common::types::string::Datetime>,
     /// Decision on a resolved appeal.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub outcome: core::option::Option<AppealViewOutcome<S>>,
+    /// The corrective action linked to an approved appeal, when known.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub resolution_action: core::option::Option<AppealViewResolutionAction<S>>,
     /// When the appeal's report was closed.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub resolved_at: core::option::Option<jacquard_common::types::string::Datetime>,
@@ -221,6 +227,87 @@ pub struct AppealView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> 
             jacquard_common::types::value::Data<S>,
         >,
     >,
+}
+
+/// The action linked when the appeal was filed, when known.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AppealViewAppealedAction<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    Takedown,
+    Label,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> AppealViewAppealedAction<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Takedown => "takedown",
+            Self::Label => "label",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "takedown" => Self::Takedown,
+            "label" => Self::Label,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for AppealViewAppealedAction<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for AppealViewAppealedAction<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for AppealViewAppealedAction<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for AppealViewAppealedAction<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for AppealViewAppealedAction<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for AppealViewAppealedAction<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = AppealViewAppealedAction<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            AppealViewAppealedAction::Takedown => AppealViewAppealedAction::Takedown,
+            AppealViewAppealedAction::Label => AppealViewAppealedAction::Label,
+            AppealViewAppealedAction::Other(v) => AppealViewAppealedAction::Other(v.into_static()),
+        }
+    }
 }
 
 /// Decision on a resolved appeal.
@@ -300,6 +387,91 @@ where
             AppealViewOutcome::Approved => AppealViewOutcome::Approved,
             AppealViewOutcome::Denied => AppealViewOutcome::Denied,
             AppealViewOutcome::Other(v) => AppealViewOutcome::Other(v.into_static()),
+        }
+    }
+}
+
+/// The corrective action linked to an approved appeal, when known.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AppealViewResolutionAction<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    TakedownReversed,
+    LabelRemoved,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> AppealViewResolutionAction<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::TakedownReversed => "takedownReversed",
+            Self::LabelRemoved => "labelRemoved",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "takedownReversed" => Self::TakedownReversed,
+            "labelRemoved" => Self::LabelRemoved,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for AppealViewResolutionAction<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for AppealViewResolutionAction<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for AppealViewResolutionAction<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for AppealViewResolutionAction<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for AppealViewResolutionAction<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for AppealViewResolutionAction<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = AppealViewResolutionAction<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            AppealViewResolutionAction::TakedownReversed => {
+                AppealViewResolutionAction::TakedownReversed
+            }
+            AppealViewResolutionAction::LabelRemoved => AppealViewResolutionAction::LabelRemoved,
+            AppealViewResolutionAction::Other(v) => {
+                AppealViewResolutionAction::Other(v.into_static())
+            }
         }
     }
 }
@@ -1947,83 +2119,109 @@ fn lexicon_doc_tools_ozone_inbox_defs() -> jacquard_lexicon::lexicon::LexiconDoc
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static("appealView"),
-                ::jacquard_lexicon::lexicon::LexUserType::Object(
-                    ::jacquard_lexicon::lexicon::LexObject {
-                        description: Some(::jacquard_common::CowStr::new_static(
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    description: Some(
+                        ::jacquard_common::CowStr::new_static(
                             "The state of the viewer's appeal against the actions on a subject.",
-                        )),
-                        required: Some(vec![
-                            ::jacquard_common::deps::smol_str::SmolStr::new_static("state"),
-                        ]),
-                        properties: {
-                            #[allow(unused_mut)]
-                            let mut map = ::alloc::collections::BTreeMap::new();
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "appealableUntil",
+                        ),
+                    ),
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("state")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "appealableUntil",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "appealedAction",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The action linked when the appeal was filed, when known.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "appealedAt",
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "appealedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "outcome",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Decision on a resolved appeal.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("outcome"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        description: Some(::jacquard_common::CowStr::new_static(
-                                            "Decision on a resolved appeal.",
-                                        )),
-                                        ..Default::default()
-                                    },
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "resolutionAction",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "The corrective action linked to an approved appeal, when known.",
+                                    ),
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
-                                    "resolvedAt",
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "resolvedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "When the appeal's report was closed.",
+                                    ),
                                 ),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        description: Some(::jacquard_common::CowStr::new_static(
-                                            "When the appeal's report was closed.",
-                                        )),
-                                        format: Some(
-                                            ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
-                                        ),
-                                        ..Default::default()
-                                    },
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
                                 ),
-                            );
-                            map.insert(
-                                ::jacquard_common::deps::smol_str::SmolStr::new_static("state"),
-                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
-                                    ::jacquard_lexicon::lexicon::LexString {
-                                        ..Default::default()
-                                    },
-                                ),
-                            );
-                            map
-                        },
-                        ..Default::default()
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "state",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                ..Default::default()
+                            }),
+                        );
+                        map
                     },
-                ),
+                    ..Default::default()
+                }),
             );
             map.insert(
                 ::jacquard_common::deps::smol_str::SmolStr::new_static(

@@ -5,6 +5,7 @@
 //! types. This crate's sibling `atproto-spaces` library provides the
 //! Petrel-backed Spaces host and synchronization runtime.
 
+#![forbid(unsafe_code)]
 #![allow(non_snake_case)]
 
 extern crate alloc;

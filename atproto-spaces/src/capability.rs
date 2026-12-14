@@ -224,7 +224,7 @@ mod tests {
     use super::*;
 
     const TEST_SPACE: &str =
-        "at:space/did:plc:alice00000000000000000000/blue.catbird.labyrinth.conversation/conv1-1";
+        "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv1-1";
     const TEST_AUD: &str = "did:web:spaces.example";
     const TEST_ISS: &str = "did:plc:bob0000000000000000000000";
 
@@ -286,7 +286,7 @@ mod tests {
                 &token,
                 &pk,
                 TEST_AUD,
-                "at:space/did:plc:mallory/blue.catbird.labyrinth.conversation/conv1-1",
+                "at:space/did:plc:mallory/blue.catbird.partridge.conversation/conv1-1",
                 now + 10
             ),
             Err(SpacesError::InvalidDelegationToken(_))

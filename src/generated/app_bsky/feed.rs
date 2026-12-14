@@ -900,7 +900,7 @@ pub struct PostView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub threadgate: core::option::Option<crate::generated::app_bsky::feed::ThreadgateView<S>>,
     pub uri: jacquard_common::types::string::AtUri<S>,
-    /// Approximate number of times the post has been viewed. Only included in authenticated responses to the post's author when eligible to see the count. Counts less than 100 are omitted.
+    /// Approximate number of times the post has been viewed. Only included in authenticated responses to the post's author when eligible to see the count.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub view_count: core::option::Option<i64>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
