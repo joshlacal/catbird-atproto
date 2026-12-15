@@ -6916,6 +6916,12 @@ pub struct ResetActivationBody<S: jacquard_common::BosStr = jacquard_common::Def
     pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
     pub manifest: crate::generated::blue_catbird::chat::ResetActivationManifest<S>,
     pub metadata_snapshot: crate::generated::blue_catbird::chat::MetadataSnapshot<S>,
+    /// Optional target delivery service DID for an admin-signed generation+1 sequencer migration (P2-5a); must match the consumed resetRequestBody.newSequencerDid.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub new_sequencer_did: core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    /// Optional strictly increasing sequencer term (prior sequencerTerm + 1) required whenever newSequencerDid is present.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub new_sequencer_term: core::option::Option<i64>,
     pub prior: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
     pub reset_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
     pub retired: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
@@ -7008,6 +7014,9 @@ pub struct ResetRequestBody<S: jacquard_common::BosStr = jacquard_common::Defaul
     pub auth_generation: i64,
     pub idempotency_key: crate::generated::blue_catbird::chat::OperationId<S>,
     pub key_id: crate::generated::blue_catbird::chat::KeyId<S>,
+    /// Optional target delivery service DID for an admin-signed generation+1 sequencer migration (P2-5a).
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub new_sequencer_did: core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
     pub prior: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
     pub reason: crate::generated::blue_catbird::chat::ResetReason<S>,
     pub reset_request_id: crate::generated::blue_catbird::chat::OperationId<S>,
@@ -7067,6 +7076,9 @@ pub struct ResetRequestEntry<S: jacquard_common::BosStr = jacquard_common::Defau
 pub struct ResetRequestView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub conversation_id: crate::generated::blue_catbird::chat::OperationId<S>,
     pub expires_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
+    /// Optional target delivery service DID for an admin-signed generation+1 sequencer migration (P2-5a), projected from resetRequestBody.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub new_sequencer_did: core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
     pub prior: crate::generated::blue_catbird::chat::ConversationCoordinates<S>,
     pub reason: crate::generated::blue_catbird::chat::ResetReason<S>,
     pub requested_at: crate::generated::blue_catbird::chat::CanonicalDatetime,
@@ -26335,6 +26347,52 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema
                 });
             }
         }
+        if let Some(ref value) = self.new_sequencer_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_did",
+                    ),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.new_sequencer_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_did",
+                    ),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.new_sequencer_term {
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_term",
+                    ),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.new_sequencer_term {
+            if *value < 1i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_term",
+                    ),
+                    min: 1i64,
+                    actual: *value,
+                });
+            }
+        }
         {
             let value = &self.reset_request_id;
             #[allow(unused_comparisons)]
@@ -26642,6 +26700,30 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Res
                 });
             }
         }
+        if let Some(ref value) = self.new_sequencer_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_did",
+                    ),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.new_sequencer_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_did",
+                    ),
+                    min: 12usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         {
             let value = &self.reset_request_id;
             #[allow(unused_comparisons)]
@@ -26788,6 +26870,30 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Res
                         "conversation_id",
                     ),
                     min: 36usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.new_sequencer_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 261usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_did",
+                    ),
+                    max: 261usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.new_sequencer_did {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 12usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "new_sequencer_did",
+                    ),
+                    min: 12usize,
                     actual: <str>::len(value.as_ref()),
                 });
             }
@@ -48065,6 +48171,25 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                         );
                         map.insert(
                             ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "newSequencerDid",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "newSequencerTerm",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(1i64),
+                                maximum: Some(9007199254740991i64),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                 "prior",
                             ),
                             ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
@@ -48376,6 +48501,17 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                                 ),
                             );
                             map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "newSequencerDid",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static("prior"),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
                                     ::jacquard_lexicon::lexicon::LexRef {
@@ -48576,6 +48712,17 @@ fn lexicon_doc_blue_catbird_chat_defs() -> jacquard_lexicon::lexicon::LexiconDoc
                                         r#ref: ::jacquard_common::CowStr::new_static(
                                             "#canonicalDatetime",
                                         ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "newSequencerDid",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(
+                                    ::jacquard_lexicon::lexicon::LexRef {
+                                        r#ref: ::jacquard_common::CowStr::new_static("#bareDid"),
                                         ..Default::default()
                                     },
                                 ),
@@ -123773,6 +123920,8 @@ pub struct ResetActivationBodyBuilder<
         core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::ResetActivationManifest<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::MetadataSnapshot<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+        core::option::Option<i64>,
         core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
@@ -123807,7 +123956,7 @@ impl ResetActivationBodyBuilder<reset_activation_body_state::Empty, jacquard_com
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None,
+                None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -123821,7 +123970,7 @@ impl<S: jacquard_common::BosStr> ResetActivationBodyBuilder<reset_activation_bod
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None,
+                None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -123999,6 +124148,42 @@ where
     }
 }
 
+impl<St: reset_activation_body_state::State, S: jacquard_common::BosStr>
+    ResetActivationBodyBuilder<St, S>
+{
+    /// Set the `newSequencerDid` field (optional)
+    pub fn new_sequencer_did(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    ) -> Self {
+        self._fields.9 = value.into();
+        self
+    }
+    /// Set the `newSequencerDid` field to an Option value (optional)
+    pub fn maybe_new_sequencer_did(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> Self {
+        self._fields.9 = value;
+        self
+    }
+}
+
+impl<St: reset_activation_body_state::State, S: jacquard_common::BosStr>
+    ResetActivationBodyBuilder<St, S>
+{
+    /// Set the `newSequencerTerm` field (optional)
+    pub fn new_sequencer_term(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.10 = value.into();
+        self
+    }
+    /// Set the `newSequencerTerm` field to an Option value (optional)
+    pub fn maybe_new_sequencer_term(mut self, value: Option<i64>) -> Self {
+        self._fields.10 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> ResetActivationBodyBuilder<St, S>
 where
     St: reset_activation_body_state::State,
@@ -124009,7 +124194,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
     ) -> ResetActivationBodyBuilder<reset_activation_body_state::SetPrior<St>, S> {
-        self._fields.9 = ::core::option::Option::Some(value.into());
+        self._fields.11 = ::core::option::Option::Some(value.into());
         ResetActivationBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -124028,7 +124213,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
     ) -> ResetActivationBodyBuilder<reset_activation_body_state::SetResetRequestId<St>, S> {
-        self._fields.10 = ::core::option::Option::Some(value.into());
+        self._fields.12 = ::core::option::Option::Some(value.into());
         ResetActivationBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -124047,7 +124232,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
     ) -> ResetActivationBodyBuilder<reset_activation_body_state::SetRetired<St>, S> {
-        self._fields.11 = ::core::option::Option::Some(value.into());
+        self._fields.13 = ::core::option::Option::Some(value.into());
         ResetActivationBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -124066,7 +124251,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> ResetActivationBodyBuilder<reset_activation_body_state::SetSignatureDomain<St>, S> {
-        self._fields.12 = ::core::option::Option::Some(value.into());
+        self._fields.14 = ::core::option::Option::Some(value.into());
         ResetActivationBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -124085,7 +124270,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
     ) -> ResetActivationBodyBuilder<reset_activation_body_state::SetSignedAt<St>, S> {
-        self._fields.13 = ::core::option::Option::Some(value.into());
+        self._fields.15 = ::core::option::Option::Some(value.into());
         ResetActivationBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -124104,7 +124289,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
     ) -> ResetActivationBodyBuilder<reset_activation_body_state::SetSuccessor<St>, S> {
-        self._fields.14 = ::core::option::Option::Some(value.into());
+        self._fields.16 = ::core::option::Option::Some(value.into());
         ResetActivationBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -124123,7 +124308,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
     ) -> ResetActivationBodyBuilder<reset_activation_body_state::SetTransitionId<St>, S> {
-        self._fields.15 = ::core::option::Option::Some(value.into());
+        self._fields.17 = ::core::option::Option::Some(value.into());
         ResetActivationBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -124164,13 +124349,15 @@ where
             key_id: self._fields.6.unwrap(),
             manifest: self._fields.7.unwrap(),
             metadata_snapshot: self._fields.8.unwrap(),
-            prior: self._fields.9.unwrap(),
-            reset_request_id: self._fields.10.unwrap(),
-            retired: self._fields.11.unwrap(),
-            signature_domain: self._fields.12.unwrap(),
-            signed_at: self._fields.13.unwrap(),
-            successor: self._fields.14.unwrap(),
-            transition_id: self._fields.15.unwrap(),
+            new_sequencer_did: self._fields.9,
+            new_sequencer_term: self._fields.10,
+            prior: self._fields.11.unwrap(),
+            reset_request_id: self._fields.12.unwrap(),
+            retired: self._fields.13.unwrap(),
+            signature_domain: self._fields.14.unwrap(),
+            signed_at: self._fields.15.unwrap(),
+            successor: self._fields.16.unwrap(),
+            transition_id: self._fields.17.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -124192,13 +124379,15 @@ where
             key_id: self._fields.6.unwrap(),
             manifest: self._fields.7.unwrap(),
             metadata_snapshot: self._fields.8.unwrap(),
-            prior: self._fields.9.unwrap(),
-            reset_request_id: self._fields.10.unwrap(),
-            retired: self._fields.11.unwrap(),
-            signature_domain: self._fields.12.unwrap(),
-            signed_at: self._fields.13.unwrap(),
-            successor: self._fields.14.unwrap(),
-            transition_id: self._fields.15.unwrap(),
+            new_sequencer_did: self._fields.9,
+            new_sequencer_term: self._fields.10,
+            prior: self._fields.11.unwrap(),
+            reset_request_id: self._fields.12.unwrap(),
+            retired: self._fields.13.unwrap(),
+            signature_domain: self._fields.14.unwrap(),
+            signed_at: self._fields.15.unwrap(),
+            successor: self._fields.16.unwrap(),
+            transition_id: self._fields.17.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -124978,6 +125167,7 @@ pub struct ResetRequestBodyBuilder<
         core::option::Option<i64>,
         core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::KeyId<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::ResetReason<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
@@ -125007,7 +125197,9 @@ impl ResetRequestBodyBuilder<reset_request_body_state::Empty, jacquard_common::D
     pub fn new() -> Self {
         ResetRequestBodyBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None, None),
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -125018,7 +125210,9 @@ impl<S: jacquard_common::BosStr> ResetRequestBodyBuilder<reset_request_body_stat
     pub fn builder() -> Self {
         ResetRequestBodyBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None, None),
+            _fields: (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -125119,6 +125313,27 @@ where
     }
 }
 
+impl<St: reset_request_body_state::State, S: jacquard_common::BosStr>
+    ResetRequestBodyBuilder<St, S>
+{
+    /// Set the `newSequencerDid` field (optional)
+    pub fn new_sequencer_did(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    ) -> Self {
+        self._fields.5 = value.into();
+        self
+    }
+    /// Set the `newSequencerDid` field to an Option value (optional)
+    pub fn maybe_new_sequencer_did(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> Self {
+        self._fields.5 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> ResetRequestBodyBuilder<St, S>
 where
     St: reset_request_body_state::State,
@@ -125129,7 +125344,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
     ) -> ResetRequestBodyBuilder<reset_request_body_state::SetPrior<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         ResetRequestBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125148,7 +125363,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::ResetReason<S>>,
     ) -> ResetRequestBodyBuilder<reset_request_body_state::SetReason<St>, S> {
-        self._fields.6 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         ResetRequestBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125167,7 +125382,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
     ) -> ResetRequestBodyBuilder<reset_request_body_state::SetResetRequestId<St>, S> {
-        self._fields.7 = ::core::option::Option::Some(value.into());
+        self._fields.8 = ::core::option::Option::Some(value.into());
         ResetRequestBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125186,7 +125401,7 @@ where
         mut self,
         value: impl Into<S>,
     ) -> ResetRequestBodyBuilder<reset_request_body_state::SetSignatureDomain<St>, S> {
-        self._fields.8 = ::core::option::Option::Some(value.into());
+        self._fields.9 = ::core::option::Option::Some(value.into());
         ResetRequestBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125205,7 +125420,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
     ) -> ResetRequestBodyBuilder<reset_request_body_state::SetSignedAt<St>, S> {
-        self._fields.9 = ::core::option::Option::Some(value.into());
+        self._fields.10 = ::core::option::Option::Some(value.into());
         ResetRequestBodyBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125236,11 +125451,12 @@ where
             auth_generation: self._fields.2.unwrap(),
             idempotency_key: self._fields.3.unwrap(),
             key_id: self._fields.4.unwrap(),
-            prior: self._fields.5.unwrap(),
-            reason: self._fields.6.unwrap(),
-            reset_request_id: self._fields.7.unwrap(),
-            signature_domain: self._fields.8.unwrap(),
-            signed_at: self._fields.9.unwrap(),
+            new_sequencer_did: self._fields.5,
+            prior: self._fields.6.unwrap(),
+            reason: self._fields.7.unwrap(),
+            reset_request_id: self._fields.8.unwrap(),
+            signature_domain: self._fields.9.unwrap(),
+            signed_at: self._fields.10.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -125258,11 +125474,12 @@ where
             auth_generation: self._fields.2.unwrap(),
             idempotency_key: self._fields.3.unwrap(),
             key_id: self._fields.4.unwrap(),
-            prior: self._fields.5.unwrap(),
-            reason: self._fields.6.unwrap(),
-            reset_request_id: self._fields.7.unwrap(),
-            signature_domain: self._fields.8.unwrap(),
-            signed_at: self._fields.9.unwrap(),
+            new_sequencer_did: self._fields.5,
+            prior: self._fields.6.unwrap(),
+            reason: self._fields.7.unwrap(),
+            reset_request_id: self._fields.8.unwrap(),
+            signature_domain: self._fields.9.unwrap(),
+            signed_at: self._fields.10.unwrap(),
             extra_data: Some(extra_data),
         }
     }
@@ -125813,6 +126030,7 @@ pub struct ResetRequestViewBuilder<
     _fields: (
         core::option::Option<crate::generated::blue_catbird::chat::OperationId<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
+        core::option::Option<crate::generated::blue_catbird::chat::BareDid<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::ResetReason<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::CanonicalDatetime>,
@@ -125844,7 +126062,7 @@ impl ResetRequestViewBuilder<reset_request_view_state::Empty, jacquard_common::D
     pub fn new() -> Self {
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -125855,7 +126073,7 @@ impl<S: jacquard_common::BosStr> ResetRequestViewBuilder<reset_request_view_stat
     pub fn builder() -> Self {
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -125899,6 +126117,27 @@ where
     }
 }
 
+impl<St: reset_request_view_state::State, S: jacquard_common::BosStr>
+    ResetRequestViewBuilder<St, S>
+{
+    /// Set the `newSequencerDid` field (optional)
+    pub fn new_sequencer_did(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::BareDid<S>>>,
+    ) -> Self {
+        self._fields.2 = value.into();
+        self
+    }
+    /// Set the `newSequencerDid` field to an Option value (optional)
+    pub fn maybe_new_sequencer_did(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::BareDid<S>>,
+    ) -> Self {
+        self._fields.2 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> ResetRequestViewBuilder<St, S>
 where
     St: reset_request_view_state::State,
@@ -125909,7 +126148,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::ConversationCoordinates<S>>,
     ) -> ResetRequestViewBuilder<reset_request_view_state::SetPrior<St>, S> {
-        self._fields.2 = ::core::option::Option::Some(value.into());
+        self._fields.3 = ::core::option::Option::Some(value.into());
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125928,7 +126167,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::ResetReason<S>>,
     ) -> ResetRequestViewBuilder<reset_request_view_state::SetReason<St>, S> {
-        self._fields.3 = ::core::option::Option::Some(value.into());
+        self._fields.4 = ::core::option::Option::Some(value.into());
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125947,7 +126186,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::CanonicalDatetime>,
     ) -> ResetRequestViewBuilder<reset_request_view_state::SetRequestedAt<St>, S> {
-        self._fields.4 = ::core::option::Option::Some(value.into());
+        self._fields.5 = ::core::option::Option::Some(value.into());
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125966,7 +126205,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::DeviceId<S>>,
     ) -> ResetRequestViewBuilder<reset_request_view_state::SetRequesterDeviceId<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -125985,7 +126224,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::BareDid<S>>,
     ) -> ResetRequestViewBuilder<reset_request_view_state::SetRequesterDid<St>, S> {
-        self._fields.6 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -126004,7 +126243,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::OperationId<S>>,
     ) -> ResetRequestViewBuilder<reset_request_view_state::SetResetRequestId<St>, S> {
-        self._fields.7 = ::core::option::Option::Some(value.into());
+        self._fields.8 = ::core::option::Option::Some(value.into());
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -126023,7 +126262,7 @@ where
         mut self,
         value: impl Into<ResetRequestViewStatus<S>>,
     ) -> ResetRequestViewBuilder<reset_request_view_state::SetStatus<St>, S> {
-        self._fields.8 = ::core::option::Option::Some(value.into());
+        self._fields.9 = ::core::option::Option::Some(value.into());
         ResetRequestViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -126050,13 +126289,14 @@ where
         ResetRequestView {
             conversation_id: self._fields.0.unwrap(),
             expires_at: self._fields.1.unwrap(),
-            prior: self._fields.2.unwrap(),
-            reason: self._fields.3.unwrap(),
-            requested_at: self._fields.4.unwrap(),
-            requester_device_id: self._fields.5.unwrap(),
-            requester_did: self._fields.6.unwrap(),
-            reset_request_id: self._fields.7.unwrap(),
-            status: self._fields.8.unwrap(),
+            new_sequencer_did: self._fields.2,
+            prior: self._fields.3.unwrap(),
+            reason: self._fields.4.unwrap(),
+            requested_at: self._fields.5.unwrap(),
+            requester_device_id: self._fields.6.unwrap(),
+            requester_did: self._fields.7.unwrap(),
+            reset_request_id: self._fields.8.unwrap(),
+            status: self._fields.9.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -126071,13 +126311,14 @@ where
         ResetRequestView {
             conversation_id: self._fields.0.unwrap(),
             expires_at: self._fields.1.unwrap(),
-            prior: self._fields.2.unwrap(),
-            reason: self._fields.3.unwrap(),
-            requested_at: self._fields.4.unwrap(),
-            requester_device_id: self._fields.5.unwrap(),
-            requester_did: self._fields.6.unwrap(),
-            reset_request_id: self._fields.7.unwrap(),
-            status: self._fields.8.unwrap(),
+            new_sequencer_did: self._fields.2,
+            prior: self._fields.3.unwrap(),
+            reason: self._fields.4.unwrap(),
+            requested_at: self._fields.5.unwrap(),
+            requester_device_id: self._fields.6.unwrap(),
+            requester_did: self._fields.7.unwrap(),
+            reset_request_id: self._fields.8.unwrap(),
+            status: self._fields.9.unwrap(),
             extra_data: Some(extra_data),
         }
     }
