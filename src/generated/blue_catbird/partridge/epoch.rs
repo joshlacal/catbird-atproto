@@ -17,12 +17,22 @@
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct Epoch<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Optional AEAD-encrypted VaultKeyTable (GGM puncturable PRF trees + surviving ingested MEKs) sealed under EpochRoot_k.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    #[serde(default, with = "jacquard_common::opt_serde_bytes_helper")]
+    pub compacted_key_table: core::option::Option<jacquard_common::deps::bytes::Bytes>,
+    /// Optional CID reference for an out-of-line encrypted VaultKeyTable blob when larger than inline epoch bounds.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub compacted_key_table_cid: core::option::Option<S>,
+    /// True when an active device intentionally executed a user-triggered Hard Shred compaction cut severing backward epoch root chaining (encryptedPreviousEpochNumber and encryptedPreviousEpochRootKey absent for seq > 0).
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub compaction_cut: core::option::Option<bool>,
     pub created_at: jacquard_common::types::string::Datetime,
-    /// encrypt(epochDataStorageKey, 'epoch_data_metadata', decimal(prev seq)). Absent for epoch 0.
+    /// encrypt(epochDataStorageKey, 'epoch_data_metadata', decimal(prev seq)). Absent for epoch 0 or compactionCut epochs.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     #[serde(default, with = "jacquard_common::opt_serde_bytes_helper")]
     pub encrypted_previous_epoch_number: core::option::Option<jacquard_common::deps::bytes::Bytes>,
-    /// encrypt(epochDataStorageKey, 'epoch_data_metadata', prev root). Absent for epoch 0.
+    /// encrypt(epochDataStorageKey, 'epoch_data_metadata', prev root). Absent for epoch 0 or compactionCut epochs.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     #[serde(default, with = "jacquard_common::opt_serde_bytes_helper")]
     pub encrypted_previous_epoch_root_key:
@@ -116,6 +126,18 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Epo
         lexicon_doc_blue_catbird_partridge_epoch()
     }
     fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        if let Some(ref value) = self.compacted_key_table_cid {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 256usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field(
+                        "compacted_key_table_cid",
+                    ),
+                    max: 256usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         if let Some(ref value) = self.revocations {
             #[allow(unused_comparisons)]
             if value.len() > 256usize {
@@ -225,6 +247,9 @@ pub struct EpochBuilder<
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
+        core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<S>,
+        core::option::Option<bool>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<jacquard_common::deps::bytes::Bytes>,
         core::option::Option<jacquard_common::deps::bytes::Bytes>,
@@ -255,7 +280,7 @@ impl EpochBuilder<epoch_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         EpochBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -266,9 +291,54 @@ impl<S: jacquard_common::BosStr> EpochBuilder<epoch_state::Empty, S> {
     pub fn builder() -> Self {
         EpochBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
+    /// Set the `compactedKeyTable` field (optional)
+    pub fn compacted_key_table(
+        mut self,
+        value: impl Into<Option<jacquard_common::deps::bytes::Bytes>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `compactedKeyTable` field to an Option value (optional)
+    pub fn maybe_compacted_key_table(
+        mut self,
+        value: Option<jacquard_common::deps::bytes::Bytes>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
+    }
+}
+
+impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
+    /// Set the `compactedKeyTableCid` field (optional)
+    pub fn compacted_key_table_cid(mut self, value: impl Into<Option<S>>) -> Self {
+        self._fields.1 = value.into();
+        self
+    }
+    /// Set the `compactedKeyTableCid` field to an Option value (optional)
+    pub fn maybe_compacted_key_table_cid(mut self, value: Option<S>) -> Self {
+        self._fields.1 = value;
+        self
+    }
+}
+
+impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
+    /// Set the `compactionCut` field (optional)
+    pub fn compaction_cut(mut self, value: impl Into<Option<bool>>) -> Self {
+        self._fields.2 = value.into();
+        self
+    }
+    /// Set the `compactionCut` field to an Option value (optional)
+    pub fn maybe_compaction_cut(mut self, value: Option<bool>) -> Self {
+        self._fields.2 = value;
+        self
     }
 }
 
@@ -282,7 +352,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Datetime>,
     ) -> EpochBuilder<epoch_state::SetCreatedAt<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.3 = ::core::option::Option::Some(value.into());
         EpochBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -297,7 +367,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: impl Into<Option<jacquard_common::deps::bytes::Bytes>>,
     ) -> Self {
-        self._fields.1 = value.into();
+        self._fields.4 = value.into();
         self
     }
     /// Set the `encryptedPreviousEpochNumber` field to an Option value (optional)
@@ -305,7 +375,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: Option<jacquard_common::deps::bytes::Bytes>,
     ) -> Self {
-        self._fields.1 = value;
+        self._fields.4 = value;
         self
     }
 }
@@ -316,7 +386,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: impl Into<Option<jacquard_common::deps::bytes::Bytes>>,
     ) -> Self {
-        self._fields.2 = value.into();
+        self._fields.5 = value.into();
         self
     }
     /// Set the `encryptedPreviousEpochRootKey` field to an Option value (optional)
@@ -324,7 +394,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: Option<jacquard_common::deps::bytes::Bytes>,
     ) -> Self {
-        self._fields.2 = value;
+        self._fields.5 = value;
         self
     }
 }
@@ -339,7 +409,7 @@ where
         mut self,
         value: impl Into<jacquard_common::deps::bytes::Bytes>,
     ) -> EpochBuilder<epoch_state::SetOpenedBy<St>, S> {
-        self._fields.3 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         EpochBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -358,7 +428,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::partridge::EpochPublic<S>>,
     ) -> EpochBuilder<epoch_state::SetPublic<St>, S> {
-        self._fields.4 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         EpochBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -373,7 +443,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: impl Into<Option<Vec<jacquard_common::deps::bytes::Bytes>>>,
     ) -> Self {
-        self._fields.5 = value.into();
+        self._fields.8 = value.into();
         self
     }
     /// Set the `revocations` field to an Option value (optional)
@@ -381,7 +451,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: Option<Vec<jacquard_common::deps::bytes::Bytes>>,
     ) -> Self {
-        self._fields.5 = value;
+        self._fields.8 = value;
         self
     }
 }
@@ -392,7 +462,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: impl Into<Option<jacquard_common::deps::bytes::Bytes>>,
     ) -> Self {
-        self._fields.6 = value.into();
+        self._fields.9 = value.into();
         self
     }
     /// Set the `revocationsSig` field to an Option value (optional)
@@ -400,7 +470,7 @@ impl<St: epoch_state::State, S: jacquard_common::BosStr> EpochBuilder<St, S> {
         mut self,
         value: Option<jacquard_common::deps::bytes::Bytes>,
     ) -> Self {
-        self._fields.6 = value;
+        self._fields.9 = value;
         self
     }
 }
@@ -415,13 +485,16 @@ where
     /// Build the final struct.
     pub fn build(self) -> Epoch<S> {
         Epoch {
-            created_at: self._fields.0.unwrap(),
-            encrypted_previous_epoch_number: self._fields.1,
-            encrypted_previous_epoch_root_key: self._fields.2,
-            opened_by: self._fields.3.unwrap(),
-            public: self._fields.4.unwrap(),
-            revocations: self._fields.5,
-            revocations_sig: self._fields.6,
+            compacted_key_table: self._fields.0,
+            compacted_key_table_cid: self._fields.1,
+            compaction_cut: self._fields.2,
+            created_at: self._fields.3.unwrap(),
+            encrypted_previous_epoch_number: self._fields.4,
+            encrypted_previous_epoch_root_key: self._fields.5,
+            opened_by: self._fields.6.unwrap(),
+            public: self._fields.7.unwrap(),
+            revocations: self._fields.8,
+            revocations_sig: self._fields.9,
             extra_data: Default::default(),
         }
     }
@@ -434,13 +507,16 @@ where
         >,
     ) -> Epoch<S> {
         Epoch {
-            created_at: self._fields.0.unwrap(),
-            encrypted_previous_epoch_number: self._fields.1,
-            encrypted_previous_epoch_root_key: self._fields.2,
-            opened_by: self._fields.3.unwrap(),
-            public: self._fields.4.unwrap(),
-            revocations: self._fields.5,
-            revocations_sig: self._fields.6,
+            compacted_key_table: self._fields.0,
+            compacted_key_table_cid: self._fields.1,
+            compaction_cut: self._fields.2,
+            created_at: self._fields.3.unwrap(),
+            encrypted_previous_epoch_number: self._fields.4,
+            encrypted_previous_epoch_root_key: self._fields.5,
+            opened_by: self._fields.6.unwrap(),
+            public: self._fields.7.unwrap(),
+            revocations: self._fields.8,
+            revocations_sig: self._fields.9,
             extra_data: Some(extra_data),
         }
     }
@@ -472,6 +548,37 @@ fn lexicon_doc_blue_catbird_partridge_epoch() -> jacquard_lexicon::lexicon::Lexi
                         properties: {
                             #[allow(unused_mut)]
                             let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "compactedKeyTable",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
+                                    max_length: Some(524288usize),
+                                    ..Default::default()
+                                }),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "compactedKeyTableCid",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                    description: Some(
+                                        ::jacquard_common::CowStr::new_static(
+                                            "Optional CID reference for an out-of-line encrypted VaultKeyTable blob when larger than inline epoch bounds.",
+                                        ),
+                                    ),
+                                    max_length: Some(256usize),
+                                    ..Default::default()
+                                }),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "compactionCut",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Boolean(::jacquard_lexicon::lexicon::LexBoolean {
+                                    ..Default::default()
+                                }),
+                            );
                             map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                     "createdAt",
