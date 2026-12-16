@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/Petrel
-          ref: 4d1ab9a18fc4b439fbc239d87d188369f6345d32
+          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
           path: Petrel
           persist-credentials: false
       - name: Install Rust toolchain
