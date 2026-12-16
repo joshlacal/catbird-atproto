@@ -22,11 +22,10 @@ hkdf = "0.12"
 hmac = "0.12"
 http = "1"
 ipld-core = "0.4"
-k256 = { version = "0.13", features = ["ecdsa", "jwk"] }
+k256 = { version = "0.14", features = ["ecdsa"] }
 multibase = "0.9"
 multihash = "0.19.3"
-p256 = { version = "0.13", features = ["ecdsa", "jwk", "pem", "ecdh"] }
-rand = "0.8"
+p256 = { version = "0.14", features = ["ecdsa", "pem", "ecdh"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_ipld_dagcbor = "0.6"
@@ -40,4 +39,4 @@ web-time = "1"
 zeroize = { version = "1", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }

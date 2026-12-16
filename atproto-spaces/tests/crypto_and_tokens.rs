@@ -24,6 +24,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use http::{HeaderMap, HeaderValue};
 use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::FieldBytes;
+use p256::elliptic_curve::Generate;
 use p256::{NistP256, Scalar};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -96,7 +97,7 @@ fn rfc9180_hpke_export_only_p256_encapsulate_and_decapsulate_roundtrip_and_vecto
 #[test]
 fn structured_commit_and_record_macs_verify_canonicalize_and_reject_tampering() {
     let secret = [0x42u8; 32];
-    let eph = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let eph = P256SecretKey::generate();
     let key_share = encode_p256_did_key(&eph.public_key());
     let space = "at:space/did:web:mls.catbird.blue/blue.catbird.labyrinth.conversation/01980a11";
     let repo = "did:plc:alice00000000000000000000";
@@ -464,7 +465,7 @@ fn space_uri_authority_and_type_follow_atproto_did_and_nsid_syntax() {
 
 #[test]
 fn verify_credential_request_accepts_webcrypto_high_s_signature() {
-    let ephemeral_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let ephemeral_key = P256SecretKey::generate();
     let cnf_did_key = encode_p256_did_key(&ephemeral_key.public_key());
     let credential_jwt = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhdDovL2RpZDpwbGM6YWxpY2UvYmx1ZS5jYXRiaXJkLmxhYnlyaW50aC5tYWlsYm94L3NlbGYifQ.c2ln";
     let audience_did = "did:plc:alice00000000000000000000";
@@ -497,7 +498,7 @@ fn verify_credential_request_accepts_webcrypto_high_s_signature() {
     let mut s_arr = [0u8; 32];
     s_arr.copy_from_slice(&raw[32..]);
     let s_fb = FieldBytes::<NistP256>::from(s_arr);
-    let s_scalar = <Scalar as Reduce<p256::U256>>::reduce_bytes(&s_fb);
+    let s_scalar = Scalar::reduce(&s_fb);
     assert!(
         !bool::from(p256::elliptic_curve::scalar::IsHigh::is_high(&s_scalar)),
         "sign_credential_request must emit low-S signature"
@@ -532,7 +533,7 @@ fn verify_credential_request_accepts_webcrypto_high_s_signature() {
     verify_credential_request(&minimal_map, &cnf_did_key, now_sec)
         .expect("minimal RFC 9421 form verifies");
 
-    let other_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let other_key = P256SecretKey::generate();
     let other_did_key = encode_p256_did_key(&other_key.public_key());
     assert!(verify_credential_request(&high_s_map, &other_did_key, now_sec).is_err());
 
@@ -660,7 +661,7 @@ fn verify_space_token_retries_once_on_rotated_did_web_key() {
     pollster_block_on(async {
         let old_sk = SpaceSigningKey::random_p256();
         let new_sk = SpaceSigningKey::random_p256();
-        let ephemeral = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let ephemeral = P256SecretKey::generate();
         let cnf_kid = encode_p256_did_key(&ephemeral.public_key());
 
         let now_sec = 1_762_000_000u64;
@@ -712,7 +713,7 @@ fn delegated_space_credential_verifies_for_expected_issuer_and_fails_closed_for_
         let owner_did = "did:plc:alice00000000000000000000";
         let space_uri = format!("at:space/{owner_did}/blue.catbird.partridge.conversation/conv1-1");
         let host_sk = SpaceSigningKey::random_p256();
-        let ephemeral = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let ephemeral = P256SecretKey::generate();
         let cnf_kid = encode_p256_did_key(&ephemeral.public_key());
         let now_sec = 1_762_000_000u64;
 

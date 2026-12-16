@@ -9,6 +9,7 @@ use crate::kem::decode_p256_did_key;
 use crate::{is_valid_did, Result, SpaceUri, SpacesError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
+use p256::elliptic_curve::Generate;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -70,7 +71,7 @@ pub enum SpaceSigningKey {
 
 impl SpaceSigningKey {
     pub fn random_p256() -> Self {
-        let sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let sk = p256::SecretKey::generate();
         Self::from_p256_secret(&sk, ATPROTO_KEY_ID)
     }
 
@@ -112,12 +113,12 @@ impl SpaceSigningKey {
         match self {
             Self::P256 { signing_key, .. } => {
                 let sig: p256::ecdsa::Signature = signing_key.sign(signing_input);
-                let norm = sig.normalize_s().unwrap_or(sig);
+                let norm = sig.normalize_s();
                 norm.to_bytes().to_vec()
             }
             Self::K256 { signing_key, .. } => {
                 let sig: k256::ecdsa::Signature = signing_key.sign(signing_input);
-                let norm = sig.normalize_s().unwrap_or(sig);
+                let norm = sig.normalize_s();
                 norm.to_bytes().to_vec()
             }
         }
@@ -147,14 +148,14 @@ impl SpaceVerifyingKey {
                 let Ok(sig) = p256::ecdsa::Signature::from_slice(sig_bytes) else {
                     return false;
                 };
-                let norm = sig.normalize_s().unwrap_or(sig);
+                let norm = sig.normalize_s();
                 vk.verify(signing_input, &norm).is_ok()
             }
             Self::K256(vk) => {
                 let Ok(sig) = k256::ecdsa::Signature::from_slice(sig_bytes) else {
                     return false;
                 };
-                let norm = sig.normalize_s().unwrap_or(sig);
+                let norm = sig.normalize_s();
                 vk.verify(signing_input, &norm).is_ok()
             }
         }

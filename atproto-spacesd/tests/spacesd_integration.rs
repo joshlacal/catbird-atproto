@@ -16,6 +16,7 @@ use atproto_spacesd::{router, SpacesdServer, SpacesdState};
 use axum::http::HeaderMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use ed25519_dalek::{Signer as _, SigningKey};
+use p256::elliptic_curve::Generate;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,7 +60,7 @@ fn mint_owner_es256_bearer(sk: &SpaceSigningKey, iss: &str, aud: &str, lxm: &str
         SpaceSigningKey::P256 { signing_key, .. } => {
             use p256::ecdsa::signature::Signer as _;
             let sig: p256::ecdsa::Signature = signing_key.sign(signing_input.as_bytes());
-            sig.normalize_s().unwrap_or(sig).to_bytes().to_vec()
+            sig.normalize_s().to_bytes().to_vec()
         }
         _ => unreachable!(),
     };
@@ -223,7 +224,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     )
     .unwrap();
 
-    let bob_ephemeral = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let bob_ephemeral = P256SecretKey::generate();
     let bob_cnf_kid = encode_p256_did_key(&bob_ephemeral.public_key());
     let auth_resp = client
         .post(format!(
@@ -430,7 +431,7 @@ async fn spacesd_rejects_jti_replay_and_wrong_audience_or_space() {
         assert_eq!(resp.status(), 200);
     }
 
-    let bob_eph = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let bob_eph = P256SecretKey::generate();
     let bob_kid = encode_p256_did_key(&bob_eph.public_key());
     let now = now_secs();
 
@@ -618,7 +619,7 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
         .unwrap();
     assert_eq!(put.status(), 200);
 
-    let bob_eph = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let bob_eph = P256SecretKey::generate();
     let bob_kid = encode_p256_did_key(&bob_eph.public_key());
     let now = now_secs();
     let cap_1 = mint_space_read_cap_jwt(
@@ -941,7 +942,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
     assert_eq!(del_resp.status(), 200);
 
     // Owner delegation token works on authorizeSpaceSync too
-    let alice_eph = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let alice_eph = P256SecretKey::generate();
     let alice_kid = encode_p256_did_key(&alice_eph.public_key());
     let now = now_secs() as u64;
     let del_jwt = mint_space_token(
@@ -1106,7 +1107,7 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
     let server2 = SpacesdServer::start_ephemeral("did:web:persist.example", &db_path)
         .await
         .unwrap();
-    let bob_eph = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let bob_eph = P256SecretKey::generate();
     let bob_kid = encode_p256_did_key(&bob_eph.public_key());
     let now = now_secs();
     let cap_proof = mint_space_read_cap_jwt(

@@ -13,6 +13,7 @@ use atproto_spaces::sync_engine::{
 use atproto_spaces::tokens::{mint_space_token, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind};
 use atproto_spaces::SpacesError;
 use http::{HeaderMap, HeaderValue, Method};
+use p256::elliptic_curve::Generate;
 use petrel_api::generated::com::atproto::space::authorize_space_sync::{
     Input as AuthorizeSpaceSync, Notify,
 };
@@ -502,7 +503,7 @@ fn delegation_replay_and_confirm_registration_enforced_in_authorize_space_sync()
 
         let authority_sk = SpaceSigningKey::random_p256();
         let alice_sk = SpaceSigningKey::random_p256();
-        let alice_kem = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let alice_kem = P256SecretKey::generate();
 
         let did_resolver = StaticDidResolver::new();
         did_resolver.insert(DidDocument::with_keys(
@@ -542,7 +543,7 @@ fn delegation_replay_and_confirm_registration_enforced_in_authorize_space_sync()
             .mint_delegation_token(space_uri, authority_did)
             .await
             .unwrap();
-        let eph = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let eph = P256SecretKey::generate();
         let req = AuthorizeSpaceSync {
             space: SpaceRef::parse(space_uri).unwrap(),
             credential_key: encode_p256_did_key(&eph.public_key()),
@@ -583,8 +584,8 @@ fn nov12_cold_open_incremental_sync_notify_fanout_writer_removal_and_star_recove
         let authority_sk = SpaceSigningKey::random_p256();
         let alice_sk = SpaceSigningKey::random_p256();
         let bob_sk = SpaceSigningKey::random_p256();
-        let alice_kem = P256SecretKey::random(&mut rand::rngs::OsRng);
-        let bob_kem = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let alice_kem = P256SecretKey::generate();
+        let bob_kem = P256SecretKey::generate();
 
         let did_resolver = StaticDidResolver::new();
         did_resolver.insert(DidDocument::with_keys(
