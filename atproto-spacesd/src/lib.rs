@@ -22,6 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
+use p256::elliptic_curve::Generate;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::HashMap;
@@ -153,7 +154,7 @@ impl SpacesdState {
             ));
         }
         let signing_key = SpaceSigningKey::random_p256();
-        let kem_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let kem_key = P256SecretKey::generate();
         Self::with_keys(service_did, signing_key, kem_key, db_target)
     }
 

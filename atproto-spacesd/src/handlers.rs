@@ -88,7 +88,7 @@ fn encode_p256_verifying_multibase(
                 .to_string()
         }
         atproto_spaces::tokens::SpaceVerifyingKey::K256(vk) => {
-            let compressed = vk.to_encoded_point(true);
+            let compressed = vk.to_sec1_point(true);
             let mut raw = Vec::with_capacity(2 + 33);
             raw.extend_from_slice(&[0xe7, 0x01]);
             raw.extend_from_slice(compressed.as_bytes());

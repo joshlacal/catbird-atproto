@@ -88,7 +88,7 @@ fn sign_b64(key: &SigningKey, canonical_params: &str) -> String {
         "\"authorization\": {AUTHORIZATION}\n\"atproto-space-audience\": {AUDIENCE}\n\"@signature-params\": {COMPONENTS}{canonical_params}"
     );
     let sig: Signature = key.sign(base.as_bytes());
-    let sig = sig.normalize_s().unwrap_or(sig);
+    let sig = sig.normalize_s();
     BASE64_STANDARD.encode(sig.to_bytes())
 }
 

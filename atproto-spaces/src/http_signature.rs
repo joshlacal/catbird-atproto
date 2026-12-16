@@ -126,7 +126,7 @@ fn sign_with_params(
 
     let signing_key = SigningKey::from(ephemeral_key);
     let raw_sig: Signature = signing_key.sign(base.as_bytes());
-    let low_s_sig = raw_sig.normalize_s().unwrap_or(raw_sig);
+    let low_s_sig = raw_sig.normalize_s();
     let sig_b64 = BASE64_STANDARD.encode(low_s_sig.to_bytes());
 
     Ok(SpaceRequestHeaders {
@@ -374,7 +374,7 @@ pub fn verify_credential_request(
     let sig = Signature::from_slice(sig_bytes)
         .map_err(|e| SpacesError::BadSpaceSignature(format!("malformed ECDSA signature: {e}")))?;
     // Normalize high-S -> low-S before verification so WebCrypto high-S signatures pass cleanly!
-    let normalized = sig.normalize_s().unwrap_or(sig);
+    let normalized = sig.normalize_s();
     verifying_key
         .verify(base.as_bytes(), &normalized)
         .map_err(|_| {

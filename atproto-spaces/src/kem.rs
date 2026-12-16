@@ -6,8 +6,9 @@ use crate::{Result, SpacesError};
 use hkdf::Hkdf;
 use multibase::Base;
 use p256::ecdh::diffie_hellman;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::{EncodedPoint, PublicKey, SecretKey};
+use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use p256::elliptic_curve::Generate;
+use p256::{PublicKey, Sec1Point, SecretKey};
 use sha2::Sha256;
 
 /// Multicodec varint prefix for compressed P-256 public keys (`0x1200` -> `[0x80, 0x24]`).
@@ -33,7 +34,7 @@ pub struct KemEncapsulation {
 
 /// Encode a P-256 public key as a canonical `did:key:zDn...` (`base58btc([0x80, 0x24] || compressed_sec1)`).
 pub fn encode_p256_did_key(public_key: &PublicKey) -> String {
-    let compressed = public_key.to_encoded_point(true);
+    let compressed = public_key.to_sec1_point(true);
     let mut payload = Vec::with_capacity(2 + 33);
     payload.extend_from_slice(&P256_MULTICODEC_PREFIX);
     payload.extend_from_slice(compressed.as_bytes());
@@ -59,20 +60,20 @@ pub fn decode_p256_did_key(did_key: &str) -> Result<PublicKey> {
             "expected compressed P-256 multicodec prefix 0x80 0x24 (35 bytes)".to_string(),
         ));
     }
-    let point = EncodedPoint::from_bytes(&raw[2..])
+    let point = Sec1Point::from_bytes(&raw[2..])
         .map_err(|e| SpacesError::InvalidDidKey(format!("invalid SEC1 point: {e}")))?;
     if !point.is_compressed() {
         return Err(SpacesError::InvalidDidKey(
             "P-256 did:key point must be compressed".to_string(),
         ));
     }
-    Option::<PublicKey>::from(PublicKey::from_encoded_point(&point))
+    Option::<PublicKey>::from(PublicKey::from_sec1_point(&point))
         .ok_or_else(|| SpacesError::InvalidDidKey("point is not on P-256 curve".to_string()))
 }
 
 /// RFC 9180 HPKE Base-mode Export-only `SetupBaseS` + `Export("", 32)` using a fresh random P-256 keypair.
 pub fn encapsulate_p256(author_kem_did_key: &str) -> Result<KemEncapsulation> {
-    let sk_e = SecretKey::random(&mut rand::rngs::OsRng);
+    let sk_e = SecretKey::generate();
     encapsulate_p256_deterministic(author_kem_did_key, &sk_e)
 }
 
@@ -85,8 +86,8 @@ pub fn encapsulate_p256_deterministic(
     let pk_e = ephemeral_secret.public_key();
 
     let dh = diffie_hellman(ephemeral_secret.to_nonzero_scalar(), pk_r.as_affine());
-    let enc_uncompressed = pk_e.to_encoded_point(false);
-    let pk_rm_uncompressed = pk_r.to_encoded_point(false);
+    let enc_uncompressed = pk_e.to_sec1_point(false);
+    let pk_rm_uncompressed = pk_r.to_sec1_point(false);
 
     let mut kem_context = Vec::with_capacity(65 + 65);
     kem_context.extend_from_slice(enc_uncompressed.as_bytes());
@@ -107,8 +108,8 @@ pub fn decapsulate_p256(secret: &SecretKey, key_share_did_key: &str) -> Result<[
     let pk_r = secret.public_key();
 
     let dh = diffie_hellman(secret.to_nonzero_scalar(), pk_e.as_affine());
-    let enc_uncompressed = pk_e.to_encoded_point(false);
-    let pk_rm_uncompressed = pk_r.to_encoded_point(false);
+    let enc_uncompressed = pk_e.to_sec1_point(false);
+    let pk_rm_uncompressed = pk_r.to_sec1_point(false);
 
     let mut kem_context = Vec::with_capacity(65 + 65);
     kem_context.extend_from_slice(enc_uncompressed.as_bytes());

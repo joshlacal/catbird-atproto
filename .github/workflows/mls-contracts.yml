@@ -43,13 +43,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: joshlacal/catbird-mls
-          # Native main consumes this checkout's Spaces bridge via a path dependency.
-          ref: a73661ca873d4065c8788dbdbc59511a59032dc0
+          # This native revision consumes this checkout's Spaces bridge via a path dependency.
+          ref: b2b5d99293fac162dcd9f712c312ee9abc2e8595
           path: catbird-mls
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: joshlacal/PetrelCatbird
-          # Match the generated union used by the pinned native main.
+          # Match the generated union used by the pinned native revision.
           ref: 619743d72809d85a1a95cb99f984430582d9da20
           path: PetrelCatbird
           persist-credentials: false
@@ -87,6 +87,6 @@ jobs:
       - name: Test the standalone Spaces service
         working-directory: catbird-atproto
         run: cargo test --locked -p atproto-spacesd
-      - name: Compile native main against this SDK
+      - name: Compile the matching native client against this SDK
         working-directory: catbird-mls
         run: cargo check --lib

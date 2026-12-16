@@ -13,6 +13,7 @@ use crate::sync_engine::SpaceTransport;
 use crate::tokens::{verify_space_token, SpaceTokenKind};
 use crate::{Result, SpaceUri, SpacesError};
 use http::{HeaderMap, HeaderValue, Method};
+use p256::elliptic_curve::Generate;
 use petrel_api::generated::com::atproto::space::authorize_space_sync::{
     Input as AuthorizeSpaceSync, Notify, Output as AuthorizeSpaceSyncOutput,
 };
@@ -148,7 +149,7 @@ where
         let host_endpoint = authority_doc.space_host_endpoint()?.to_string();
 
         // Fresh ephemeral P-256 keypair per minted credential
-        let ephemeral_key = P256SecretKey::random(&mut rand::rngs::OsRng);
+        let ephemeral_key = P256SecretKey::generate();
         let cnf_did_key = encode_p256_did_key(&ephemeral_key.public_key());
         let delegation_jwt = self
             .delegation_minter

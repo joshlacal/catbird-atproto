@@ -8,6 +8,7 @@ use atproto_spaces::kem::{encode_p256_did_key, P256SecretKey};
 use atproto_spaces::signature_replay::{InMemorySignatureReplayCache, SignatureReplayStore};
 use atproto_spaces::tokens::{mint_space_token, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind};
 use atproto_spaces::SpacesError;
+use p256::elliptic_curve::Generate;
 use petrel_api::generated::com::atproto::space::authorize_space_sync::Input as AuthorizeSpaceSync;
 use petrel_core::SpaceRef;
 use std::rc::Rc;
@@ -90,7 +91,7 @@ async fn mint_credential(
         },
     )
     .unwrap();
-    let ephemeral = P256SecretKey::random(&mut rand::rngs::OsRng);
+    let ephemeral = P256SecretKey::generate();
     let out = host
         .handle_authorize_space_sync(
             AuthorizeSpaceSync {
