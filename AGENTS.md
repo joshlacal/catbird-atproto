@@ -4,33 +4,42 @@ Agent instructions for this repository (`CLAUDE.md` imports this file).
 
 ## Overview
 
-The root `catbird-atproto` crate provides Jacquard-compatible Lexicon models and hand-written adapters. Its generated types use [Jacquard](https://tangled.org/nonbinary.computer/jacquard) (`jacquard-lexicon` / `jacquard-common` / `jacquard-derive`, version 0.13.0), pinned to rev `7a695dd560c0da2df578f6088e3db1e6026e3825` of the fork [joshlacal/jacquard](https://github.com/joshlacal/jacquard) (upstream 3287244a plus `at:space/` URI support).
+This Cargo workspace (`Cargo.toml`) contains three crates, all enforcing `#![forbid(unsafe_code)]`:
 
-- Check out `Petrel/` beside this repository. Cargo resolves it for the `atproto-spaces` workspace member. See [Consumers](#consumers).
-- Generated AT Protocol namespaces live under `src/generated/`. Everything in there is machine-output — **do not hand-edit** (see [Codegen](#codegen-is-source-of-truth)).
+1. **`catbird-atproto`** (root crate): Jacquard-compatible Lexicon models (`src/generated/`) and hand-written `catbird::` adapters (`src/lib.rs`). Generated types target [Jacquard](https://tangled.org/nonbinary.computer/jacquard) (`jacquard-lexicon` / `jacquard-common` / `jacquard-derive` 0.13.0), pinned to rev `7a695dd560c0da2df578f6088e3db1e6026e3825` of [joshlacal/jacquard](https://github.com/joshlacal/jacquard) (upstream `3287244a` plus `at:space/` URI support).
+2. **`atproto-spaces`** (`atproto-spaces/`): Native and `wasm32-unknown-unknown` Proposal 0016 ATProto Spaces cryptography, `at:space/` URIs (`SpaceUri`, `SpaceBlobLocator`), tokens, RFC 9421 HTTP signatures, HPKE P-256 export MACs, BLAKE3 LtHash, STAR archives, `SpaceHost`, `SpaceSyncEngine`, and CB-45 Ed25519 capability grants (`catbird-space-read-cap+jwt`). Uses Petrel Rust (`petrel-core` + `petrel-api`) and has zero dependency on Jacquard or root `catbird-atproto`.
+3. **`atproto-spacesd`** (`atproto-spacesd/`): Standalone, content-blind `#atproto_spaces` sidecar daemon (`axum` 0.8 + `tokio` + bundled `rusqlite`) extracted in `#28` during the December 13, 2026 5-plane `mls-ds` decoupling (`CB-44`–`CB-48`) for accounts whose home PDS does not natively host ATProto Spaces. Uses `atproto-spaces` and `petrel-core` with zero MLS or Partridge protocol knowledge.
+
+- Check out `Petrel/` beside this repository so Cargo resolves `../../Petrel/rust/{petrel-core,petrel-api}` for `atproto-spaces` and `atproto-spacesd`.
+- Generated AT Protocol namespaces live under `src/generated/`. Everything in there is machine-output — **do not hand-edit** (see [Codegen Is Source of Truth](#codegen-is-source-of-truth)).
 
 ## Build & Test
 
 ```bash
 cd catbird-atproto
-cargo build
-cargo check          # fast iteration
-cargo test
+cargo build --workspace
+cargo check --workspace
+cargo test --locked --features streaming,namespace-atproto-space
+cargo test --locked -p atproto-spaces
+cargo test --locked -p atproto-spacesd
 
-# Feature flags
-cargo build --features streaming     # enables websocket + DAG-CBOR (serde_ipld_dagcbor)
+# Root crate feature flags
+cargo build --features streaming              # enables websocket + DAG-CBOR (serde_ipld_dagcbor)
 cargo build --features namespace-site-standard
-cargo build --no-default-features    # drops the blue_catbird namespace
+cargo build --no-default-features             # drops blue_catbird and atproto-space defaults
 
-# Lint/format
-cargo fmt --check && cargo clippy --all-targets --all-features
+# wasm32 check for atproto-spaces
+cargo check --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
+
+# Lint/format (all crates forbid unsafe_code)
+cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features
 ```
 
-Features (`Cargo.toml`):
-- `namespace-bluecatbird` (**default**) — exposes `blue_catbird` and `app_bsky`.
-- `namespace-site-standard` — gates the `site_standard` (`site.standard.*`) namespace and the `com_atproto` types it references.
-- `namespace-atproto-space` (**default**) — gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` (permissioned-data Spaces) modules. `Scripts/regenerate.py` adds this gate after generation. The October 29, 2026 alpha removed `com.atproto.simplespace`; its methods moved to `space` (create/update/get/delete) and `memberspace`/`managedspace` (members, checkUserAccess).
-- `streaming` — pulls in `jacquard-common/websocket` + `serde_ipld_dagcbor` for firehose/event-stream consumers.
+Root crate features (`Cargo.toml`):
+- `namespace-bluecatbird` (**default**) — exposes `blue_catbird` (`bskychat`, `chat`, `circle`, `intel`, `mlsDS`, `onboarding`, `partridge`, `push`) and `app_bsky`.
+- `namespace-atproto-space` (**default**) — gates `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace`, and `com.atproto.personalspace`. `Scripts/regenerate.py` injects this feature gate after generation.
+- `namespace-site-standard` — gates `site_standard` (`site.standard.*`) and the `com_atproto` types it references.
+- `streaming` — pulls in `jacquard-common/websocket` + `serde_ipld_dagcbor` for event-stream/DAG-CBOR consumers.
 
 ## Codegen Is Source of Truth
 
@@ -38,70 +47,77 @@ Features (`Cargo.toml`):
 
 ### Lexicon source
 
-The canonical Rust codegen reads the same split corpus as the Swift/Kotlin generator after the Petrel restructure:
+The canonical Rust codegen reads the same split corpus as `Petrel` and `PetrelCatbird`:
 
 1. **Petrel core/reference**: `Petrel/generator/lexicons/`
 2. **Catbird overlay**: `PetrelCatbird/lexicons/`
 
-`mls-codegen` stages those directories in order, so later overlay files shadow earlier core files with the same relative path. `mls-ds/lexicon/` is legacy input for scoped server-era regeneration and must not be used as the canonical catbird-atproto regeneration source.
+`mls-codegen` stages those directories in order, so overlay files shadow core files with the same relative path. `mls-ds/lexicon/` is legacy server-era input and must not be used as the canonical `catbird-atproto` regeneration source.
+
+Note on recent corpus transitions (December 14–15, 2026):
+- `blue.catbird.labyrinth.*` was retired and cut over to `blue.catbird.partridge.*` (`#29`), including `SpaceUri::MAILBOX_SPACE_TYPE` (`blue.catbird.partridge.mailbox`) and `SpaceUri::CONVERSATION_SPACE_TYPE` (`blue.catbird.partridge.conversation`) in `atproto-spaces`, and the legacy `tests/labyrinth_relay_contract.rs` test was retired with `blue.catbird.labyrinth.*`.
+- Chat reset lexicons gained optional `newSequencerDid` / `newSequencerTerm` fields (`#30`, P2-5a).
+- Workstream D-1 (`#31`) added Partridge epoch compaction cut fields and widened `ownerMessage` to version 6.
 
 ### Regenerate
 
-There is **one canonical regeneration command**: `Scripts/regenerate.py` in this repository, run with the `gen-lexicons` binary of `mls-codegen` (`mls-ds/codegen/`). Run it from this repository with `Petrel/`, `PetrelCatbird/` and `mls-ds/` checked out beside it; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default.
+There is **one canonical regeneration command**: `Scripts/regenerate.py` in this repository, run with the `gen-lexicons` binary of `mls-codegen` (`mls-ds/codegen/`). Run it with `Petrel/`, `PetrelCatbird/`, and `mls-ds/` checked out beside `catbird-atproto/`; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default.
 
-Use the generator revision and corpus recorded in [the provenance guide](CODEGEN_PROVENANCE.md#canonical-regeneration). `11abdd83d` gives fields that refer to a named bytes definition (`#artifactHash`, `#identifierBytes`) the same codec as inline bytes, so JSON accepts `$bytes` and DAG-CBOR writes byte strings. `ee9b1686` gives the schemaless `labyrinthRelay` output its raw-body codec. The script no longer patches either codec in, so an older generator produces wrong codecs; `check` reports the drift, and `tests/named_bytes_contract.rs` and `tests/labyrinth_relay_contract.rs` cover both.
+Use `gen-lexicons` built from current `mls-ds` (at or after `11abdd83d` for named-bytes `$bytes`/CBOR codecs, `ee9b1686` for schemaless raw-body outputs, and `4f980cb5` for disambiguated `PersonalspacePolicy`/`MemberspacePolicy`/`ManagedspacePolicy` union arms; see [CODEGEN_PROVENANCE.md](CODEGEN_PROVENANCE.md#canonical-regeneration)).
 
 ```bash
-# Checkpoint first — generators have destroyed uncommitted work.
+# Checkpoint first — generators overwrite src/generated/.
 cd catbird-atproto && jj new
 
 cargo build --locked --manifest-path ../mls-ds/Cargo.toml -p mls-codegen --bin gen-lexicons
 GEN=../mls-ds/target/debug/gen-lexicons   # or "$CARGO_TARGET_DIR/debug/gen-lexicons"
 python3 Scripts/regenerate.py generate --generator "$GEN"
-python3 Scripts/regenerate.py check --generator "$GEN"   # a second run must match byte for byte
+python3 Scripts/regenerate.py check --generator "$GEN"   # second run must match byte for byte
 ```
 
-The script runs the generator into a temporary directory and gates `com_atproto::{space, memberspace, managedspace, personalspace}` behind the `namespace-atproto-space` feature. It then runs `rustfmt --edition 2021` and formats plain-text contract labels, record-key placeholders and example URLs for rustdoc. This last step touches only `///` comments. `generate` replaces `src/generated/` and keeps the previous tree in the temporary directory; `check` compares every file with `src/generated/` and changes nothing. The script never rewrites generated declarations: fix generator bugs in `mls-ds/codegen`.
+From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh generate` and `./scripts/regenerate-atproto-types.sh check` build `gen-lexicons` and invoke `Scripts/regenerate.py`. Never run `mls-codegen` directly into `src/generated/`: doing so skips the `namespace-atproto-space` feature gate, `rustfmt --edition 2021`, and rustdoc comment formatting.
 
-From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh generate` and `./scripts/regenerate-atproto-types.sh check` build the binary and call the same Python wrapper. A bare `mls-codegen` invocation skips the namespace gate and formatting step. `CODEGEN_PROVENANCE.md` records the current generator revision, input corpus and output hashes; update it with every regeneration.
-
-After regenerating: `jj diff` to verify, then `cargo fmt --check`, `cargo test --locked --features streaming,namespace-atproto-space` and `cargo clippy --locked --all-targets --all-features`, then rebuild **every consumer** ([Consumers](#consumers)) and reconcile breakage. If output is wrong, `jj op undo` and fix the **lexicon or the generator** — never patch generated files. For the cross-language path (Swift/Kotlin too), use the `/regen-lexicons` skill, but take the Rust step from `Scripts/regenerate.py`.
+After regenerating: inspect `jj diff`, run `cargo fmt --all --check`, `cargo test --locked --features streaming,namespace-atproto-space`, `cargo test --locked -p atproto-spaces -p atproto-spacesd`, and `cargo clippy --workspace --all-targets --all-features`, then verify downstream consumers.
 
 ## Source Map
 
 ```
-src/
-  lib.rs                  Hand-written crate root: re-exports + the `catbird::` ergonomic shim
-                          (NSIDs, From<InputData> builders for mls_chat/bsky_chat). Editable.
-  generated/              ALL generated — DO NOT EDIT
-    builder_types.rs      Shared builder/helper types
-    blue_catbird/         blue.catbird.* — MLS chat (mlsChat), bskychat, app types  [DEFAULT]
-    com_atproto/          com.atproto.* — repo, sync, identity, server primitives
-    site_standard/        site.standard.* — document, publication, graph, and theme types
-    app_bsky/             app.bsky.* — Bluesky feed/actor/graph/notification types
-    chat_bsky/            chat.bsky.* — Bluesky DM/convo types (see Gotchas: wiring deferred)
-    tools_ozone/          tools.ozone.* — moderation
-    place_stream/         place.stream.*
-    com_germnetwork/      com.germnetwork.*
+catbird-atproto/
+  src/
+    lib.rs                  Hand-written root: #![forbid(unsafe_code)], feature-gated re-exports,
+                            and `catbird::{bsky_chat, mls_ds}` NSID/type shims. Editable.
+    push_registration.rs    Hand-written push registration helper. Editable.
+    generated/              ALL generated by Jacquard via Scripts/regenerate.py — DO NOT EDIT
+      builder_types.rs      Shared builder/helper types
+      blue_catbird/         bskychat, chat, circle, intel, mlsDS, onboarding, partridge, push [DEFAULT]
+      com_atproto/          repo, sync, identity, server + feature-gated space/memberspace/managedspace/personalspace
+      site_standard/        site.standard.* [feature = "namespace-site-standard"]
+      app_bsky/             Bluesky feed/actor/graph/notification types [DEFAULT]
+      chat_bsky/            Generated on disk; module declaration in src/lib.rs intentionally deferred
+      tools_ozone/          Generated on disk; unwired
+      place_stream/         Generated on disk; unwired
+      com_germnetwork/      Generated on disk; unwired
+  atproto-spaces/           Petrel-backed Proposal 0016 Spaces library (#![forbid(unsafe_code)])
+  atproto-spacesd/          Standalone #atproto_spaces sidecar daemon (#![forbid(unsafe_code)])
 ```
 
-Not every namespace dir on disk is wired into the compiled surface — the inline `generated` module in `src/lib.rs` is the source of truth for what's active. `chat_bsky` is generated but its crate-module declaration is intentionally deferred until a Rust consumer needs Bluesky chat types (see Gotchas). The `catbird::` module in `lib.rs` is the curated, hand-written ergonomics layer (NSID constants, typed `Input`/`Output` aliases, `InputData → Input` converters) and **is** safe to edit.
+Not every namespace directory under `src/generated/` is wired into the compiled surface — the inline `pub mod generated` block in `src/lib.rs` controls what compiles.
 
-## Consumers
+## Positioning & Consumers
 
-Check the consuming crate’s `Cargo.toml` to identify its type library. Catbird’s Petrel-based clients and services use `petrel-api` and `petrel-catbird`. A dependency on the separate `atproto-spaces` workspace member uses the Petrel-backed Spaces runtime. The contract workflow tests both the Jacquard type surface and that runtime, then checks `catbird-mls` against the Spaces member. [Contract workflow](.github/workflows/mls-contracts.yml)
-
-When a lexicon contract changes, the reconcile loop is: edit lexicon → `Scripts/regenerate.py generate` then `check` → rebuild `catbird-atproto` → rebuild each consumer and fix call sites.
+- **Petrel-first Rust stack**: Catbird's primary Rust crates (`catbird-mls`, `catbird-mls-web`, `catmos`, `catmos-cli`, `BIRDaemon`, `mls-ds`, `nest`) use `Petrel` Rust (`petrel-atproto`, `petrel-core`, `petrel-api`, `petrel-spaces`) + `PetrelCatbird` (`petrel-catbird`).
+- **`atproto-spaces` & `atproto-spacesd`**: Provide the Petrel-backed Spaces runtime, CB-45 `catbird-space-read-cap+jwt` capability grants, and standalone `#atproto_spaces` sidecar host without pulling in Jacquard (enforced by `cargo tree` check in `.github/workflows/mls-contracts.yml`).
+- **Root `catbird-atproto`**: Maintained for Jacquard 0.13 consumers and contract-surface regression tests (`tests/*.rs` and `PetrelCatbird/rust/parity`).
 
 ## Gotchas
 
-- **Jacquard struct evolution breaks downstream literal init.** Adding **any** field to a generated struct — even `Option<T>` — breaks every consumer that uses `Foo { ... }` struct-literal initialization, because Rust requires all fields. A lexicon change that "just adds an optional field" is a breaking change for consumers. Prefer constructing via the `catbird::` `InputData` builders / `From` impls in `lib.rs` rather than naming generated structs directly, and expect to touch consumer call sites after a regen. (Long-term fix is upstream `#[non_exhaustive]` / `#[derive(Default)]` on generated types.)
-- **`chat_bsky` is generated but not fully wired.** The `chat.bsky.*` types exist under `src/generated/chat_bsky/` but the module declaration is deferred. Wire it in (module decl + feature gate, mirroring `blue_catbird`) only when the first Rust consumer — BIRDaemon, nest chat-poll, a mod tool — actually needs it.
-- **PetrelCatbird is the Catbird-private overlay.** Update `PetrelCatbird/lexicons/` for `blue.catbird.*` and `place.stream.*`; update `Petrel/generator/lexicons/` for public ATProto/Bluesky lexicons. The Rust script consumes both, matching the Swift/Kotlin manifest.
-- **Always checkpoint before regenerating.** Generators have overwritten uncommitted work. Checkpoint your own changes in a clean or isolated jj workspace first, then inspect the generated diff with `jj diff`.
+- **`#![forbid(unsafe_code)]` is workspace-wide.** `src/lib.rs`, `atproto-spaces/src/lib.rs`, and `atproto-spacesd/src/{lib,main}.rs` all forbid `unsafe`. Do not introduce `unsafe` blocks or FFI wrappers here.
+- **Jacquard struct evolution breaks downstream literal init.** Adding even an `Option<T>` field to a Lexicon breaks `Foo { ... }` struct literals in Jacquard consumers. Prefer builder APIs or `catbird::` aliases when constructing Jacquard types.
+- **`chat_bsky` is generated on disk but not wired in `src/lib.rs`.** Wire it behind a feature flag only if a Jacquard consumer explicitly requires `chat.bsky.*`.
+- **Always checkpoint with `jj new` before regenerating**, and never run mutating `git` commands (`jj` is the sole VCS writer).
 
 ## Coding Style
 
-- `cargo fmt` + `cargo clippy` clean before committing (generated output is already `rustfmt`ed by `Scripts/regenerate.py`).
-- Standard Rust conventions. Edit hand-written adapters in `src/lib.rs` or `src/push_registration.rs` and Spaces sources in `atproto-spaces/src/`. Change generated types through the schema and generator.
-- Commit prefix: scope as `catbird-atproto:` (e.g. `catbird-atproto: wire chat_bsky namespace`). For lexicon-driven changes, the substantive edit belongs in the lexicon repo; the regenerated diff here is a follow-on.
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --all-features` clean before committing.
+- Edit hand-written code in `src/lib.rs`, `src/push_registration.rs`, `atproto-spaces/src/`, and `atproto-spacesd/src/`; change `src/generated/` strictly via Lexicon JSON + `Scripts/regenerate.py`.
+- Commit prefix: `catbird-atproto:`, `atproto-spaces:`, or `atproto-spacesd:` depending on the crate touched.
