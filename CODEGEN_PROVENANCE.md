@@ -30,7 +30,24 @@ cargo clippy --locked --all-targets --all-features
 
 `Scripts/regenerate.py` runs the generator into temporary staging. It then gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` modules in `com_atproto.rs` behind the `namespace-atproto-space` feature. The generator has no option to put a module behind a Cargo feature. The wrapper then formats the files with `rustfmt --edition 2021` and marks up schema labels, quoted placeholders and example URLs in `///` comments for rustdoc. `generate` then replaces `src/generated` and keeps the previous tree in the temporary directory. `check` compares every generated file, including unexpected stale files, with the committed tree and changes nothing.
 
-## Current generation (rustdoc rendering, 2026-12-11)
+## Current generation (recovery share verify reads, 2026-12-22)
+
+Petrel `75784f9d7a3b1219fb97143b9fca90e3ca1985f4` and PetrelCatbird
+`eaa758b614a20cd8ed9e375b6d3b98417f87e9e1` supply the core and overlay
+lexicons, with `gen-lexicons` built from mls-ds
+`68dce91e8aacf76437d47b4752adb5c15fc4d3d7`. Before the lexicon change, `check`
+with these Petrel and mls-ds revisions differed from the committed tree only in
+`blue_catbird/partridge/list_recovery_shares.rs`. Later Petrel revisions add
+unrelated `app.bsky` differences, so they are left for a lexicon sync. Adding
+`verifyCount` and `lastVerifiedAt` to `listRecoveryShares#shareView` changed
+only that file. `check` compared all 706 files.
+
+| Output | SHA-256 |
+| --- | --- |
+| `Scripts/regenerate.py` | `e0e77dff51dd7b4f7e4de64469583b830fa67d95e9ac3ff37397023baa1df288` |
+| Generated tree | `e489c066e2e7b5957db76ba96bc9592a684424b64125f24b767af749f48939b5` |
+
+## Previous generation (rustdoc rendering, 2026-12-11)
 
 Using the generator revision and the two schema revisions recorded below, the unmodified wrapper reproduced all 743 files from December 5. The updated wrapper renders invariant labels such as `[I13]` and quoted record-key or signing-input formats as code. It also makes the sample publication URL clickable.
 

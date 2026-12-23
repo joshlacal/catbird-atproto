@@ -107,15 +107,21 @@ pub struct ShareView<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     /// Chat device that stored the share.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub created_by_device_id: core::option::Option<S>,
-    /// Successful share reads other than the creator's first verify read within ten minutes of put; later purpose-verify reads are counted as fetches.
+    /// Successful share reads counted as fetches. A server that returns verifyCount counts only restores here and counts every purpose-verify read in verifyCount. A server that omits verifyCount also counts purpose-verify reads here, except the creator's first verify read within ten minutes of put.
     pub fetch_count: i64,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub last_fetched_at: core::option::Option<jacquard_common::types::string::Datetime>,
+    /// Time of the latest purpose-verify read, absent before the first one. A server that does not track verify reads separately omits this field.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub last_verified_at: core::option::Option<jacquard_common::types::string::Datetime>,
     /// Which recovery method the share belongs to: a typed recovery code, or a recovery code wrapped by a passkey.
     pub mechanism: ShareViewMechanism<S>,
     /// Recovery bundle (virtual device) id: the 16-byte vid derived from the recovery code, equal to the bundle's record key in hex.
     #[serde(with = "jacquard_common::serde_bytes_helper")]
     pub vdevice_id: jacquard_common::deps::bytes::Bytes,
+    /// Successful purpose-verify reads, including the creator's first. These are not counted in fetchCount. A server that does not track verify reads separately omits this field.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub verify_count: core::option::Option<i64>,
     #[serde(
         flatten,
         default,
@@ -290,6 +296,24 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Sha
                     path: jacquard_lexicon::validation::ValidationPath::from_field("mechanism"),
                     max: 32usize,
                     actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        if let Some(ref value) = self.verify_count {
+            if *value > 9007199254740991i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Maximum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("verify_count"),
+                    max: 9007199254740991i64,
+                    actual: *value,
+                });
+            }
+        }
+        if let Some(ref value) = self.verify_count {
+            if *value < 0i64 {
+                return Err(jacquard_lexicon::validation::ConstraintError::Minimum {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("verify_count"),
+                    min: 0i64,
+                    actual: *value,
                 });
             }
         }
@@ -516,8 +540,10 @@ pub struct ShareViewBuilder<
         core::option::Option<S>,
         core::option::Option<i64>,
         core::option::Option<jacquard_common::types::string::Datetime>,
+        core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<ShareViewMechanism<S>>,
         core::option::Option<jacquard_common::deps::bytes::Bytes>,
+        core::option::Option<i64>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -541,7 +567,7 @@ impl ShareViewBuilder<share_view_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         ShareViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -552,7 +578,7 @@ impl<S: jacquard_common::BosStr> ShareViewBuilder<share_view_state::Empty, S> {
     pub fn builder() -> Self {
         ShareViewBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -628,6 +654,25 @@ impl<St: share_view_state::State, S: jacquard_common::BosStr> ShareViewBuilder<S
     }
 }
 
+impl<St: share_view_state::State, S: jacquard_common::BosStr> ShareViewBuilder<St, S> {
+    /// Set the `lastVerifiedAt` field (optional)
+    pub fn last_verified_at(
+        mut self,
+        value: impl Into<Option<jacquard_common::types::string::Datetime>>,
+    ) -> Self {
+        self._fields.4 = value.into();
+        self
+    }
+    /// Set the `lastVerifiedAt` field to an Option value (optional)
+    pub fn maybe_last_verified_at(
+        mut self,
+        value: Option<jacquard_common::types::string::Datetime>,
+    ) -> Self {
+        self._fields.4 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> ShareViewBuilder<St, S>
 where
     St: share_view_state::State,
@@ -638,7 +683,7 @@ where
         mut self,
         value: impl Into<ShareViewMechanism<S>>,
     ) -> ShareViewBuilder<share_view_state::SetMechanism<St>, S> {
-        self._fields.4 = ::core::option::Option::Some(value.into());
+        self._fields.5 = ::core::option::Option::Some(value.into());
         ShareViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -657,12 +702,25 @@ where
         mut self,
         value: impl Into<jacquard_common::deps::bytes::Bytes>,
     ) -> ShareViewBuilder<share_view_state::SetVdeviceId<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         ShareViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: share_view_state::State, S: jacquard_common::BosStr> ShareViewBuilder<St, S> {
+    /// Set the `verifyCount` field (optional)
+    pub fn verify_count(mut self, value: impl Into<Option<i64>>) -> Self {
+        self._fields.7 = value.into();
+        self
+    }
+    /// Set the `verifyCount` field to an Option value (optional)
+    pub fn maybe_verify_count(mut self, value: Option<i64>) -> Self {
+        self._fields.7 = value;
+        self
     }
 }
 
@@ -681,8 +739,10 @@ where
             created_by_device_id: self._fields.1,
             fetch_count: self._fields.2.unwrap(),
             last_fetched_at: self._fields.3,
-            mechanism: self._fields.4.unwrap(),
-            vdevice_id: self._fields.5.unwrap(),
+            last_verified_at: self._fields.4,
+            mechanism: self._fields.5.unwrap(),
+            vdevice_id: self._fields.6.unwrap(),
+            verify_count: self._fields.7,
             extra_data: Default::default(),
         }
     }
@@ -699,8 +759,10 @@ where
             created_by_device_id: self._fields.1,
             fetch_count: self._fields.2.unwrap(),
             last_fetched_at: self._fields.3,
-            mechanism: self._fields.4.unwrap(),
-            vdevice_id: self._fields.5.unwrap(),
+            last_verified_at: self._fields.4,
+            mechanism: self._fields.5.unwrap(),
+            vdevice_id: self._fields.6.unwrap(),
+            verify_count: self._fields.7,
             extra_data: Some(extra_data),
         }
     }
@@ -819,6 +881,22 @@ fn lexicon_doc_blue_catbird_partridge_listRecoveryShares(
                         );
                         map.insert(
                             ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "lastVerifiedAt",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Time of the latest purpose-verify read, absent before the first one. A server that does not track verify reads separately omits this field.",
+                                    ),
+                                ),
+                                format: Some(
+                                    ::jacquard_lexicon::lexicon::LexStringFormat::Datetime,
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
                                 "mechanism",
                             ),
                             ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
@@ -838,6 +916,16 @@ fn lexicon_doc_blue_catbird_partridge_listRecoveryShares(
                             ::jacquard_lexicon::lexicon::LexObjectProperty::Bytes(::jacquard_lexicon::lexicon::LexBytes {
                                 max_length: Some(16usize),
                                 min_length: Some(16usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "verifyCount",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Integer(::jacquard_lexicon::lexicon::LexInteger {
+                                minimum: Some(0i64),
+                                maximum: Some(9007199254740991i64),
                                 ..Default::default()
                             }),
                         );
