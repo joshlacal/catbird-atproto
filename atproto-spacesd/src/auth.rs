@@ -572,7 +572,7 @@ fn resolution_url(
 /// Authenticate a read request (`getRecord`, `listRecords`, `listWriters`, `getSpace`) using
 /// RFC 9421 PoP + `atproto-space-credential+jwt` verified against `state.service_did` via
 /// `atproto_spaces::tokens::verify_delegated_space_credential`.
-pub(crate) fn authenticate_read_credential(
+pub(crate) async fn authenticate_read_credential(
     state: &SpacesdState,
     headers: &HeaderMap,
     expected_space_uri: &str,
@@ -640,7 +640,9 @@ pub(crate) fn authenticate_read_credential(
     )
     .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
 
-    state.ensure_credential_not_revoked(&claims.jti, expected_space_uri, now_secs)?;
+    state
+        .ensure_credential_not_revoked(&claims.jti, expected_space_uri, now_secs)
+        .await?;
 
     Ok(claims)
 }

@@ -23,11 +23,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use p256::elliptic_curve::Generate;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -129,7 +129,7 @@ pub struct SpacesdState {
     pub service_did: String,
     pub signing_key: SpaceSigningKey,
     pub kem_key: P256SecretKey,
-    pub(crate) db: Mutex<Connection>,
+    pub(crate) db: db::DbPool,
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) self_key_resolver: StaticDidResolver,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<OwnerVerifyingKey>>>,
@@ -172,7 +172,7 @@ impl SpacesdState {
             ));
         }
         let target = db_target.into();
-        let conn = db::init_connection(&target)?;
+        let db = db::DbPool::open(&target)?;
         let default_endpoint = derive_default_endpoint(&service_did);
 
         let self_key_resolver = StaticDidResolver::new();
@@ -187,7 +187,7 @@ impl SpacesdState {
             service_did,
             signing_key,
             kem_key,
-            db: Mutex::new(conn),
+            db,
             endpoint_url: RwLock::new(default_endpoint),
             self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
@@ -273,7 +273,7 @@ impl SpacesdState {
         guard.insert(cred_jti, (space_uri, cap_pubkey_hex, exp));
     }
 
-    pub(crate) fn ensure_credential_not_revoked(
+    pub(crate) async fn ensure_credential_not_revoked(
         &self,
         cred_jti: &str,
         space_uri: &str,
@@ -295,14 +295,19 @@ impl SpacesdState {
                 "credential is expired or unbound",
             ));
         }
-        let db = self.db.lock().expect("spacesd db mutex poisoned");
-        let revoked: Option<i64> = db
-            .query_row(
-                "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
-                params![space_uri, cap_pubkey_hex],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let space_uri_owned = space_uri.to_string();
+        let revoked: Option<i64> = self
+            .db
+            .read(move |db| {
+                db.query_row(
+                    "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
+                    params![space_uri_owned, cap_pubkey_hex],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(SpacesdError::from)
+            })
+            .await?;
         if revoked != Some(0) {
             return Err(SpacesdError::unauthorized(
                 "CredentialRevoked",
@@ -461,4 +466,211 @@ pub(crate) fn now_unix_u64() -> u64 {
 
 pub(crate) fn now_unix_i64() -> i64 {
     now_unix_u64() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atproto_spaces::http_signature::sign_credential_request_minimal;
+    use atproto_spaces::kem::encode_p256_did_key;
+    use atproto_spaces::tokens::{mint_delegated_space_credential, SpaceTokenClaims};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use std::time::Duration;
+
+    fn mint_owner_ed25519_bearer(sk: &SigningKey, iss: &str, aud: &str, lxm: &str) -> String {
+        let now = now_unix_i64();
+        let hdr = BASE64URL.encode(
+            serde_json::to_vec(&json!({
+                "alg": "EdDSA",
+                "typ": "at+jwt",
+            }))
+            .unwrap(),
+        );
+        let claims = BASE64URL.encode(
+            serde_json::to_vec(&json!({
+                "iss": iss,
+                "aud": aud,
+                "lxm": lxm,
+                "iat": now,
+                "exp": now + 60,
+                "jti": uuid::Uuid::new_v4().to_string(),
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{hdr}.{claims}");
+        let sig = sk.sign(signing_input.as_bytes()).to_bytes();
+        format!("{signing_input}.{}", BASE64URL.encode(sig))
+    }
+
+    #[tokio::test]
+    async fn file_pool_sets_wal_busy_timeout_and_query_only_and_memory_falls_back() {
+        let mem = SpacesdState::new("did:web:mem.example", ":memory:").unwrap();
+        assert_eq!(mem.db.reader_count(), 0);
+        let mem_timeout: i64 = mem
+            .db
+            .read(|c| {
+                c.pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                    .map_err(SpacesdError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(mem_timeout, 5000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("spacesd.db");
+        let file = SpacesdState::new("did:web:file.example", &db_path).unwrap();
+        assert!(file.db.reader_count() >= 4);
+
+        {
+            let writer = file.db.writer_lock();
+            let mode: String = writer
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            let timeout: i64 = writer
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            assert_eq!(timeout, 5000);
+        }
+
+        let (reader_mode, reader_timeout, query_only, write_err) = file
+            .db
+            .read(|c| {
+                let mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+                let timeout: i64 = c.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+                let qo: i64 = c.pragma_query_value(None, "query_only", |r| r.get(0))?;
+                let err = c
+                    .execute(
+                        "INSERT INTO space_used_jtis (jti, expires_at) VALUES ('ro-test', 1)",
+                        [],
+                    )
+                    .is_err();
+                Ok((mode, timeout, qo, err))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reader_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(reader_timeout, 5000);
+        assert_eq!(query_only, 1);
+        assert!(write_err, "reader connection must reject writes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_reads_complete_while_write_transaction_is_held_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("spacesd_parallel.db");
+        let server = SpacesdServer::start_ephemeral("", &db_path).await.unwrap();
+
+        let owner_did = "did:plc:alice00000000000000000000";
+        let owner_sk = SigningKey::from_bytes(&[0x33; 32]);
+        server
+            .state()
+            .register_owner_ed25519_key(owner_did, owner_sk.verifying_key());
+
+        let space_uri = format!("at:space/{owner_did}/blue.catbird.partridge.mailbox/main");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_string();
+
+        // Seed records via HTTP putRecord.
+        for i in 0..4 {
+            let bearer = mint_owner_ed25519_bearer(
+                &owner_sk,
+                owner_did,
+                server.service_did(),
+                "com.atproto.space.putRecord",
+            );
+            let res = client
+                .post(format!("{base}/xrpc/com.atproto.space.putRecord"))
+                .header("authorization", format!("Bearer {bearer}"))
+                .json(&json!({
+                    "space": space_uri,
+                    "repo": owner_did,
+                    "collection": "blue.catbird.partridge.item",
+                    "rkey": format!("rec-{i}"),
+                    "record": { "$type": "blue.catbird.partridge.item", "seq": i },
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        // Mint a delegated read credential for the Space.
+        let cred_key = P256SecretKey::generate();
+        let cred_did_key = encode_p256_did_key(&cred_key.public_key());
+        let now = now_unix_u64();
+        let cred_jwt = mint_delegated_space_credential(
+            &server.state().signing_key,
+            &SpaceTokenClaims {
+                iss: server.service_did().to_string(),
+                sub: space_uri.clone(),
+                aud: None,
+                iat: now,
+                exp: now + 300,
+                jti: uuid::Uuid::new_v4().to_string(),
+                cnf_kid: Some(cred_did_key),
+            },
+            server.service_did(),
+        )
+        .unwrap();
+
+        // Hold the SQLite writer connection inside an active BEGIN IMMEDIATE transaction
+        // on a dedicated thread so no MutexGuard is held across an await point.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_writer = Arc::clone(server.state());
+        let writer_thread = std::thread::spawn(move || {
+            let writer_guard = state_for_writer.db.writer_lock();
+            writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            writer_guard.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        // Concurrently fire multiple reads (listWriters, listRecords, getRecord, getSpace)
+        // and verify ALL finish within 5 seconds while the writer lock is still held!
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let client = client.clone();
+            let base = base.clone();
+            let space_uri = space_uri.clone();
+            let service_did = server.service_did().to_string();
+            let cred_jwt = cred_jwt.clone();
+            let cred_key = cred_key.clone();
+            handles.push(tokio::spawn(async move {
+                let path = match idx % 4 {
+                    0 => format!("/xrpc/com.atproto.space.listWriters?space={space_uri}"),
+                    1 => format!("/xrpc/com.atproto.space.listRecords?space={space_uri}"),
+                    2 => format!(
+                        "/xrpc/com.atproto.space.getRecord?space={space_uri}&repo={owner_did}&collection=blue.catbird.partridge.item&rkey=rec-0"
+                    ),
+                    _ => format!("/xrpc/com.atproto.space.getSpace?space={space_uri}"),
+                };
+                let hdrs = sign_credential_request_minimal(&cred_key, &cred_jwt, &service_did)
+                    .unwrap()
+                    .to_header_map()
+                    .unwrap();
+                let mut req = client.get(format!("{base}{path}"));
+                for (k, v) in hdrs.iter() {
+                    req = req.header(k.as_str(), v.as_bytes());
+                }
+                let resp = req.send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "read {idx} failed");
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await
+        .expect("WAL reads must not block behind an active write transaction");
+
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+        server.shutdown().await;
+    }
 }

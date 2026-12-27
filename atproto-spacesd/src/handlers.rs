@@ -159,16 +159,24 @@ async fn register_capability_inner(
     }
     let cap_pubkey_hex = parse_cap_pubkey_hex(&input.cap_pubkey_hex)?;
 
-    let db = state.db.lock().expect("spacesd db mutex poisoned");
-    db.execute(
-        "INSERT INTO space_capabilities (space_uri, owner_did, cap_pubkey_hex, revoked, created_at)
-         VALUES (?1, ?2, ?3, 0, ?4)
-         ON CONFLICT (space_uri, cap_pubkey_hex) DO UPDATE SET
-             owner_did = excluded.owner_did,
-             revoked = 0,
-             created_at = excluded.created_at",
-        params![space.as_str(), owner_did, cap_pubkey_hex, now_i64],
-    )?;
+    let space_str = space.as_str().to_string();
+    let owner_did_db = owner_did.clone();
+    let cap_pubkey_hex_db = cap_pubkey_hex.clone();
+    state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO space_capabilities (space_uri, owner_did, cap_pubkey_hex, revoked, created_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT (space_uri, cap_pubkey_hex) DO UPDATE SET
+                     owner_did = excluded.owner_did,
+                     revoked = 0,
+                     created_at = excluded.created_at",
+                params![space_str, owner_did_db, cap_pubkey_hex_db, now_i64],
+            )?;
+            Ok(())
+        })
+        .await?;
 
     Ok((
         StatusCode::OK,
@@ -219,13 +227,20 @@ async fn revoke_capability_inner(
     }
     let cap_pubkey_hex = parse_cap_pubkey_hex(&input.cap_pubkey_hex)?;
 
-    let db = state.db.lock().expect("spacesd db mutex poisoned");
-    let updated = db.execute(
-        "UPDATE space_capabilities
-            SET revoked = 1
-          WHERE space_uri = ?1 AND owner_did = ?2 AND cap_pubkey_hex = ?3",
-        params![space.as_str(), owner_did, cap_pubkey_hex],
-    )?;
+    let space_str = space.as_str().to_string();
+    let cap_pubkey_hex_db = cap_pubkey_hex.clone();
+    let updated = state
+        .db
+        .write(move |db| {
+            let n = db.execute(
+                "UPDATE space_capabilities
+                    SET revoked = 1
+                  WHERE space_uri = ?1 AND owner_did = ?2 AND cap_pubkey_hex = ?3",
+                params![space_str, owner_did, cap_pubkey_hex_db],
+            )?;
+            Ok(n)
+        })
+        .await?;
     if updated == 0 {
         return Err(SpacesdError::not_found(
             "CapabilityNotFound",
@@ -283,20 +298,24 @@ async fn authorize_space_sync_inner(
     let space_uri = space.as_str();
 
     let cap_binding: Option<String> = if let Some(cap_jwt) = input.capability_proof.as_deref() {
-        let caps: Vec<(String, i64)> = {
-            let db = state.db.lock().expect("spacesd db mutex poisoned");
-            let mut stmt = db.prepare(
-                "SELECT cap_pubkey_hex, revoked
-                   FROM space_capabilities
-                  WHERE space_uri = ?1",
-            )?;
-            let rows = stmt.query_map(params![space_uri], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        };
+        let space_uri_db = space_uri.to_string();
+        let caps: Vec<(String, i64)> = state
+            .db
+            .read(move |db| {
+                let mut stmt = db.prepare(
+                    "SELECT cap_pubkey_hex, revoked
+                       FROM space_capabilities
+                      WHERE space_uri = ?1",
+                )?;
+                let rows =
+                    stmt.query_map(params![space_uri_db], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .await?;
         if caps.is_empty() {
             return Err(SpacesdError::forbidden(
                 "AccountNotAuthorized",
@@ -355,41 +374,50 @@ async fn authorize_space_sync_inner(
             ));
         }
 
-        let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_revoked: Option<i64> = tx
-            .query_row(
-                "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
-                params![space_uri, pk_hex],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if current_revoked != Some(0) {
-            return Err(SpacesdError::forbidden(
-                "AccountNotAuthorized",
-                "capability key has been revoked",
-            ));
-        }
-        tx.execute(
-            "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
-            params![now_i64],
-        )?;
-        match tx.execute(
-            "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
-            params![claims.jti, claims.exp],
-        ) {
-            Ok(_) => {}
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if err.code == ErrorCode::ConstraintViolation =>
-            {
-                return Err(SpacesdError::unauthorized(
-                    "InvalidDelegationToken",
-                    "replayed capability jti",
-                ));
-            }
-            Err(e) => return Err(e.into()),
-        }
-        tx.commit()?;
+        let space_uri_db = space_uri.to_string();
+        let pk_hex_db = pk_hex.clone();
+        let claims_jti = claims.jti;
+        let claims_exp = claims.exp;
+        state
+            .db
+            .write(move |db| {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let current_revoked: Option<i64> = tx
+                    .query_row(
+                        "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
+                        params![space_uri_db, pk_hex_db],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if current_revoked != Some(0) {
+                    return Err(SpacesdError::forbidden(
+                        "AccountNotAuthorized",
+                        "capability key has been revoked",
+                    ));
+                }
+                tx.execute(
+                    "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
+                    params![now_i64],
+                )?;
+                match tx.execute(
+                    "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
+                    params![claims_jti, claims_exp],
+                ) {
+                    Ok(_) => {}
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == ErrorCode::ConstraintViolation =>
+                    {
+                        return Err(SpacesdError::unauthorized(
+                            "InvalidDelegationToken",
+                            "replayed capability jti",
+                        ));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
         Some(pk_hex)
     } else {
         let proof = verify_owner_auth_or_delegation(
@@ -408,28 +436,34 @@ async fn authorize_space_sync_inner(
             ));
         }
         if let Some(jti) = proof.jti {
-            let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
-                params![now_i64],
-            )?;
-            match tx.execute(
-                "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
-                params![jti, proof.exp],
-            ) {
-                Ok(_) => {}
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.code == ErrorCode::ConstraintViolation =>
-                {
-                    return Err(SpacesdError::unauthorized(
-                        "InvalidDelegationToken",
-                        "replayed delegation jti",
-                    ));
-                }
-                Err(e) => return Err(e.into()),
-            }
-            tx.commit()?;
+            let proof_exp = proof.exp;
+            state
+                .db
+                .write(move |db| {
+                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
+                        params![now_i64],
+                    )?;
+                    match tx.execute(
+                        "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
+                        params![jti, proof_exp],
+                    ) {
+                        Ok(_) => {}
+                        Err(rusqlite::Error::SqliteFailure(err, _))
+                            if err.code == ErrorCode::ConstraintViolation =>
+                        {
+                            return Err(SpacesdError::unauthorized(
+                                "InvalidDelegationToken",
+                                "replayed delegation jti",
+                            ));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
         }
         None
     };
@@ -458,14 +492,18 @@ async fn authorize_space_sync_inner(
         );
     }
 
-    let latest_rev: Option<String> = {
-        let db = state.db.lock().expect("spacesd db mutex poisoned");
-        db.query_row(
-            "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1",
-            params![space_uri],
-            |row| row.get(0),
-        )?
-    };
+    let space_uri_db = space_uri.to_string();
+    let latest_rev: Option<String> = state
+        .db
+        .read(move |db| {
+            db.query_row(
+                "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1",
+                params![space_uri_db],
+                |row| row.get(0),
+            )
+            .map_err(SpacesdError::from)
+        })
+        .await?;
 
     let mut out = json!({ "credential": cred_jwt });
     if let Some(space_rev) = latest_rev {
@@ -569,34 +607,43 @@ async fn put_record_inner(
         .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
     let (record_json, cid) = validate_and_cid_record(&input.record)?;
 
-    let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let prev_rev: Option<String> = tx.query_row(
-        "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1 AND writer_did = ?2",
-        params![space.as_str(), owner_did],
-        |row| row.get(0),
-    )?;
-    let rev = resolve_next_rev(now_u64, prev_rev.as_deref(), input.rev.as_deref())?;
+    let space_str = space.as_str().to_string();
+    let collection = input.collection;
+    let rkey = input.rkey;
+    let explicit_rev = input.rev;
+    let rev = state
+        .db
+        .write(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let prev_rev: Option<String> = tx.query_row(
+                "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1 AND writer_did = ?2",
+                params![space_str, owner_did],
+                |row| row.get(0),
+            )?;
+            let rev = resolve_next_rev(now_u64, prev_rev.as_deref(), explicit_rev.as_deref())?;
 
-    tx.execute(
-        "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
-         ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
-             record_json = excluded.record_json,
-             rev = excluded.rev,
-             deleted = 0,
-             updated_at = excluded.updated_at",
-        params![
-            space.as_str(),
-            owner_did,
-            input.collection,
-            input.rkey,
-            record_json,
-            rev,
-            now_i64
-        ],
-    )?;
-    tx.commit()?;
+            tx.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+                 ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
+                     record_json = excluded.record_json,
+                     rev = excluded.rev,
+                     deleted = 0,
+                     updated_at = excluded.updated_at",
+                params![
+                    space_str,
+                    owner_did,
+                    collection,
+                    rkey,
+                    record_json,
+                    rev,
+                    now_i64
+                ],
+            )?;
+            tx.commit()?;
+            Ok(rev)
+        })
+        .await?;
 
     Ok((
         StatusCode::OK,
@@ -659,33 +706,35 @@ async fn delete_record_inner(
         ));
     }
 
-    let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let prev_rev: Option<String> = tx.query_row(
-        "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1 AND writer_did = ?2",
-        params![space.as_str(), owner_did],
-        |row| row.get(0),
-    )?;
-    let rev = resolve_next_rev(now_u64, prev_rev.as_deref(), input.rev.as_deref())?;
+    let space_str = space.as_str().to_string();
+    let collection = input.collection;
+    let rkey = input.rkey;
+    let explicit_rev = input.rev;
+    state
+        .db
+        .write(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let prev_rev: Option<String> = tx.query_row(
+                "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1 AND writer_did = ?2",
+                params![space_str, owner_did],
+                |row| row.get(0),
+            )?;
+            let rev = resolve_next_rev(now_u64, prev_rev.as_deref(), explicit_rev.as_deref())?;
 
-    tx.execute(
-        "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
-         VALUES (?1, ?2, ?3, ?4, '{}', ?5, 1, ?6)
-         ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
-             record_json = '{}',
-             rev = excluded.rev,
-             deleted = 1,
-             updated_at = excluded.updated_at",
-        params![
-            space.as_str(),
-            owner_did,
-            input.collection,
-            input.rkey,
-            rev,
-            now_i64
-        ],
-    )?;
-    tx.commit()?;
+            tx.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '{}', ?5, 1, ?6)
+                 ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
+                     record_json = '{}',
+                     rev = excluded.rev,
+                     deleted = 1,
+                     updated_at = excluded.updated_at",
+                params![space_str, owner_did, collection, rkey, rev, now_i64],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
 
     Ok((StatusCode::OK, Json(json!({}))).into_response())
 }
@@ -738,13 +787,13 @@ pub(crate) async fn get_record(
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
-    match get_record_inner(&state, &headers, &params) {
+    match get_record_inner(&state, &headers, &params).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
     }
 }
 
-fn get_record_inner(
+async fn get_record_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     params: &BTreeMap<String, String>,
@@ -770,20 +819,27 @@ fn get_record_inner(
     }
 
     let now_u64 = now_unix_u64();
-    authenticate_read_credential(state, headers, space.as_str(), now_u64)?;
+    authenticate_read_credential(state, headers, space.as_str(), now_u64).await?;
     let requested_mac = negotiate_mac(state, headers, MacProfile::Record)?;
 
-    let row: Option<(String, String)> = {
-        let db = state.db.lock().expect("spacesd db mutex poisoned");
-        db.query_row(
-            "SELECT record_json, rev
-               FROM space_records
-              WHERE space_uri = ?1 AND writer_did = ?2 AND collection = ?3 AND rkey = ?4 AND deleted = 0",
-            params![space.as_str(), repo, collection, rkey],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-    };
+    let space_str = space.as_str().to_string();
+    let repo_db = repo.clone();
+    let collection_db = collection.clone();
+    let rkey_db = rkey.clone();
+    let row: Option<(String, String)> = state
+        .db
+        .read(move |db| {
+            db.query_row(
+                "SELECT record_json, rev
+                   FROM space_records
+                  WHERE space_uri = ?1 AND writer_did = ?2 AND collection = ?3 AND rkey = ?4 AND deleted = 0",
+                params![space_str, repo_db, collection_db, rkey_db],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(SpacesdError::from)
+        })
+        .await?;
 
     let Some((record_json, rev)) = row else {
         return Err(SpacesdError::not_found(
@@ -792,10 +848,15 @@ fn get_record_inner(
         ));
     };
 
-    let cid = cid_for_stored_json(&record_json)?;
-    let cid_str = cid.to_string();
-    let value: Value = serde_json::from_str(&record_json)
-        .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
+    let (cid_str, value) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Value), SpacesdError> {
+            let cid = cid_for_stored_json(&record_json)?;
+            let value: Value = serde_json::from_str(&record_json)
+                .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
+            Ok((cid.to_string(), value))
+        })
+        .await
+        .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))??;
     let record_uri = space
         .record_uri(repo, collection, rkey)
         .map_err(|e| SpacesdError::Internal(e.to_string()))?;
@@ -830,13 +891,13 @@ pub(crate) async fn list_records(
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
-    match list_records_inner(&state, &headers, &params) {
+    match list_records_inner(&state, &headers, &params).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
     }
 }
 
-fn list_records_inner(
+async fn list_records_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     params: &BTreeMap<String, String>,
@@ -887,77 +948,91 @@ fn list_records_inner(
         .transpose()?;
 
     let now_u64 = now_unix_u64();
-    authenticate_read_credential(state, headers, space.as_str(), now_u64)?;
+    authenticate_read_credential(state, headers, space.as_str(), now_u64).await?;
 
-    let mut rows: Vec<(String, String, String, String)> = {
-        let db = state.db.lock().expect("spacesd db mutex poisoned");
-        let mut stmt = db.prepare(
-            "SELECT collection, rkey, record_json, rev
-               FROM space_records
-              WHERE space_uri = ?1 AND writer_did = ?2 AND deleted = 0
-                AND (?3 IS NULL OR collection = ?3)
-              ORDER BY collection ASC, rkey ASC",
-        )?;
-        let mapped = stmt.query_map(params![space.as_str(), repo, collection_filter], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
-        let mut out = Vec::new();
-        for item in mapped {
-            out.push(item?);
-        }
-        out
-    };
-    if reverse {
-        rows.reverse();
-    }
-
-    let filtered: Vec<_> = rows
-        .into_iter()
-        .filter(|(col, rkey, _, _)| match &cursor {
-            None => true,
-            Some((c_col, c_rkey)) => {
-                let key = (col.as_str(), rkey.as_str());
-                let cur = (c_col.as_str(), c_rkey.as_str());
-                if reverse {
-                    key < cur
-                } else {
-                    key > cur
-                }
+    let space_str = space.as_str().to_string();
+    let repo_db = repo.to_string();
+    let collection_db = collection_filter.map(str::to_string);
+    let rows: Vec<(String, String, String, String)> = state
+        .db
+        .read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT collection, rkey, record_json, rev
+                   FROM space_records
+                  WHERE space_uri = ?1 AND writer_did = ?2 AND deleted = 0
+                    AND (?3 IS NULL OR collection = ?3)
+                  ORDER BY collection ASC, rkey ASC",
+            )?;
+            let mapped = stmt.query_map(params![space_str, repo_db, collection_db], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item?);
             }
+            Ok(out)
         })
-        .collect();
+        .await?;
 
-    let has_more = filtered.len() > limit;
-    let take_len = filtered.len().min(limit);
-    let next_cursor = if has_more {
-        filtered
-            .get(take_len.saturating_sub(1))
-            .map(|(col, rkey, _, _)| encode_record_cursor(col, rkey))
-    } else {
-        None
-    };
-
-    let mut records = Vec::with_capacity(take_len);
-    for (col, rkey, record_json, rev) in filtered.into_iter().take(take_len) {
-        let cid = cid_for_stored_json(&record_json)?;
-        let mut obj = json!({
-            "cid": cid.to_string(),
-            "collection": col,
-            "rkey": rkey,
-            "rev": rev,
-        });
-        if !exclude_values {
-            let val: Value = serde_json::from_str(&record_json)
-                .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
-            obj["value"] = val;
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, SpacesdError> {
+        let mut rows = rows;
+        if reverse {
+            rows.reverse();
         }
-        records.push(obj);
-    }
 
-    let mut out = json!({ "records": records });
-    if let Some(c) = next_cursor {
-        out["cursor"] = json!(c);
-    }
+        let filtered: Vec<_> = rows
+            .into_iter()
+            .filter(|(col, rkey, _, _)| match &cursor {
+                None => true,
+                Some((c_col, c_rkey)) => {
+                    let key = (col.as_str(), rkey.as_str());
+                    let cur = (c_col.as_str(), c_rkey.as_str());
+                    if reverse {
+                        key < cur
+                    } else {
+                        key > cur
+                    }
+                }
+            })
+            .collect();
+
+        let has_more = filtered.len() > limit;
+        let take_len = filtered.len().min(limit);
+        let next_cursor = if has_more {
+            filtered
+                .get(take_len.saturating_sub(1))
+                .map(|(col, rkey, _, _)| encode_record_cursor(col, rkey))
+        } else {
+            None
+        };
+
+        let mut records = Vec::with_capacity(take_len);
+        for (col, rkey, record_json, rev) in filtered.into_iter().take(take_len) {
+            let cid = cid_for_stored_json(&record_json)?;
+            let mut obj = json!({
+                "cid": cid.to_string(),
+                "collection": col,
+                "rkey": rkey,
+                "rev": rev,
+            });
+            if !exclude_values {
+                let val: Value = serde_json::from_str(&record_json).map_err(|e| {
+                    SpacesdError::Internal(format!("stored record JSON invalid: {e}"))
+                })?;
+                obj["value"] = val;
+            }
+            records.push(obj);
+        }
+
+        let mut out = json!({ "records": records });
+        if let Some(c) = next_cursor {
+            out["cursor"] = json!(c);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))??;
+
     Ok((StatusCode::OK, Json(out)).into_response())
 }
 
@@ -989,7 +1064,7 @@ pub(crate) async fn list_writers(
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
-    match list_writers_inner(&state, &headers, &params) {
+    match list_writers_inner(&state, &headers, &params).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
     }
@@ -1012,7 +1087,7 @@ fn space_exists(db: &rusqlite::Connection, space_uri: &str) -> Result<bool, Spac
     Ok(has_rec)
 }
 
-fn list_writers_inner(
+async fn list_writers_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     params: &BTreeMap<String, String>,
@@ -1032,57 +1107,86 @@ fn list_writers_inner(
     };
 
     let now_u64 = now_unix_u64();
-    authenticate_read_credential(state, headers, space.as_str(), now_u64)?;
+    authenticate_read_credential(state, headers, space.as_str(), now_u64).await?;
     let requested_mac = negotiate_mac(state, headers, MacProfile::Commit)?;
 
-    let mut writers = {
-        let db = state.db.lock().expect("spacesd db mutex poisoned");
-        if !space_exists(&db, space.as_str())? {
-            return Err(SpacesdError::not_found(
-                "SpaceNotFound",
-                format!("space not found: {}", space.as_str()),
-            ));
-        }
-        let mut stmt = db.prepare(
-            "SELECT writer_did, collection, rkey, record_json, rev, deleted
-               FROM space_records
-              WHERE space_uri = ?1
-              ORDER BY writer_did ASC, collection ASC, rkey ASC",
-        )?;
-        let rows = stmt.query_map(params![space.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })?;
-        let mut grouped: BTreeMap<String, (String, LtHash)> = BTreeMap::new();
-        for row in rows {
-            let (writer_did, col, rkey, record_json, rev, deleted) = row?;
-            let entry = grouped
-                .entry(writer_did)
-                .or_insert_with(|| (String::new(), LtHash::empty()));
-            if rev > entry.0 {
-                entry.0 = rev;
+    let space_str = space.as_str().to_string();
+    let raw_rows: Vec<(String, String, String, String, String, i64)> = state
+        .db
+        .read(move |db| {
+            if !space_exists(db, &space_str)? {
+                return Err(SpacesdError::not_found(
+                    "SpaceNotFound",
+                    format!("space not found: {space_str}"),
+                ));
             }
-            if deleted == 0 {
-                let cid = cid_for_stored_json(&record_json)?;
-                entry.1.add(&compute_record_element_hash(&col, &rkey, &cid));
+            let mut stmt = db.prepare(
+                "SELECT writer_did, collection, rkey, record_json, rev, deleted
+                   FROM space_records
+                  WHERE space_uri = ?1
+                  ORDER BY writer_did ASC, collection ASC, rkey ASC",
+            )?;
+            let rows = stmt.query_map(params![space_str], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
             }
-        }
-        grouped
-            .into_iter()
-            .map(|(did, (rev, lt))| WriterEntry {
-                did,
-                repo_rev: rev.clone(),
-                space_rev: rev,
-                data: lt.commitment(),
-            })
-            .collect::<Vec<_>>()
-    };
+            Ok(out)
+        })
+        .await?;
+
+    // Release the reader connection before CPU-bound CID and LtHash computation.
+    let compute_snapshot_commitment = requested_mac.is_some();
+    let (mut writers, snapshot_commitment) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<WriterEntry>, Option<[u8; 32]>), SpacesdError> {
+            let mut grouped: BTreeMap<String, (String, LtHash)> = BTreeMap::new();
+            for (writer_did, col, rkey, record_json, rev, deleted) in raw_rows {
+                let entry = grouped
+                    .entry(writer_did)
+                    .or_insert_with(|| (String::new(), LtHash::empty()));
+                if rev > entry.0 {
+                    entry.0 = rev;
+                }
+                if deleted == 0 {
+                    let cid = cid_for_stored_json(&record_json)?;
+                    entry.1.add(&compute_record_element_hash(&col, &rkey, &cid));
+                }
+            }
+            let writers: Vec<WriterEntry> = grouped
+                .into_iter()
+                .map(|(did, (rev, lt))| WriterEntry {
+                    did,
+                    repo_rev: rev.clone(),
+                    space_rev: rev,
+                    data: lt.commitment(),
+                })
+                .collect();
+            let commitment = if compute_snapshot_commitment {
+                let mut inv = LtHash::empty();
+                for w in &writers {
+                    let elem =
+                        compute_inventory_element_hash(&w.did, &w.repo_rev, &w.space_rev, &w.data)
+                            .map_err(|e| SpacesdError::Internal(e.to_string()))?;
+                    inv.add(&elem);
+                }
+                Some(inv.commitment())
+            } else {
+                None
+            };
+            Ok((writers, commitment))
+        },
+    )
+    .await
+    .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))??;
 
     if let Some((label, key_share, shared_secret)) = requested_mac {
         // Snapshot mode (`Accept-Signature: atproto-space-commit`) orders by writer DID ASC.
@@ -1092,13 +1196,7 @@ fn list_writers_inner(
             .max()
             .unwrap_or(EMPTY_SPACE_SNAPSHOT_REV)
             .to_string();
-        let mut inv = LtHash::empty();
-        for w in &writers {
-            let elem = compute_inventory_element_hash(&w.did, &w.repo_rev, &w.space_rev, &w.data)
-                .map_err(|e| SpacesdError::Internal(e.to_string()))?;
-            inv.add(&elem);
-        }
-        let commitment = inv.commitment();
+        let commitment = snapshot_commitment.expect("snapshot commitment computed");
 
         let offset = match params.get("cursor") {
             None => 0usize,
@@ -1207,13 +1305,13 @@ pub(crate) async fn get_space(
     headers: HeaderMap,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> Response {
-    match get_space_inner(&state, &headers, &params) {
+    match get_space_inner(&state, &headers, &params).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
     }
 }
 
-fn get_space_inner(
+async fn get_space_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     params: &BTreeMap<String, String>,
@@ -1225,10 +1323,14 @@ fn get_space_inner(
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
 
     let now_u64 = now_unix_u64();
-    authenticate_read_credential(state, headers, space.as_str(), now_u64)?;
+    authenticate_read_credential(state, headers, space.as_str(), now_u64).await?;
 
-    let db = state.db.lock().expect("spacesd db mutex poisoned");
-    if !space_exists(&db, space.as_str())? {
+    let space_str = space.as_str().to_string();
+    let exists = state
+        .db
+        .read(move |db| space_exists(db, &space_str))
+        .await?;
+    if !exists {
         return Err(SpacesdError::not_found(
             "SpaceNotFound",
             format!("space not found: {}", space.as_str()),
