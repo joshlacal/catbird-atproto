@@ -52,6 +52,8 @@ fn is_non_global_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
         || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 (deprecated site-local)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 (documentation)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]) // 64:ff9b::/96 (NAT64 well-known)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // 64:ff9b:1::/48 (NAT64 local-use)
         || v6.to_ipv4_mapped().is_some() // ::ffff:0:0/96 (IPv4-mapped IPv6)
         || v6.to_ipv4().is_some() // ::a.b.c.d (deprecated IPv4-compatible IPv6)
 }
@@ -111,19 +113,24 @@ pub fn is_loopback_or_private_host(host_with_optional_port: &str) -> bool {
         return true;
     }
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return is_non_global_ip(ip);
+    // Parse with the WHATWG URL host parser so non-canonical IPv4 literals
+    // (hex `169.254.169.0xfe`, octal `0177.0.0.1`, shorthand `127.1`, integer
+    // `0x7f000001` / `2130706433`) are normalized identically to `reqwest`/`url`.
+    match url::Host::parse(&host) {
+        Ok(url::Host::Ipv4(v4)) => is_non_global_ipv4(v4),
+        Ok(url::Host::Ipv6(v6)) => is_non_global_ipv6(v6),
+        Ok(url::Host::Domain(domain)) => {
+            let labels: Vec<&str> = domain.split('.').collect();
+            if labels.first().copied() == Some("localhost") {
+                return true;
+            }
+            if labels.last().is_some_and(|tld| RESERVED_TLDS.contains(tld)) {
+                return true;
+            }
+            false
+        }
+        Err(_) => true,
     }
-
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.first().copied() == Some("localhost") {
-        return true;
-    }
-    if labels.last().is_some_and(|tld| RESERVED_TLDS.contains(tld)) {
-        return true;
-    }
-
-    false
 }
 
 /// Validate `did` and return its canonical HTTPS DID document URL using the default
@@ -262,10 +269,10 @@ pub fn did_resolution_url(
     }
     if labels
         .last()
-        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|tld| tld.as_bytes().first().is_some_and(u8::is_ascii_digit))
     {
         return Err(SpacesError::DidResolution(format!(
-            "numeric did:web top-level label rejected: {did}"
+            "numeric-leading did:web top-level label rejected: {did}"
         )));
     }
     for label in &labels {
@@ -283,7 +290,24 @@ pub fn did_resolution_url(
         }
     }
 
-    Ok(format!("https://{host_lower}/.well-known/did.json"))
+    let candidate = format!("https://{host_lower}/.well-known/did.json");
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|_| SpacesError::DidResolution(format!("invalid did:web URL: {did}")))?;
+    let host_is_unchanged_domain =
+        matches!(parsed.host(), Some(url::Host::Domain(d)) if d == host_lower);
+    if !host_is_unchanged_domain
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(SpacesError::DidResolution(format!(
+            "disallowed did:web host after URL normalization: {did}"
+        )));
+    }
+
+    Ok(candidate)
 }
 
 /// If `web_specific` represents an explicit loopback target (`localhost`, `127.0.0.0/8`,
@@ -433,6 +457,12 @@ mod tests {
             "did:web:portal.intranet",
             "did:web:0x7f.1",
             "did:web:127.1",
+            "did:web:169.254.169.0xfe",
+            "did:web:127.0x1",
+            "did:web:0x7f.0x0.0x0.0x1",
+            "did:web:10.0x1",
+            "did:web:0177.0.0.1",
+            "did:web:2130706433",
             "did:web:example.com%3A80",
             "did:web:example.com%3A8080",
             "did:web:example.com%3A8443",
@@ -490,6 +520,13 @@ mod tests {
             "did:web:%5B%3A%3Affff%3A127.0.0.1%5D",
             "did:web:%5B%3A%3Affff%3A169.254.169.254%5D",
             "did:web:db.internal",
+            "did:web:169.254.169.0xfe",
+            "did:web:127.0x1",
+            "did:web:0x7f.0x0.0x0.0x1",
+            "did:web:10.0x1",
+            "did:web:0177.0.0.1",
+            "did:web:127.1",
+            "did:web:2130706433",
             "did:web:example.com%3A8080",
         ] {
             assert!(
@@ -504,6 +541,12 @@ mod tests {
         for private in [
             "169.254.169.254",
             "169.254.169.254:80",
+            "169.254.169.0xfe",
+            "127.1",
+            "0x7f000001",
+            "64:ff9b::169.254.169.254",
+            "[64:ff9b::169.254.169.254]",
+            "[64:ff9b:1::10.0.0.1]",
             "10.0.0.1",
             "172.16.0.1",
             "192.168.1.1",
