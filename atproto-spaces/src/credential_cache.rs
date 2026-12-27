@@ -255,30 +255,130 @@ pub(crate) fn parse_xrpc_error(status: u16, body: &[u8]) -> SpacesError {
         .and_then(|p| p.message.clone())
         .unwrap_or_else(|| format!("HTTP {status}"));
 
-    match (status, code.as_deref()) {
-        (401, Some("CredentialRevoked")) | (401, _) | (_, Some("CredentialRevoked")) => {
-            SpacesError::CredentialRevoked
+    match code.as_deref() {
+        Some("CredentialRevoked") => return SpacesError::CredentialRevoked,
+        Some("SpaceNotFound") => return SpacesError::SpaceNotFound(msg),
+        Some("SpaceDeleted") => return SpacesError::SpaceDeleted(msg),
+        Some("InvalidDelegationToken") => return SpacesError::InvalidDelegationToken(msg),
+        Some("InvalidClientAttestation") => return SpacesError::InvalidClientAttestation(msg),
+        Some("RegistrationNotConfirmed") => return SpacesError::RegistrationNotConfirmed(msg),
+        Some("InvalidCursor") => return SpacesError::InvalidCursor(msg),
+        Some("InvalidSpaceMac") | Some("BadSpaceMac") => return SpacesError::MacMismatch(msg),
+        Some("InvalidSpaceSignature") | Some("BadSpaceSignature") => {
+            return SpacesError::BadSpaceSignature(msg);
         }
-        (_, Some("SpaceNotFound")) => SpacesError::SpaceNotFound(msg),
-        (_, Some("SpaceDeleted")) => SpacesError::SpaceDeleted(msg),
-        (_, Some("InvalidDelegationToken")) => SpacesError::InvalidDelegationToken(msg),
-        (_, Some("InvalidClientAttestation")) => SpacesError::InvalidClientAttestation(msg),
-        (_, Some("RegistrationNotConfirmed")) => SpacesError::RegistrationNotConfirmed(msg),
-        (_, Some("InvalidCursor")) => SpacesError::InvalidCursor(msg),
-        (_, Some("InvalidSpaceMac")) | (_, Some("BadSpaceMac")) => SpacesError::MacMismatch(msg),
-        (_, Some("InvalidSpaceSignature")) | (_, Some("BadSpaceSignature")) => {
-            SpacesError::BadSpaceSignature(msg)
-        }
-        (_, Some("FutureRev")) => SpacesError::FutureRev(msg),
-        (403, _)
-        | (_, Some("AccountNotAuthorized"))
-        | (_, Some("UserNotAuthorized"))
-        | (_, Some("AppNotAuthorized"))
-        | (_, Some("NotAuthorized")) => SpacesError::Forbidden(msg),
+        Some("FutureRev") => return SpacesError::FutureRev(msg),
+        Some("AccountNotAuthorized")
+        | Some("UserNotAuthorized")
+        | Some("AppNotAuthorized")
+        | Some("NotAuthorized") => return SpacesError::Forbidden(msg),
+        _ => {}
+    }
+
+    match status {
+        403 => SpacesError::Forbidden(msg),
         _ => SpacesError::Transport {
             status: Some(status),
             code,
             message: msg,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_xrpc_error;
+    use crate::SpacesError;
+
+    #[test]
+    fn parse_xrpc_error_matches_codes_before_http_401_fallback() {
+        let token_expired = parse_xrpc_error(
+            401,
+            br#"{"error":"TokenExpired","message":"jwt exp in the past"}"#,
+        );
+        assert_eq!(
+            token_expired,
+            SpacesError::Transport {
+                status: Some(401),
+                code: Some("TokenExpired".into()),
+                message: "jwt exp in the past".into(),
+            }
+        );
+
+        let invalid_token = parse_xrpc_error(
+            401,
+            br#"{"error":"InvalidToken","message":"malformed jwt"}"#,
+        );
+        assert_eq!(
+            invalid_token,
+            SpacesError::Transport {
+                status: Some(401),
+                code: Some("InvalidToken".into()),
+                message: "malformed jwt".into(),
+            }
+        );
+
+        let invalid_delegation = parse_xrpc_error(
+            401,
+            br#"{"error":"InvalidDelegationToken","message":"delegation rejected"}"#,
+        );
+        assert_eq!(
+            invalid_delegation,
+            SpacesError::InvalidDelegationToken("delegation rejected".into())
+        );
+
+        let invalid_sig = parse_xrpc_error(
+            401,
+            br#"{"error":"InvalidSpaceSignature","message":"clock skew"}"#,
+        );
+        assert_eq!(
+            invalid_sig,
+            SpacesError::BadSpaceSignature("clock skew".into())
+        );
+
+        let bad_sig =
+            parse_xrpc_error(401, br#"{"error":"BadSpaceSignature","message":"bad sig"}"#);
+        assert_eq!(bad_sig, SpacesError::BadSpaceSignature("bad sig".into()));
+
+        let bare_401 = parse_xrpc_error(401, b"");
+        assert_eq!(
+            bare_401,
+            SpacesError::Transport {
+                status: Some(401),
+                code: None,
+                message: "HTTP 401".into(),
+            }
+        );
+
+        let revoked =
+            parse_xrpc_error(401, br#"{"error":"CredentialRevoked","message":"revoked"}"#);
+        assert_eq!(revoked, SpacesError::CredentialRevoked);
+
+        let revoked_non_401 =
+            parse_xrpc_error(400, br#"{"error":"CredentialRevoked","message":"revoked"}"#);
+        assert_eq!(revoked_non_401, SpacesError::CredentialRevoked);
+    }
+
+    #[test]
+    fn parse_xrpc_error_maps_cursor_future_rev_and_403_fallback() {
+        assert_eq!(
+            parse_xrpc_error(
+                400,
+                br#"{"error":"InvalidCursor","message":"cursor expired"}"#
+            ),
+            SpacesError::InvalidCursor("cursor expired".into())
+        );
+        assert_eq!(
+            parse_xrpc_error(400, br#"{"error":"FutureRev","message":"rev ahead"}"#),
+            SpacesError::FutureRev("rev ahead".into())
+        );
+        assert_eq!(
+            parse_xrpc_error(403, br#"{"error":"SpaceNotFound","message":"missing"}"#),
+            SpacesError::SpaceNotFound("missing".into())
+        );
+        assert_eq!(
+            parse_xrpc_error(403, b""),
+            SpacesError::Forbidden("HTTP 403".into())
+        );
     }
 }

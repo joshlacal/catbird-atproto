@@ -30,7 +30,7 @@ use petrel_api::generated::com::atproto::space::list_repo_ops::Output as ListRep
 use petrel_api::generated::com::atproto::space::list_writers::{
     Output as ListWritersOutput, OutputRepos as ListWritersOutputReposItem,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use url::Url;
@@ -437,7 +437,13 @@ where
             Ok(outcome) => Ok(outcome),
             Err(err)
                 if allow_star_recovery
-                    && matches!(err, SpacesError::SetHashMismatch(_) | SpacesError::Sync(_)) =>
+                    && matches!(
+                        err,
+                        SpacesError::SetHashMismatch(_)
+                            | SpacesError::Sync(_)
+                            | SpacesError::InvalidCursor(_)
+                            | SpacesError::FutureRev(_)
+                    ) =>
             {
                 self.recover_writer_repo_via_star(space_uri, writer_did, state, now_sec)
                     .await
@@ -465,6 +471,7 @@ where
         let mut staged_cids = state.cid_by_path.clone();
         let mut upserts_by_path: BTreeMap<String, VerifiedSpaceRecord> = BTreeMap::new();
         let mut deletes_by_path: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut unresolved_paths: BTreeSet<String> = BTreeSet::new();
 
         let mut cursor: Option<String> = None;
         let mut page_count = 0usize;
@@ -568,6 +575,7 @@ where
                             )));
                         }
                         deletes_by_path.remove(&path);
+                        unresolved_paths.remove(&path);
                         upserts_by_path.insert(
                             path.clone(),
                             VerifiedSpaceRecord {
@@ -578,11 +586,16 @@ where
                                 record_dagcbor: dagcbor,
                             },
                         );
+                    } else {
+                        deletes_by_path.remove(&path);
+                        upserts_by_path.remove(&path);
+                        unresolved_paths.insert(path.clone());
                     }
                     staged_lt.add(&compute_record_element_hash(&collection, &rkey, &new_cid));
                     staged_cids.insert(path, new_cid);
                 } else {
                     upserts_by_path.remove(&path);
+                    unresolved_paths.remove(&path);
                     deletes_by_path.insert(path, (collection, rkey));
                 }
             }
@@ -598,6 +611,13 @@ where
                 return Err(SpacesError::SetHashMismatch(
                     "staged LtHash commitment does not match authenticated commit.data".into(),
                 ));
+            }
+            if !unresolved_paths.is_empty() {
+                let missing: Vec<&str> = unresolved_paths.iter().map(String::as_str).collect();
+                return Err(SpacesError::Sync(format!(
+                    "incremental sync omitted record payload for live path(s): {}",
+                    missing.join(", ")
+                )));
             }
 
             // Atomically commit verified state
