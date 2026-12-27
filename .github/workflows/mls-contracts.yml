@@ -10,6 +10,9 @@ on:
       - 'atproto-spacesd/**'
       - 'tests/**'
       - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - 'clippy.toml'
       - '.github/workflows/mls-contracts.yml'
 
 permissions:
@@ -20,7 +23,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      RUSTUP_TOOLCHAIN: '1.97.1'
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
@@ -66,8 +68,13 @@ jobs:
         # 45 min and was cancelled). Cargo.lock now takes jacquard from the
         # joshlacal/jacquard fork; the redirect stays for any older lockfile.
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
-      - name: Install compiler
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Install Rust toolchain
+        working-directory: catbird-atproto
+        run: |
+          set -euo pipefail
+          rustup install
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          rustup default "$toolchain"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -75,7 +82,7 @@ jobs:
             ~/.cargo/git
             catbird-atproto/target
             catbird-mls/target
-          key: ${{ runner.os }}-mls-contracts-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('catbird-atproto/Cargo.lock', 'catbird-mls/Cargo.lock') }}
+          key: ${{ runner.os }}-mls-contracts-${{ hashFiles('catbird-atproto/rust-toolchain.toml', 'catbird-atproto/Cargo.lock', 'catbird-mls/Cargo.lock') }}
       - name: Verify chat recovery, Circle and Space contracts
         working-directory: catbird-atproto
         run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test blue_catbird_circle_surface --test com_atproto_space_surface
