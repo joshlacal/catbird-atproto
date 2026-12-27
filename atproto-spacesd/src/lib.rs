@@ -24,11 +24,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use p256::elliptic_curve::Generate;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -133,7 +133,7 @@ pub struct SpacesdState {
     pub service_did: String,
     pub signing_key: SpaceSigningKey,
     pub kem_key: P256SecretKey,
-    pub(crate) db: Mutex<Connection>,
+    pub(crate) db: db::DbPool,
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) self_key_resolver: StaticDidResolver,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
@@ -175,7 +175,7 @@ impl SpacesdState {
             ));
         }
         let target = db_target.into();
-        let conn = db::init_connection(&target)?;
+        let db = db::DbPool::open(&target)?;
         let default_endpoint = derive_default_endpoint(&service_did);
 
         let self_key_resolver = StaticDidResolver::new();
@@ -190,7 +190,7 @@ impl SpacesdState {
             service_did,
             signing_key,
             kem_key,
-            db: Mutex::new(conn),
+            db,
             endpoint_url: RwLock::new(default_endpoint),
             self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
@@ -265,7 +265,7 @@ impl SpacesdState {
             .insert(did.to_string(), keys);
     }
 
-    pub(crate) fn record_credential_binding(
+    pub(crate) async fn record_credential_binding(
         &self,
         cred_jti: &str,
         space_uri: &str,
@@ -275,66 +275,77 @@ impl SpacesdState {
     ) -> Result<(), SpacesdError> {
         let now_i64 = i64::try_from(now_secs).unwrap_or(i64::MAX);
         let exp_i64 = i64::try_from(exp).unwrap_or(i64::MAX);
-        let mut db = self.db.lock().expect("spacesd db mutex poisoned");
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM space_credential_bindings WHERE expires_at <= ?1",
-            params![now_i64],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO space_credential_bindings (cred_jti, space_uri, cap_pubkey_hex, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![cred_jti, space_uri, cap_pubkey_hex, exp_i64],
-        )?;
-        tx.commit()?;
-        Ok(())
+        let cred_jti = cred_jti.to_string();
+        let space_uri = space_uri.to_string();
+        let cap_pubkey_hex = cap_pubkey_hex.map(str::to_string);
+        self.db
+            .write(move |db| {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "DELETE FROM space_credential_bindings WHERE expires_at <= ?1",
+                    params![now_i64],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO space_credential_bindings (cred_jti, space_uri, cap_pubkey_hex, expires_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![cred_jti, space_uri, cap_pubkey_hex, exp_i64],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
     }
 
-    pub(crate) fn ensure_credential_not_revoked(
+    pub(crate) async fn ensure_credential_not_revoked(
         &self,
         cred_jti: &str,
         space_uri: &str,
         now_secs: u64,
     ) -> Result<(), SpacesdError> {
         let now_i64 = i64::try_from(now_secs).unwrap_or(i64::MAX);
-        let db = self.db.lock().expect("spacesd db mutex poisoned");
-        let binding: Option<(String, Option<String>, i64)> = db
-            .query_row(
-                "SELECT space_uri, cap_pubkey_hex, expires_at
-                   FROM space_credential_bindings
-                  WHERE cred_jti = ?1",
-                params![cred_jti],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((bound_space, cap_pubkey_hex, exp)) = binding else {
-            return Err(SpacesdError::unauthorized(
-                "CredentialRevoked",
-                "credential binding not found",
-            ));
-        };
-        if exp <= now_i64 || bound_space != space_uri {
-            return Err(SpacesdError::unauthorized(
-                "CredentialRevoked",
-                "credential is expired or unbound",
-            ));
-        }
-        if let Some(cap_pubkey_hex) = cap_pubkey_hex {
-            let revoked: Option<i64> = db
-                .query_row(
-                    "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
-                    params![space_uri, cap_pubkey_hex],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if revoked != Some(0) {
-                return Err(SpacesdError::unauthorized(
-                    "CredentialRevoked",
-                    "granting read capability has been revoked",
-                ));
-            }
-        }
-        Ok(())
+        let cred_jti = cred_jti.to_string();
+        let space_uri = space_uri.to_string();
+        self.db
+            .read(move |db| {
+                let binding: Option<(String, Option<String>, i64)> = db
+                    .query_row(
+                        "SELECT space_uri, cap_pubkey_hex, expires_at
+                           FROM space_credential_bindings
+                          WHERE cred_jti = ?1",
+                        params![cred_jti],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((bound_space, cap_pubkey_hex, exp)) = binding else {
+                    return Err(SpacesdError::unauthorized(
+                        "CredentialRevoked",
+                        "credential binding not found",
+                    ));
+                };
+                if exp <= now_i64 || bound_space != space_uri {
+                    return Err(SpacesdError::unauthorized(
+                        "CredentialRevoked",
+                        "credential is expired or unbound",
+                    ));
+                }
+                if let Some(cap_pubkey_hex) = cap_pubkey_hex {
+                    let revoked: Option<i64> = db
+                        .query_row(
+                            "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
+                            params![space_uri, cap_pubkey_hex],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if revoked != Some(0) {
+                        return Err(SpacesdError::unauthorized(
+                            "CredentialRevoked",
+                            "granting read capability has been revoked",
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -491,7 +502,216 @@ pub(crate) fn now_unix_i64() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atproto_spaces::http_signature::sign_credential_request_minimal;
+    use atproto_spaces::kem::encode_p256_did_key;
+    use atproto_spaces::tokens::{mint_delegated_space_credential, SpaceTokenClaims};
     use axum::body::to_bytes;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use rusqlite::Connection;
+    use std::time::Duration;
+
+    fn mint_owner_ed25519_bearer(sk: &SigningKey, iss: &str, aud: &str, lxm: &str) -> String {
+        let now = now_unix_i64();
+        let hdr = BASE64URL.encode(
+            serde_json::to_vec(&json!({
+                "alg": "EdDSA",
+                "typ": "at+jwt",
+            }))
+            .unwrap(),
+        );
+        let claims = BASE64URL.encode(
+            serde_json::to_vec(&json!({
+                "iss": iss,
+                "aud": aud,
+                "lxm": lxm,
+                "iat": now,
+                "exp": now + 60,
+                "jti": uuid::Uuid::new_v4().to_string(),
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{hdr}.{claims}");
+        let sig = sk.sign(signing_input.as_bytes()).to_bytes();
+        format!("{signing_input}.{}", BASE64URL.encode(sig))
+    }
+
+    #[tokio::test]
+    async fn file_pool_sets_wal_busy_timeout_and_query_only_and_memory_falls_back() {
+        let mem = SpacesdState::new("did:web:mem.example", ":memory:").unwrap();
+        assert_eq!(mem.db.reader_count(), 0);
+        let mem_timeout: i64 = mem
+            .db
+            .read(|c| {
+                c.pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                    .map_err(SpacesdError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(mem_timeout, 5000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("spacesd.db");
+        let file = SpacesdState::new("did:web:file.example", &db_path).unwrap();
+        assert!(file.db.reader_count() >= 4);
+
+        {
+            let writer = file.db.writer_lock();
+            let mode: String = writer
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            let timeout: i64 = writer
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            assert_eq!(timeout, 5000);
+        }
+
+        let (reader_mode, reader_timeout, query_only, write_err) = file
+            .db
+            .read(|c| {
+                let mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+                let timeout: i64 = c.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+                let qo: i64 = c.pragma_query_value(None, "query_only", |r| r.get(0))?;
+                let err = c
+                    .execute(
+                        "INSERT INTO space_used_jtis (jti, expires_at) VALUES ('ro-test', 1)",
+                        [],
+                    )
+                    .is_err();
+                Ok((mode, timeout, qo, err))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reader_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(reader_timeout, 5000);
+        assert_eq!(query_only, 1);
+        assert!(write_err, "reader connection must reject writes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_reads_complete_while_write_transaction_is_held_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("spacesd_parallel.db");
+        let server = SpacesdServer::start_ephemeral("", &db_path).await.unwrap();
+
+        let owner_did = "did:plc:alice00000000000000000000";
+        let owner_sk = SigningKey::from_bytes(&[0x33; 32]);
+        server
+            .state()
+            .register_owner_ed25519_key(owner_did, owner_sk.verifying_key());
+
+        let space_uri = format!("at:space/{owner_did}/blue.catbird.partridge.mailbox/main");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = server.base_url().to_string();
+
+        // Seed records via HTTP putRecord.
+        for i in 0..4 {
+            let bearer = mint_owner_ed25519_bearer(
+                &owner_sk,
+                owner_did,
+                server.service_did(),
+                "com.atproto.space.putRecord",
+            );
+            let res = client
+                .post(format!("{base}/xrpc/com.atproto.space.putRecord"))
+                .header("authorization", format!("Bearer {bearer}"))
+                .json(&json!({
+                    "space": space_uri,
+                    "repo": owner_did,
+                    "collection": "blue.catbird.partridge.item",
+                    "rkey": format!("rec-{i}"),
+                    "record": { "$type": "blue.catbird.partridge.item", "seq": i },
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        // Mint a delegated read credential for the Space and record its SQLite binding.
+        let cred_key = P256SecretKey::generate();
+        let cred_did_key = encode_p256_did_key(&cred_key.public_key());
+        let now = now_unix_u64();
+        let cred_jti = uuid::Uuid::new_v4().to_string();
+        let cred_jwt = mint_delegated_space_credential(
+            &server.state().signing_key,
+            &SpaceTokenClaims {
+                iss: server.service_did().to_string(),
+                sub: space_uri.clone(),
+                aud: None,
+                iat: now,
+                exp: now + 300,
+                jti: cred_jti.clone(),
+                cnf_kid: Some(cred_did_key),
+            },
+            server.service_did(),
+        )
+        .unwrap();
+        server
+            .state()
+            .record_credential_binding(&cred_jti, &space_uri, None, now + 300, now)
+            .await
+            .unwrap();
+
+        // Hold the SQLite writer connection inside an active BEGIN IMMEDIATE transaction
+        // on a dedicated thread so no MutexGuard is held across an await point.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let state_for_writer = Arc::clone(server.state());
+        let writer_thread = std::thread::spawn(move || {
+            let writer_guard = state_for_writer.db.writer_lock();
+            writer_guard.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            writer_guard.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        // Concurrently fire multiple reads (listWriters, listRecords, getRecord, getSpace)
+        // and verify ALL finish within 5 seconds while the writer lock is still held!
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let client = client.clone();
+            let base = base.clone();
+            let space_uri = space_uri.clone();
+            let service_did = server.service_did().to_string();
+            let cred_jwt = cred_jwt.clone();
+            let cred_key = cred_key.clone();
+            handles.push(tokio::spawn(async move {
+                let path = match idx % 4 {
+                    0 => format!("/xrpc/com.atproto.space.listWriters?space={space_uri}"),
+                    1 => format!("/xrpc/com.atproto.space.listRecords?space={space_uri}"),
+                    2 => format!(
+                        "/xrpc/com.atproto.space.getRecord?space={space_uri}&repo={owner_did}&collection=blue.catbird.partridge.item&rkey=rec-0"
+                    ),
+                    _ => format!("/xrpc/com.atproto.space.getSpace?space={space_uri}"),
+                };
+                let hdrs = sign_credential_request_minimal(&cred_key, &cred_jwt, &service_did)
+                    .unwrap()
+                    .to_header_map()
+                    .unwrap();
+                let mut req = client.get(format!("{base}{path}"));
+                for (k, v) in hdrs.iter() {
+                    req = req.header(k.as_str(), v.as_bytes());
+                }
+                let resp = req.send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "read {idx} failed");
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await
+        .expect("WAL reads must not block behind an active write transaction");
+
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+        server.shutdown().await;
+    }
 
     #[tokio::test]
     async fn sqlite_error_response_is_sanitized() {
@@ -514,20 +734,22 @@ mod tests {
         assert!(!body_str.to_lowercase().contains("sqlite"));
     }
 
-    #[test]
-    fn record_credential_binding_prunes_expired_rows() {
+    #[tokio::test]
+    async fn record_credential_binding_prunes_expired_rows() {
         let state = SpacesdState::new("did:web:prune.example", ":memory:").unwrap();
         let space =
             "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/c1";
 
         state
             .record_credential_binding("expired-jti", space, None, 100, 50)
+            .await
             .unwrap();
         state
             .record_credential_binding("active-jti", space, None, 500, 200)
+            .await
             .unwrap();
 
-        let db = state.db.lock().unwrap();
+        let db = state.db.writer_lock();
         let count_expired: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM space_credential_bindings WHERE cred_jti = 'expired-jti'",
