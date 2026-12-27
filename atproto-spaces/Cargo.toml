@@ -40,3 +40,8 @@ zeroize = { version = "1", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[package.metadata.cargo-machete]
+# `serde_bytes` is referenced via `#[serde(with = "serde_bytes")]` in `src/star.rs`;
+# `bytes` is retained for `bytes/serde` feature unification.
+ignored = ["bytes", "serde_bytes"]
