@@ -76,9 +76,9 @@ jobs:
             catbird-atproto/target
             catbird-mls/target
           key: ${{ runner.os }}-mls-contracts-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('catbird-atproto/Cargo.lock', 'catbird-mls/Cargo.lock') }}
-      - name: Verify chat recovery and existing Space contracts
+      - name: Verify chat recovery, Circle and Space contracts
         working-directory: catbird-atproto
-        run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test com_atproto_space_surface
+        run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test blue_catbird_circle_surface --test com_atproto_space_surface
       - name: Verify the Petrel-backed Spaces compatibility library
         working-directory: catbird-atproto
         run: |

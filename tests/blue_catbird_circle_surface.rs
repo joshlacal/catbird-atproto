@@ -1,4 +1,8 @@
 use catbird_atproto::blue_catbird::circle::CircleSummary;
+use jacquard_common::types::aturi::AtSpaceUri;
+use jacquard_common::DefaultStr;
+
+type SpaceRef = AtSpaceUri<DefaultStr>;
 
 #[test]
 fn circle_summary_keeps_space_uri() {
@@ -21,11 +25,37 @@ fn circle_summary_keeps_space_uri() {
 }
 
 #[test]
-fn space_ref_validates_exact_uri_shape_did_nsid_and_canonical_record_key() {
-    use jacquard_common::types::aturi::AtSpaceUri;
-    use jacquard_common::DefaultStr;
-    type SpaceRef = AtSpaceUri<DefaultStr>;
+fn jacquard_reads_alpha_record_references_and_converts_them_to_current_form() {
+    // Old records embed these exact strings. Request validation is covered by
+    // atproto-spaces/tests/circle_uri_contract.rs.
+    for (alpha, current) in [
+        (
+            "at://did:plc:asdf123/space/com.example.group/default",
+            "at:space/did:plc:asdf123/com.example.group/default",
+        ),
+        (
+            "at://did:plc:owner/space/blue.catbird.circle/3abc",
+            "at:space/did:plc:owner/blue.catbird.circle/3abc",
+        ),
+    ] {
+        let json = serde_json::to_string(alpha).unwrap();
+        for reference in [
+            SpaceRef::new_owned(alpha).unwrap(),
+            serde_json::from_str::<SpaceRef>(&json).unwrap(),
+        ] {
+            assert!(reference.is_legacy_form());
+            assert_eq!(reference.as_str(), alpha);
+            assert_eq!(reference.to_current_form(), current);
 
+            let normalized = SpaceRef::new_owned(reference.to_current_form()).unwrap();
+            assert!(!normalized.is_legacy_form());
+            assert_eq!(serde_json::to_value(normalized).unwrap(), current);
+        }
+    }
+}
+
+#[test]
+fn space_ref_validates_exact_uri_shape_did_nsid_and_canonical_record_key() {
     let valid_uris = [
         "at:space/did:m:v/com.example.group/default",
         "at:space/did:plc:asdf123/com.example.group/default",
@@ -43,6 +73,8 @@ fn space_ref_validates_exact_uri_shape_did_nsid_and_canonical_record_key() {
     for uri in valid_uris {
         let space_ref = SpaceRef::new_owned(uri).expect("valid SpaceRef should parse");
         assert_eq!(space_ref.as_str(), uri);
+        assert!(!space_ref.is_legacy_form());
+        assert_eq!(space_ref.to_current_form(), uri);
 
         // Round-trip through serde
         let json = format!("\"{uri}\"");
@@ -90,15 +122,13 @@ fn space_ref_validates_exact_uri_shape_did_nsid_and_canonical_record_key() {
     // Malformed space references - rejected by both constructor and serde deserializer
     let malformed_uris = [
         // Scheme / prefix errors
-        // Spaces alpha form: strict space-ref validation accepts only `at:space/`
-        "at://did:plc:asdf123/space/com.example.group/default".to_string(),
-        "at://did:plc:owner/space/blue.catbird.circle/3abc".to_string(),
         "AT:SPACE/did:plc:asdf123/com.example.group/default".to_string(),
         "https://example.com/space/blue.catbird.circle/3abc".to_string(),
         "at:/did:plc:asdf123/space/com.example.group/default".to_string(),
         "AT://did:plc:asdf123/space/com.example.group/default".to_string(),
         // Segment count and structure errors
         "at://did:plc:asdf123".to_string(),
+        "at://did:plc:owner/space/blue.catbird.circle/".to_string(),
         "at:space/did:plc:asdf123".to_string(),
         "at:space/did:plc:asdf123/com.example.group".to_string(),
         "at:space/did:plc:asdf123/com.example.group/default/extra".to_string(),
