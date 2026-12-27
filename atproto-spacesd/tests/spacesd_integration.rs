@@ -1,18 +1,105 @@
-use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver};
-use atproto_spaces::http_signature::sign_credential_request_minimal;
-use atproto_spaces::kem::{encapsulate_p256, encode_p256_did_key, P256SecretKey};
-use atproto_spaces::lthash::compute_dagcbor_cid;
-use atproto_spaces::mac::{
-    format_accept_signature, verify_commit_mac, verify_record_mac, MacProfile,
+use atproto_spacesd::lthash::{compute_dagcbor_cid, compute_inventory_element_hash, LtHash};
+use atproto_spacesd::{
+    derive_space_read_capability_keypair, mint_space_read_cap_jwt, router, SpaceReadCapClaims,
+    SpacesdServer, SpacesdState,
 };
-use atproto_spaces::tokens::{
-    mint_space_token, verify_delegated_space_credential, SpaceSigningKey, SpaceTokenClaims,
-    SpaceTokenKind,
+use p256::SecretKey as P256SecretKey;
+use petrel_core::{Did, SpaceRef};
+use petrel_crypto::ATProtoJWTVerificationKey;
+use petrel_spaces::{
+    encapsulate_p256, extract_kem_key, extract_signing_key, format_accept_signature,
+    mint_credential_token, mint_delegation_token, sign_credential_request_minimal,
+    verify_commit_mac as petrel_verify_commit_mac, verify_record_mac as petrel_verify_record_mac,
+    MacProfile, SigningKeyPair, SpaceDidDocument,
 };
-use atproto_spaces::{
-    derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
-};
-use atproto_spacesd::{router, SpacesdServer, SpacesdState};
+
+fn sign_pop(eph: &SigningKeyPair, cred_jwt: &str, service_did: &str) -> HeaderMap {
+    let mut hdrs = HeaderMap::new();
+    sign_credential_request_minimal(cred_jwt, eph, service_did)
+        .unwrap()
+        .apply_to_header_map(&mut hdrs)
+        .unwrap();
+    hdrs
+}
+
+fn verifying_key_for(sk: &SigningKeyPair) -> ATProtoJWTVerificationKey {
+    ATProtoJWTVerificationKey::from_public_key(&sk.public_key())
+}
+
+fn multibase_for(sk: &SigningKeyPair) -> String {
+    let dk = sk.did_key().unwrap();
+    dk.strip_prefix("did:key:").unwrap().to_string()
+}
+
+fn verify_commit_mac_hdrs(
+    shared_secret: &[u8; 32],
+    expected_key_share: &str,
+    headers: &HeaderMap,
+    expected_space: &str,
+    expected_repo: &str,
+    expected_rev: &str,
+    expected_data: &[u8; 32],
+) -> Result<(), String> {
+    let covered = headers
+        .get("atproto-space-commit")
+        .ok_or("missing atproto-space-commit")?
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let sig_input = headers
+        .get("signature-input")
+        .ok_or("missing signature-input")?
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let sig = headers
+        .get("signature")
+        .ok_or("missing signature")?
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let v = petrel_verify_commit_mac(shared_secret, covered, sig_input, sig)
+        .map_err(|e| e.to_string())?;
+    if v.keyid != expected_key_share
+        || v.space.as_str() != expected_space
+        || v.repo.as_str() != expected_repo
+        || v.rev.as_str() != expected_rev
+        || &v.data != expected_data
+    {
+        return Err("commit MAC field mismatch".into());
+    }
+    Ok(())
+}
+
+fn verify_record_mac_hdrs(
+    shared_secret: &[u8; 32],
+    expected_key_share: &str,
+    headers: &HeaderMap,
+    expected_uri: &str,
+    expected_cid: &str,
+) -> Result<(), String> {
+    let covered = headers
+        .get("atproto-space-record")
+        .ok_or("missing atproto-space-record")?
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let sig_input = headers
+        .get("signature-input")
+        .ok_or("missing signature-input")?
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let sig = headers
+        .get("signature")
+        .ok_or("missing signature")?
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let v = petrel_verify_record_mac(shared_secret, covered, sig_input, sig)
+        .map_err(|e| e.to_string())?;
+    if v.keyid != expected_key_share
+        || v.uri.as_str() != expected_uri
+        || v.cid.to_string() != expected_cid
+    {
+        return Err("record MAC field mismatch".into());
+    }
+    Ok(())
+}
 use axum::http::HeaderMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -34,7 +121,7 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn mint_owner_es256_bearer(sk: &SpaceSigningKey, iss: &str, aud: &str, lxm: &str) -> String {
+fn mint_owner_es256_bearer(sk: &SigningKeyPair, iss: &str, aud: &str, lxm: &str) -> String {
     let now = now_secs();
     let hdr = BASE64URL.encode(
         serde_json::to_vec(&json!({
@@ -56,14 +143,7 @@ fn mint_owner_es256_bearer(sk: &SpaceSigningKey, iss: &str, aud: &str, lxm: &str
         .unwrap(),
     );
     let signing_input = format!("{hdr}.{claims}");
-    let p256_sig = match sk {
-        SpaceSigningKey::P256 { signing_key, .. } => {
-            use p256::ecdsa::signature::Signer as _;
-            let sig: p256::ecdsa::Signature = signing_key.sign(signing_input.as_bytes());
-            sig.normalize_s().to_bytes().to_vec()
-        }
-        _ => unreachable!(),
-    };
+    let p256_sig = sk.sign(signing_input.as_bytes()).unwrap();
     format!("{signing_input}.{}", BASE64URL.encode(p256_sig))
 }
 
@@ -128,23 +208,36 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
         .bytes()
         .await
         .unwrap();
-    let did_doc = DidDocument::parse_json(server.service_did(), &did_doc_bytes)
-        .expect("parse spacesd DID document");
-    assert!(did_doc.atproto_key.is_some());
-    let host_kem = did_doc
-        .atproto_kem_did_key
-        .clone()
-        .expect("spacesd serves #atproto_kem");
+    let did_doc =
+        SpaceDidDocument::from_json_bytes(&did_doc_bytes).expect("parse spacesd DID document");
+    assert_eq!(did_doc.id.as_str(), server.service_did());
+    let host_signing_key = extract_signing_key(&did_doc, "#atproto").expect("serves #atproto");
+    let (_kem_id, host_kem) = extract_kem_key(&did_doc).expect("spacesd serves #atproto_kem");
     assert_eq!(
-        did_doc.service_endpoint("#atproto_spaces"),
-        Some(server.base_url())
+        did_doc
+            .service("#atproto_spaces", Some("AtprotoSpaces"))
+            .unwrap()
+            .service_endpoint
+            .as_deref()
+            .unwrap()
+            .trim_end_matches('/'),
+        server.base_url()
     );
-    assert_eq!(did_doc.space_host_endpoint().unwrap(), server.base_url());
+    assert_eq!(
+        did_doc
+            .service("#atproto_space_host", Some("AtprotoSpaceHost"))
+            .unwrap()
+            .service_endpoint
+            .as_deref()
+            .unwrap()
+            .trim_end_matches('/'),
+        server.base_url()
+    );
 
-    let alice_sk = SpaceSigningKey::random_p256();
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
     server
         .state()
-        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+        .register_owner_space_key(ALICE, verifying_key_for(&alice_sk));
 
     let space_uri =
         format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-{GENERATION}");
@@ -224,8 +317,8 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     )
     .unwrap();
 
-    let bob_ephemeral = P256SecretKey::generate();
-    let bob_cnf_kid = encode_p256_did_key(&bob_ephemeral.public_key());
+    let bob_ephemeral = SigningKeyPair::generate_p256().unwrap();
+    let bob_cnf_kid = bob_ephemeral.did_key().unwrap();
     let auth_resp = client
         .post(format!(
             "{}/xrpc/com.atproto.space.authorizeSpaceSync",
@@ -243,25 +336,22 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     let auth_body: Value = auth_resp.json().await.unwrap();
     let cred_jwt = auth_body["credential"].as_str().unwrap().to_string();
 
-    // Verify minted credential against host DID document via verify_delegated_space_credential
-    let resolver = StaticDidResolver::new();
-    resolver.insert(did_doc.clone());
-    let verified_claims =
-        verify_delegated_space_credential(&cred_jwt, server.service_did(), &resolver, now as u64)
-            .await
-            .expect("delegated credential verifies against spacesd DID doc");
-    assert_eq!(verified_claims.sub, space_uri);
-    assert_eq!(
-        verified_claims.cnf_kid.as_deref(),
-        Some(bob_cnf_kid.as_str())
-    );
+    // Verify minted credential signature and claims against host DID document #atproto key
+    let cred_parts: Vec<&str> = cred_jwt.split('.').collect();
+    assert_eq!(cred_parts.len(), 3);
+    let cred_sig = BASE64URL.decode(cred_parts[2]).unwrap();
+    let cred_input = format!("{}.{}", cred_parts[0], cred_parts[1]);
+    assert!(host_signing_key
+        .verify(&cred_sig, cred_input.as_bytes(), "ES256")
+        .unwrap());
+    let cred_claims: Value =
+        serde_json::from_slice(&BASE64URL.decode(cred_parts[1]).unwrap()).unwrap();
+    assert_eq!(cred_claims["iss"], server.service_did());
+    assert_eq!(cred_claims["sub"], space_uri);
+    assert_eq!(cred_claims["cnf"]["kid"], bob_cnf_kid);
 
     // Verify getSpace exposes zero member list
-    let pop_space =
-        sign_credential_request_minimal(&bob_ephemeral, &cred_jwt, server.service_did())
-            .unwrap()
-            .to_header_map()
-            .unwrap();
+    let pop_space = sign_pop(&bob_ephemeral, &cred_jwt, server.service_did());
     let space_resp = client
         .get(format!(
             "{}/xrpc/com.atproto.space.getSpace",
@@ -283,14 +373,10 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
 
     // Verify listWriters with Accept-Signature commit MAC
     let encap_commit = encapsulate_p256(&host_kem).unwrap();
-    let mut pop_writers =
-        sign_credential_request_minimal(&bob_ephemeral, &cred_jwt, server.service_did())
-            .unwrap()
-            .to_header_map()
-            .unwrap();
+    let mut pop_writers = sign_pop(&bob_ephemeral, &cred_jwt, server.service_did());
     pop_writers.insert(
         "accept-signature",
-        format_accept_signature(MacProfile::Commit, &encap_commit.key_share_did_key)
+        format_accept_signature(MacProfile::Commit, &encap_commit.key_share)
             .unwrap()
             .parse()
             .unwrap(),
@@ -316,9 +402,9 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
             .unwrap()
             .try_into()
             .unwrap();
-    verify_commit_mac(
+    verify_commit_mac_hdrs(
         &encap_commit.shared_secret,
-        &encap_commit.key_share_did_key,
+        &encap_commit.key_share,
         &writers_hdrs,
         &space_uri,
         server.service_did(),
@@ -328,10 +414,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     .expect("commit MAC verifies");
 
     // Verify listRecords & getRecord with Accept-Signature record MAC
-    let pop_list = sign_credential_request_minimal(&bob_ephemeral, &cred_jwt, server.service_did())
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let pop_list = sign_pop(&bob_ephemeral, &cred_jwt, server.service_did());
     let list_resp = client
         .get(format!(
             "{}/xrpc/com.atproto.space.listRecords",
@@ -348,14 +431,10 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     assert_eq!(list_json["records"][0]["cid"], expected_cid);
 
     let encap_rec = encapsulate_p256(&host_kem).unwrap();
-    let mut pop_get =
-        sign_credential_request_minimal(&bob_ephemeral, &cred_jwt, server.service_did())
-            .unwrap()
-            .to_header_map()
-            .unwrap();
+    let mut pop_get = sign_pop(&bob_ephemeral, &cred_jwt, server.service_did());
     pop_get.insert(
         "accept-signature",
-        format_accept_signature(MacProfile::Record, &encap_rec.key_share_did_key)
+        format_accept_signature(MacProfile::Record, &encap_rec.key_share)
             .unwrap()
             .parse()
             .unwrap(),
@@ -381,9 +460,9 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     let expected_uri = format!("{space_uri}/{ALICE}/blue.catbird.partridge.batch/3l2aaaaaaaaaa");
     assert_eq!(get_json["uri"], expected_uri);
     assert_eq!(get_json["value"], record_val);
-    verify_record_mac(
+    verify_record_mac_hdrs(
         &encap_rec.shared_secret,
-        &encap_rec.key_share_did_key,
+        &encap_rec.key_share,
         &rec_hdrs,
         &expected_uri,
         &expected_cid,
@@ -399,10 +478,10 @@ async fn spacesd_rejects_jti_replay_and_wrong_audience_or_space() {
         .unwrap();
     let client = reqwest::Client::new();
 
-    let alice_sk = SpaceSigningKey::random_p256();
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
     server
         .state()
-        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+        .register_owner_space_key(ALICE, verifying_key_for(&alice_sk));
 
     let space_a = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
     let space_b = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-2");
@@ -431,8 +510,8 @@ async fn spacesd_rejects_jti_replay_and_wrong_audience_or_space() {
         assert_eq!(resp.status(), 200);
     }
 
-    let bob_eph = P256SecretKey::generate();
-    let bob_kid = encode_p256_did_key(&bob_eph.public_key());
+    let bob_eph = SigningKeyPair::generate_p256().unwrap();
+    let bob_kid = bob_eph.did_key().unwrap();
     let now = now_secs();
 
     // (b) JTI replay rejection
@@ -539,10 +618,7 @@ async fn spacesd_rejects_jti_replay_and_wrong_audience_or_space() {
     assert_eq!(resp_wrong_sub.status(), 401);
 
     // (c) Credential minted for space_a rejected when presenting against space_b
-    let pop_a = sign_credential_request_minimal(&bob_eph, &cred_for_a, server.service_did())
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let pop_a = sign_pop(&bob_eph, &cred_for_a, server.service_did());
     let wrong_space_read = client
         .get(format!(
             "{}/xrpc/com.atproto.space.getSpace",
@@ -619,8 +695,8 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
         .unwrap();
     assert_eq!(put.status(), 200);
 
-    let bob_eph = P256SecretKey::generate();
-    let bob_kid = encode_p256_did_key(&bob_eph.public_key());
+    let bob_eph = SigningKeyPair::generate_p256().unwrap();
+    let bob_kid = bob_eph.did_key().unwrap();
     let now = now_secs();
     let cap_1 = mint_space_read_cap_jwt(
         &cap_sk,
@@ -654,10 +730,7 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
         .to_string();
 
     // Confirm read succeeds before revocation
-    let pop_before = sign_credential_request_minimal(&bob_eph, &cred_jwt, server.service_did())
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let pop_before = sign_pop(&bob_eph, &cred_jwt, server.service_did());
     let ok_read = client
         .get(format!(
             "{}/xrpc/com.atproto.space.getRecord",
@@ -699,10 +772,7 @@ async fn spacesd_owner_revocation_blocks_subsequent_sync_and_reads() {
     assert_eq!(rev_resp.status(), 200);
 
     // Previously minted credential is blocked on subsequent reads (401 CredentialRevoked)
-    let pop_after = sign_credential_request_minimal(&bob_eph, &cred_jwt, server.service_did())
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let pop_after = sign_pop(&bob_eph, &cred_jwt, server.service_did());
     let blocked_read = client
         .get(format!(
             "{}/xrpc/com.atproto.space.getRecord",
@@ -757,14 +827,14 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .unwrap();
     let client = reqwest::Client::new();
 
-    let alice_sk = SpaceSigningKey::random_p256();
-    let mallory_sk = SpaceSigningKey::random_p256();
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
+    let mallory_sk = SigningKeyPair::generate_p256().unwrap();
     server
         .state()
-        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+        .register_owner_space_key(ALICE, verifying_key_for(&alice_sk));
     server
         .state()
-        .register_owner_space_key(MALLORY, mallory_sk.verifying_key());
+        .register_owner_space_key(MALLORY, verifying_key_for(&mallory_sk));
 
     let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
     let (_, cap_pk) = derive_space_read_capability_keypair(&[0x33u8; 32], CONV_ID, 1);
@@ -954,21 +1024,20 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
     assert_eq!(del_resp.status(), 200);
 
     // Owner delegation token works on authorizeSpaceSync too
-    let alice_eph = P256SecretKey::generate();
-    let alice_kid = encode_p256_did_key(&alice_eph.public_key());
-    let now = now_secs() as u64;
-    let del_jwt = mint_space_token(
-        SpaceTokenKind::Delegation,
+    let alice_eph = SigningKeyPair::generate_p256().unwrap();
+    let alice_kid = alice_eph.did_key().unwrap();
+    let now = now_secs();
+    let alice_did = Did::parse(ALICE).unwrap();
+    let space_ref = SpaceRef::parse(&space_uri).unwrap();
+    let del_jwt = mint_delegation_token(
         &alice_sk,
-        &SpaceTokenClaims {
-            iss: ALICE.to_string(),
-            sub: space_uri.clone(),
-            aud: Some(format!("{ALICE}#atproto_pds")),
-            iat: now,
-            exp: now + 60,
-            jti: "owner-del-001".to_string(),
-            cnf_kid: None,
-        },
+        &alice_did,
+        &alice_did,
+        &space_ref,
+        now,
+        now + 60,
+        Some("owner-del-001"),
+        Some("#atproto"),
     )
     .unwrap();
     let owner_sync = client
@@ -990,10 +1059,7 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .unwrap()
         .to_string();
 
-    let pop = sign_credential_request_minimal(&alice_eph, &owner_cred, server.service_did())
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let pop = sign_pop(&alice_eph, &owner_cred, server.service_did());
     let deleted_get = client
         .get(format!(
             "{}/xrpc/com.atproto.space.getRecord",
@@ -1022,14 +1088,8 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
     let db_path = tmp.path().to_path_buf();
 
     // Stand up a tiny did:web identity server for Alice so spacesd resolves her key over HTTP
-    let alice_sk = SpaceSigningKey::random_p256();
-    let alice_pk_multibase = match alice_sk.verifying_key() {
-        atproto_spaces::tokens::SpaceVerifyingKey::P256(vk) => {
-            let dk = encode_p256_did_key(&p256::PublicKey::from(&vk));
-            dk.strip_prefix("did:key:").unwrap().to_string()
-        }
-        _ => unreachable!(),
-    };
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
+    let alice_pk_multibase = multibase_for(&alice_sk);
     let id_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let id_addr = id_listener.local_addr().unwrap();
     let alice_did = format!("did:web:127.0.0.1%3A{}", id_addr.port());
@@ -1119,8 +1179,8 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
     let server2 = SpacesdServer::start_ephemeral("did:web:persist.example", &db_path)
         .await
         .unwrap();
-    let bob_eph = P256SecretKey::generate();
-    let bob_kid = encode_p256_did_key(&bob_eph.public_key());
+    let bob_eph = SigningKeyPair::generate_p256().unwrap();
+    let bob_kid = bob_eph.did_key().unwrap();
     let now = now_secs();
     let cap_proof = mint_space_read_cap_jwt(
         &cap_sk,
@@ -1153,10 +1213,7 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
         .unwrap()
         .to_string();
 
-    let pop = sign_credential_request_minimal(&bob_eph, &cred_jwt, server2.service_did())
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let pop = sign_pop(&bob_eph, &cred_jwt, server2.service_did());
     let get_resp = client
         .get(format!(
             "{}/xrpc/com.atproto.space.getRecord",
@@ -1180,18 +1237,11 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
     id_handle.abort();
 }
 
-fn mint_custom_es256_jwt(sk: &SpaceSigningKey, header: Value, claims: Value) -> String {
+fn mint_custom_es256_jwt(sk: &SigningKeyPair, header: Value, claims: Value) -> String {
     let hdr = BASE64URL.encode(serde_json::to_vec(&header).unwrap());
     let payload = BASE64URL.encode(serde_json::to_vec(&claims).unwrap());
     let signing_input = format!("{hdr}.{payload}");
-    let p256_sig = match sk {
-        SpaceSigningKey::P256 { signing_key, .. } => {
-            use p256::ecdsa::signature::Signer as _;
-            let sig: p256::ecdsa::Signature = signing_key.sign(signing_input.as_bytes());
-            sig.normalize_s().to_bytes().to_vec()
-        }
-        _ => unreachable!(),
-    };
+    let p256_sig = sk.sign(signing_input.as_bytes()).unwrap();
     format!("{signing_input}.{}", BASE64URL.encode(p256_sig))
 }
 
@@ -1210,10 +1260,10 @@ async fn spacesd_enforces_strict_owner_jwt_claims_and_jti_replay_across_mutating
         .unwrap();
     let client = reqwest::Client::new();
 
-    let alice_sk = SpaceSigningKey::random_p256();
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
     server
         .state()
-        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+        .register_owner_space_key(ALICE, verifying_key_for(&alice_sk));
 
     let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
     let (_, cap_pk) = derive_space_read_capability_keypair(&[0x44u8; 32], CONV_ID, 1);
@@ -1497,8 +1547,8 @@ async fn spacesd_enforces_strict_owner_jwt_claims_and_jti_replay_across_mutating
         401
     );
 
-    let alice_eph = P256SecretKey::generate();
-    let alice_kid = encode_p256_did_key(&alice_eph.public_key());
+    let alice_eph = SigningKeyPair::generate_p256().unwrap();
+    let alice_kid = alice_eph.did_key().unwrap();
     let sync_jwt = mint_owner_es256_bearer(
         &alice_sk,
         ALICE,
@@ -1729,17 +1779,17 @@ async fn spacesd_persists_credential_revocation_and_fails_closed_across_restart_
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_path_buf();
     let service_did = "did:web:persistent-keys.example";
-    let signing_key = SpaceSigningKey::random_p256();
+    let signing_key = SigningKeyPair::generate_p256().unwrap();
     let kem_key = P256SecretKey::generate();
-    let alice_sk = SpaceSigningKey::random_p256();
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
     let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
     let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0xcd; 32], CONV_ID, 1);
     let client = reqwest::Client::new();
 
-    let bob_eph = P256SecretKey::generate();
-    let bob_kid = encode_p256_did_key(&bob_eph.public_key());
-    let alice_eph = P256SecretKey::generate();
-    let alice_kid = encode_p256_did_key(&alice_eph.public_key());
+    let bob_eph = SigningKeyPair::generate_p256().unwrap();
+    let bob_kid = bob_eph.did_key().unwrap();
+    let alice_eph = SigningKeyPair::generate_p256().unwrap();
+    let alice_kid = alice_eph.did_key().unwrap();
 
     // Start first daemon instance with persistent keys
     let (bob_cred_jwt, alice_cred_jwt) = {
@@ -1747,7 +1797,7 @@ async fn spacesd_persists_credential_revocation_and_fails_closed_across_restart_
             SpacesdState::with_keys(service_did, signing_key.clone(), kem_key.clone(), &db_path)
                 .unwrap(),
         );
-        state1.register_owner_space_key(ALICE, alice_sk.verifying_key());
+        state1.register_owner_space_key(ALICE, verifying_key_for(&alice_sk));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
@@ -1900,10 +1950,7 @@ async fn spacesd_persists_credential_revocation_and_fails_closed_across_restart_
     });
 
     // Bob's previously issued capability-backed credential fails with 401 CredentialRevoked
-    let bob_pop = sign_credential_request_minimal(&bob_eph, &bob_cred_jwt, service_did)
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let bob_pop = sign_pop(&bob_eph, &bob_cred_jwt, service_did);
     let bob_read = client
         .get(format!("{base_url2}/xrpc/com.atproto.space.getRecord"))
         .query(&[
@@ -1923,10 +1970,7 @@ async fn spacesd_persists_credential_revocation_and_fails_closed_across_restart_
     );
 
     // Alice's owner-issued credential (stored with NULL cap_pubkey_hex) still works after restart
-    let alice_pop = sign_credential_request_minimal(&alice_eph, &alice_cred_jwt, service_did)
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let alice_pop = sign_pop(&alice_eph, &alice_cred_jwt, service_did);
     let alice_read = client
         .get(format!("{base_url2}/xrpc/com.atproto.space.getRecord"))
         .query(&[
@@ -1942,25 +1986,21 @@ async fn spacesd_persists_credential_revocation_and_fails_closed_across_restart_
     assert_eq!(alice_read.status(), 200);
 
     // Unknown cred_jti minted out-of-band with the same signing key fails closed with 401 CredentialRevoked
-    let now_u64 = now_secs() as u64;
-    let unknown_cred = atproto_spaces::tokens::mint_delegated_space_credential(
+    let now_i64 = now_secs();
+    let svc_did = Did::parse(service_did).unwrap();
+    let sp_ref = SpaceRef::parse(&space_uri).unwrap();
+    let unknown_cred = mint_credential_token(
         &signing_key,
-        &SpaceTokenClaims {
-            iss: service_did.to_string(),
-            sub: space_uri.clone(),
-            aud: None,
-            iat: now_u64,
-            exp: now_u64 + 600,
-            jti: "unknown-unbound-jti".to_string(),
-            cnf_kid: Some(bob_kid.clone()),
-        },
-        service_did,
+        &svc_did,
+        &sp_ref,
+        &bob_kid,
+        now_i64,
+        now_i64 + 600,
+        Some("unknown-unbound-jti"),
+        Some("#atproto"),
     )
     .unwrap();
-    let unknown_pop = sign_credential_request_minimal(&bob_eph, &unknown_cred, service_did)
-        .unwrap()
-        .to_header_map()
-        .unwrap();
+    let unknown_pop = sign_pop(&bob_eph, &unknown_cred, service_did);
     let unknown_read = client
         .get(format!("{base_url2}/xrpc/com.atproto.space.getRecord"))
         .query(&[
@@ -2033,7 +2073,7 @@ async fn spacesd_rejects_did_web_http_redirects_without_following_location() {
         .unwrap();
     let client = reqwest::Client::new();
     let owner_did = format!("did:web:127.0.0.1%3A{}", redirect_addr.port());
-    let sk = SpaceSigningKey::random_p256();
+    let sk = SigningKeyPair::generate_p256().unwrap();
     let jwt = mint_owner_es256_bearer(
         &sk,
         &owner_did,
@@ -2107,7 +2147,7 @@ async fn spacesd_aborts_oversized_streaming_did_document_without_buffering_full_
         .unwrap();
     let client = reqwest::Client::new();
     let owner_did = format!("did:web:127.0.0.1%3A{}", stream_addr.port());
-    let sk = SpaceSigningKey::random_p256();
+    let sk = SigningKeyPair::generate_p256().unwrap();
     let jwt = mint_owner_es256_bearer(
         &sk,
         &owner_did,
@@ -2144,15 +2184,9 @@ async fn spacesd_aborts_oversized_streaming_did_document_without_buffering_full_
 async fn spacesd_limits_unauthenticated_invalid_signature_to_single_did_fetch_on_cache_miss() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let real_owner_sk = SpaceSigningKey::random_p256();
-    let forged_sk = SpaceSigningKey::random_p256();
-    let real_pk_multibase = match real_owner_sk.verifying_key() {
-        atproto_spaces::tokens::SpaceVerifyingKey::P256(vk) => {
-            let dk = encode_p256_did_key(&p256::PublicKey::from(&vk));
-            dk.strip_prefix("did:key:").unwrap().to_string()
-        }
-        _ => unreachable!(),
-    };
+    let real_owner_sk = SigningKeyPair::generate_p256().unwrap();
+    let forged_sk = SigningKeyPair::generate_p256().unwrap();
+    let real_pk_multibase = multibase_for(&real_owner_sk);
 
     let fetch_count = Arc::new(AtomicUsize::new(0));
     let fetch_count_clone = Arc::clone(&fetch_count);
@@ -2273,7 +2307,7 @@ async fn spacesd_blocks_loopback_did_web_by_default() {
 
     let client = reqwest::Client::new();
     let owner_did = format!("did:web:127.0.0.1%3A{}", id_addr.port());
-    let sk = SpaceSigningKey::random_p256();
+    let sk = SigningKeyPair::generate_p256().unwrap();
     let jwt = mint_owner_es256_bearer(
         &sk,
         &owner_did,
@@ -2319,13 +2353,13 @@ async fn spacesd_sql_pagination_exclude_values_and_commitments_across_lifecycle(
         .bytes()
         .await
         .unwrap();
-    let did_doc = DidDocument::parse_json(server.service_did(), &did_doc_bytes).unwrap();
-    let host_kem = did_doc.atproto_kem_did_key.clone().unwrap();
+    let did_doc = SpaceDidDocument::from_json_bytes(&did_doc_bytes).unwrap();
+    let (_, host_kem) = extract_kem_key(&did_doc).unwrap();
 
-    let alice_sk = SpaceSigningKey::random_p256();
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
     server
         .state()
-        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+        .register_owner_space_key(ALICE, verifying_key_for(&alice_sk));
 
     let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-page");
     let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x42u8; 32], CONV_ID, 7);
@@ -2425,8 +2459,8 @@ async fn spacesd_sql_pagination_exclude_values_and_commitments_across_lifecycle(
     let (cid_b3, last_rev) = put_record("app.bsky.feed.post", "3l2aaaaaaaaa3", 5).await;
 
     // Authorize sync and verify spaceRev matches latest_rev.
-    let bob_eph = P256SecretKey::generate();
-    let bob_kid = encode_p256_did_key(&bob_eph.public_key());
+    let bob_eph = SigningKeyPair::generate_p256().unwrap();
+    let bob_kid = bob_eph.did_key().unwrap();
     let now = now_secs();
     let cap_proof = mint_space_read_cap_jwt(
         &cap_sk,
@@ -2470,10 +2504,7 @@ async fn spacesd_sql_pagination_exclude_values_and_commitments_across_lifecycle(
     let mut got_asc = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let pop = sign_credential_request_minimal(&bob_eph, &cred_jwt, server.service_did())
-            .unwrap()
-            .to_header_map()
-            .unwrap();
+        let pop = sign_pop(&bob_eph, &cred_jwt, server.service_did());
         let mut query = vec![
             ("space", space_uri.clone()),
             ("repo", ALICE.to_string()),
@@ -2520,10 +2551,7 @@ async fn spacesd_sql_pagination_exclude_values_and_commitments_across_lifecycle(
     let mut got_post_desc = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let pop = sign_credential_request_minimal(&bob_eph, &cred_jwt, server.service_did())
-            .unwrap()
-            .to_header_map()
-            .unwrap();
+        let pop = sign_pop(&bob_eph, &cred_jwt, server.service_did());
         let mut query = vec![
             ("space", space_uri.clone()),
             ("repo", ALICE.to_string()),
@@ -2567,27 +2595,24 @@ async fn spacesd_sql_pagination_exclude_values_and_commitments_across_lifecycle(
     );
 
     // Verify listWriters snapshot commitment matches manual LtHash recomputation
-    let mut expected_alice_lt = atproto_spaces::lthash::LtHash::empty();
+    let mut expected_alice_lt = LtHash::empty();
     for (col, rkey, cid_str) in &expected_asc {
         let cid: cid::Cid = cid_str.parse().unwrap();
         expected_alice_lt.add_record(col, rkey, &cid);
     }
     let expected_alice_commit = expected_alice_lt.commitment();
-    let mut expected_inv_lt = atproto_spaces::lthash::LtHash::empty();
-    expected_inv_lt
-        .add_inventory_entry(ALICE, &last_rev, &last_rev, &expected_alice_commit)
-        .unwrap();
+    let mut expected_inv_lt = LtHash::empty();
+    let inv_elem =
+        compute_inventory_element_hash(ALICE, &last_rev, &last_rev, &expected_alice_commit)
+            .unwrap();
+    expected_inv_lt.add(&inv_elem);
     let expected_inv_commit = expected_inv_lt.commitment();
 
     let encap_commit = encapsulate_p256(&host_kem).unwrap();
-    let mut pop_writers =
-        sign_credential_request_minimal(&bob_eph, &cred_jwt, server.service_did())
-            .unwrap()
-            .to_header_map()
-            .unwrap();
+    let mut pop_writers = sign_pop(&bob_eph, &cred_jwt, server.service_did());
     pop_writers.insert(
         "accept-signature",
-        format_accept_signature(MacProfile::Commit, &encap_commit.key_share_did_key)
+        format_accept_signature(MacProfile::Commit, &encap_commit.key_share)
             .unwrap()
             .parse()
             .unwrap(),
@@ -2619,9 +2644,9 @@ async fn spacesd_sql_pagination_exclude_values_and_commitments_across_lifecycle(
             .try_into()
             .unwrap();
     assert_eq!(inv_data, expected_inv_commit);
-    verify_commit_mac(
+    verify_commit_mac_hdrs(
         &encap_commit.shared_secret,
-        &encap_commit.key_share_did_key,
+        &encap_commit.key_share,
         &writers_hdrs,
         &space_uri,
         server.service_did(),
@@ -2716,11 +2741,11 @@ async fn spacesd_upgrades_pre_migration_db_and_serves_paginated_writers_across_r
             .bytes()
             .await
             .unwrap();
-        let did_doc = DidDocument::parse_json(server.service_did(), &did_doc_bytes).unwrap();
-        let host_kem = did_doc.atproto_kem_did_key.clone().unwrap();
+        let did_doc = SpaceDidDocument::from_json_bytes(&did_doc_bytes).unwrap();
+        let (_, host_kem) = extract_kem_key(&did_doc).unwrap();
 
-        let eph = P256SecretKey::generate();
-        let kid = encode_p256_did_key(&eph.public_key());
+        let eph = SigningKeyPair::generate_p256().unwrap();
+        let kid = eph.did_key().unwrap();
         let now = now_secs();
         let cap_proof = mint_space_read_cap_jwt(
             &cap_sk,
@@ -2757,13 +2782,10 @@ async fn spacesd_upgrades_pre_migration_db_and_serves_paginated_writers_across_r
         let mut snap_cursor: Option<String> = None;
         let commit_b64 = loop {
             let encap = encapsulate_p256(&host_kem).unwrap();
-            let mut pop = sign_credential_request_minimal(&eph, &cred, server.service_did())
-                .unwrap()
-                .to_header_map()
-                .unwrap();
+            let mut pop = sign_pop(&eph, &cred, server.service_did());
             pop.insert(
                 "accept-signature",
-                format_accept_signature(MacProfile::Commit, &encap.key_share_did_key)
+                format_accept_signature(MacProfile::Commit, &encap.key_share)
                     .unwrap()
                     .parse()
                     .unwrap(),
@@ -2808,10 +2830,7 @@ async fn spacesd_upgrades_pre_migration_db_and_serves_paginated_writers_across_r
         let mut inc_dids = Vec::new();
         let mut inc_cursor: Option<String> = None;
         loop {
-            let pop = sign_credential_request_minimal(&eph, &cred, server.service_did())
-                .unwrap()
-                .to_header_map()
-                .unwrap();
+            let pop = sign_pop(&eph, &cred, server.service_did());
             let mut query = vec![("space", space_uri.clone()), ("limit", "2".to_string())];
             if let Some(c) = &inc_cursor {
                 query.push(("cursor", c.clone()));

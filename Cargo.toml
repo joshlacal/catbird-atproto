@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "atproto-spaces", "atproto-spacesd"]
+members = [".", "atproto-spacesd"]
 
 [package]
 name = "catbird-atproto"

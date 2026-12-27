@@ -6,7 +6,6 @@ on:
   pull_request:
     paths:
       - 'src/**'
-      - 'atproto-spaces/**'
       - 'atproto-spacesd/**'
       - 'tests/**'
       - 'Cargo.*'
@@ -79,17 +78,14 @@ jobs:
       - name: Verify chat recovery, Circle and Space contracts
         working-directory: catbird-atproto
         run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test blue_catbird_circle_surface --test com_atproto_space_surface
-      - name: Verify the Petrel-backed Spaces compatibility library
+      - name: Test the standalone Spaces service and verify dependency isolation
         working-directory: catbird-atproto
         run: |
-          cargo test --locked -p atproto-spaces
-          tree=$(cargo tree --locked -p atproto-spaces -e normal,build)
+          cargo test --locked -p atproto-spacesd
+          tree=$(cargo tree --locked -p atproto-spacesd -e normal,build)
           if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
             exit 1
           fi
-      - name: Test the standalone Spaces service
-        working-directory: catbird-atproto
-        run: cargo test --locked -p atproto-spacesd
       - name: Compile the matching native client against this SDK
         working-directory: catbird-mls
         run: cargo check --lib

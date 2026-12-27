@@ -6,25 +6,34 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod capability;
 pub mod db;
+pub mod did_url;
 pub mod handlers;
+pub mod lthash;
 
 pub use auth::OwnerVerifyingKey;
+pub use capability::{
+    derive_space_read_capability_keypair, mint_space_read_cap_jwt, verify_space_read_cap_jwt,
+    SpaceReadCapClaims, SPACE_READ_CAP_MAX_LIFETIME_SECS, SPACE_READ_CAP_SALT, SPACE_READ_CAP_TYP,
+};
 pub use db::SpacesdDb;
 
-use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver, DEFAULT_PLC_DIRECTORY_URL};
-use atproto_spaces::did_url::is_non_global_ip;
-use atproto_spaces::kem::P256SecretKey;
-use atproto_spaces::signature_replay::InMemorySignatureReplayCache;
-use atproto_spaces::tokens::{SpaceSigningKey, SpaceVerifyingKey};
-use atproto_spaces::{is_atproto_did, SpacesError};
 use auth::ResolvedOwnerKey;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use did_url::is_non_global_ip;
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use p256::elliptic_curve::Generate;
+use p256::SecretKey as P256SecretKey;
+use petrel_core::Did;
+use petrel_crypto::ATProtoJWTVerificationKey;
+use petrel_spaces::{
+    InMemorySignatureReplayCache, SigningKeyPair, SpaceError, DEFAULT_PLC_DIRECTORY_URL,
+    DEFAULT_REPLAY_MAX_ENTRIES,
+};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::collections::HashMap;
@@ -91,7 +100,18 @@ impl SpacesdError {
         }
     }
 
-    pub(crate) fn from_spaces_error(status: StatusCode, err: SpacesError) -> Self {
+    pub(crate) fn from_spaces_error(status: StatusCode, err: SpaceError) -> Self {
+        Self::Http {
+            status,
+            code: err.atproto_error_name(),
+            message: err.to_string(),
+        }
+    }
+
+    pub(crate) fn from_capability_error(
+        status: StatusCode,
+        err: capability::CapabilityError,
+    ) -> Self {
         Self::Http {
             status,
             code: err.atproto_error_name(),
@@ -267,13 +287,16 @@ fn build_did_http_client(allow_loopback: Arc<AtomicBool>) -> Result<reqwest::Cli
         .map_err(|e| SpacesdError::Internal(format!("build DID HTTP client: {e}")))
 }
 
+pub(crate) fn is_atproto_did(did: &str) -> bool {
+    Did::parse(did).is_ok() && (did.starts_with("did:plc:") || did.starts_with("did:web:"))
+}
+
 pub struct SpacesdState {
     pub service_did: String,
-    pub signing_key: SpaceSigningKey,
+    pub signing_key: SigningKeyPair,
     pub kem_key: P256SecretKey,
     pub(crate) db: db::DbPool,
     pub(crate) endpoint_url: RwLock<String>,
-    pub(crate) self_key_resolver: StaticDidResolver,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
     pub(crate) remote_owner_keys: RwLock<RemoteOwnerKeyCache>,
     pub(crate) signature_replay_cache: InMemorySignatureReplayCache,
@@ -295,14 +318,15 @@ impl SpacesdState {
                 format!("service_did must be a did:plc or did:web DID: {service_did}"),
             ));
         }
-        let signing_key = SpaceSigningKey::random_p256();
+        let signing_key = SigningKeyPair::generate_p256()
+            .map_err(|e| SpacesdError::Internal(format!("generate signing key: {e}")))?;
         let kem_key = P256SecretKey::generate();
         Self::with_keys(service_did, signing_key, kem_key, db_target)
     }
 
     pub fn with_keys(
         service_did: impl Into<String>,
-        signing_key: SpaceSigningKey,
+        signing_key: SigningKeyPair,
         kem_key: P256SecretKey,
         db_target: impl Into<SpacesdDb>,
     ) -> Result<Self, SpacesdError> {
@@ -317,14 +341,6 @@ impl SpacesdState {
         let db = db::DbPool::open(&target)?;
         let default_endpoint = derive_default_endpoint(&service_did);
 
-        let self_key_resolver = StaticDidResolver::new();
-        self_key_resolver.insert(DidDocument::with_keys(
-            &service_did,
-            signing_key.verifying_key(),
-            None,
-            &default_endpoint,
-        ));
-
         let allow_loopback_dns = Arc::new(AtomicBool::new(false));
         let http_client = build_did_http_client(Arc::clone(&allow_loopback_dns))?;
 
@@ -334,14 +350,13 @@ impl SpacesdState {
             kem_key,
             db,
             endpoint_url: RwLock::new(default_endpoint),
-            self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
             remote_owner_keys: RwLock::new(RemoteOwnerKeyCache::new(
                 DEFAULT_REMOTE_OWNER_KEY_CACHE_CAPACITY,
                 Duration::from_secs(DEFAULT_REMOTE_OWNER_KEY_CACHE_TTL_SECS),
                 Duration::from_secs(DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS),
             )),
-            signature_replay_cache: InMemorySignatureReplayCache::new(),
+            signature_replay_cache: InMemorySignatureReplayCache::new(DEFAULT_REPLAY_MAX_ENTRIES),
             http_client,
             plc_directory_url: DEFAULT_PLC_DIRECTORY_URL.to_string(),
             allow_insecure_http_did_web: false,
@@ -366,7 +381,11 @@ impl SpacesdState {
         self.allow_loopback_dns.store(allow, Ordering::Relaxed);
     }
 
-    pub fn register_owner_space_key(&self, owner_did: impl Into<String>, key: SpaceVerifyingKey) {
+    pub fn register_owner_space_key(
+        &self,
+        owner_did: impl Into<String>,
+        key: ATProtoJWTVerificationKey,
+    ) {
         self.owner_keys
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -652,19 +671,20 @@ pub(crate) fn now_unix_i64() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atproto_spaces::http_signature::sign_credential_request_minimal;
-    use atproto_spaces::kem::encode_p256_did_key;
-    use atproto_spaces::tokens::{mint_delegated_space_credential, SpaceTokenClaims};
     use axum::body::to_bytes;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
     use ed25519_dalek::{Signer as _, SigningKey};
+    use petrel_core::{Did, SpaceRef};
+    use petrel_spaces::{mint_credential_token, sign_credential_request_minimal};
     use rusqlite::Connection;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn dummy_owner_key() -> Vec<ResolvedOwnerKey> {
+        let kp = SigningKeyPair::generate_p256().unwrap();
+        let vk = ATProtoJWTVerificationKey::P256(kp.public_key());
         vec![ResolvedOwnerKey {
             kid: Some("#atproto".to_string()),
-            key: OwnerVerifyingKey::Space(SpaceSigningKey::random_p256().verifying_key()),
+            key: OwnerVerifyingKey::Space(vk),
         }]
     }
 
@@ -914,22 +934,21 @@ mod tests {
         }
 
         // Mint a delegated read credential for the Space and record its SQLite binding.
-        let cred_key = P256SecretKey::generate();
-        let cred_did_key = encode_p256_did_key(&cred_key.public_key());
+        let cred_key = SigningKeyPair::generate_p256().unwrap();
+        let cred_did_key = cred_key.did_key().unwrap();
         let now = now_unix_u64();
         let cred_jti = uuid::Uuid::new_v4().to_string();
-        let cred_jwt = mint_delegated_space_credential(
+        let iss_did = Did::parse(server.service_did()).unwrap();
+        let space_ref = SpaceRef::parse(&space_uri).unwrap();
+        let cred_jwt = mint_credential_token(
             &server.state().signing_key,
-            &SpaceTokenClaims {
-                iss: server.service_did().to_string(),
-                sub: space_uri.clone(),
-                aud: None,
-                iat: now,
-                exp: now + 300,
-                jti: cred_jti.clone(),
-                cnf_kid: Some(cred_did_key),
-            },
-            server.service_did(),
+            &iss_did,
+            &space_ref,
+            &cred_did_key,
+            now as i64,
+            (now + 300) as i64,
+            Some(&cred_jti),
+            Some("#atproto"),
         )
         .unwrap();
         server
@@ -971,9 +990,10 @@ mod tests {
                     ),
                     _ => format!("/xrpc/com.atproto.space.getSpace?space={space_uri}"),
                 };
-                let hdrs = sign_credential_request_minimal(&cred_key, &cred_jwt, &service_did)
+                let mut hdrs = http::HeaderMap::new();
+                sign_credential_request_minimal(&cred_jwt, &cred_key, &service_did)
                     .unwrap()
-                    .to_header_map()
+                    .apply_to_header_map(&mut hdrs)
                     .unwrap();
                 let mut req = client.get(format!("{base}{path}"));
                 for (k, v) in hdrs.iter() {
