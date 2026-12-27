@@ -17,13 +17,14 @@ use atproto_spaces::kem::P256SecretKey;
 use atproto_spaces::signature_replay::InMemorySignatureReplayCache;
 use atproto_spaces::tokens::{SpaceSigningKey, SpaceVerifyingKey};
 use atproto_spaces::{is_atproto_did, SpacesError};
+use auth::ResolvedOwnerKey;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use p256::elliptic_curve::Generate;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -105,14 +106,17 @@ impl IntoResponse for SpacesdError {
                 })),
             )
                 .into_response(),
-            Self::Sqlite(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "error": "InternalServerError",
-                    "message": e.to_string(),
-                })),
-            )
-                .into_response(),
+            Self::Sqlite(e) => {
+                eprintln!("atproto-spacesd sqlite error: {e}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": "InternalServerError",
+                        "message": "internal database error",
+                    })),
+                )
+                    .into_response()
+            }
             Self::Internal(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
@@ -132,9 +136,8 @@ pub struct SpacesdState {
     pub(crate) db: Mutex<Connection>,
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) self_key_resolver: StaticDidResolver,
-    pub(crate) owner_keys: RwLock<HashMap<String, Vec<OwnerVerifyingKey>>>,
-    pub(crate) remote_owner_keys: RwLock<HashMap<String, Vec<OwnerVerifyingKey>>>,
-    pub(crate) cred_cap_bindings: RwLock<HashMap<String, (String, String, u64)>>,
+    pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
+    pub(crate) remote_owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
     pub(crate) signature_replay_cache: InMemorySignatureReplayCache,
     pub(crate) http_client: reqwest::Client,
     pub(crate) plc_directory_url: String,
@@ -192,7 +195,6 @@ impl SpacesdState {
             self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
             remote_owner_keys: RwLock::new(HashMap::new()),
-            cred_cap_bindings: RwLock::new(HashMap::new()),
             signature_replay_cache: InMemorySignatureReplayCache::new(),
             http_client: reqwest::Client::new(),
             plc_directory_url: DEFAULT_PLC_DIRECTORY_URL.to_string(),
@@ -222,7 +224,10 @@ impl SpacesdState {
             .unwrap_or_else(|e| e.into_inner())
             .entry(owner_did.into())
             .or_default()
-            .push(OwnerVerifyingKey::Space(key));
+            .push(ResolvedOwnerKey {
+                kid: Some("#atproto".to_string()),
+                key: OwnerVerifyingKey::Space(key),
+            });
     }
 
     pub fn register_owner_ed25519_key(&self, owner_did: impl Into<String>, key: EdVerifyingKey) {
@@ -231,10 +236,13 @@ impl SpacesdState {
             .unwrap_or_else(|e| e.into_inner())
             .entry(owner_did.into())
             .or_default()
-            .push(OwnerVerifyingKey::Ed25519(key));
+            .push(ResolvedOwnerKey {
+                kid: Some("#atproto".to_string()),
+                key: OwnerVerifyingKey::Ed25519(key),
+            });
     }
 
-    pub(crate) fn owner_keys_for(&self, did: &str) -> Option<Vec<OwnerVerifyingKey>> {
+    pub(crate) fn owner_keys_for(&self, did: &str) -> Option<Vec<ResolvedOwnerKey>> {
         self.owner_keys
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -242,7 +250,7 @@ impl SpacesdState {
             .cloned()
     }
 
-    pub(crate) fn cached_remote_owner_keys(&self, did: &str) -> Option<Vec<OwnerVerifyingKey>> {
+    pub(crate) fn cached_remote_owner_keys(&self, did: &str) -> Option<Vec<ResolvedOwnerKey>> {
         self.remote_owner_keys
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -250,27 +258,36 @@ impl SpacesdState {
             .cloned()
     }
 
-    pub(crate) fn cache_remote_owner_keys(&self, did: &str, keys: Vec<OwnerVerifyingKey>) {
+    pub(crate) fn cache_remote_owner_keys(&self, did: &str, keys: Vec<ResolvedOwnerKey>) {
         self.remote_owner_keys
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(did.to_string(), keys);
     }
 
-    pub(crate) fn record_credential_cap_binding(
+    pub(crate) fn record_credential_binding(
         &self,
-        cred_jti: String,
-        space_uri: String,
-        cap_pubkey_hex: String,
+        cred_jti: &str,
+        space_uri: &str,
+        cap_pubkey_hex: Option<&str>,
         exp: u64,
-    ) {
-        let now = now_unix_u64();
-        let mut guard = self
-            .cred_cap_bindings
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, (_, _, e)| *e > now);
-        guard.insert(cred_jti, (space_uri, cap_pubkey_hex, exp));
+        now_secs: u64,
+    ) -> Result<(), SpacesdError> {
+        let now_i64 = i64::try_from(now_secs).unwrap_or(i64::MAX);
+        let exp_i64 = i64::try_from(exp).unwrap_or(i64::MAX);
+        let mut db = self.db.lock().expect("spacesd db mutex poisoned");
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM space_credential_bindings WHERE expires_at <= ?1",
+            params![now_i64],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO space_credential_bindings (cred_jti, space_uri, cap_pubkey_hex, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![cred_jti, space_uri, cap_pubkey_hex, exp_i64],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn ensure_credential_not_revoked(
@@ -279,35 +296,43 @@ impl SpacesdState {
         space_uri: &str,
         now_secs: u64,
     ) -> Result<(), SpacesdError> {
-        let binding = {
-            let guard = self
-                .cred_cap_bindings
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.get(cred_jti).cloned()
-        };
+        let now_i64 = i64::try_from(now_secs).unwrap_or(i64::MAX);
+        let db = self.db.lock().expect("spacesd db mutex poisoned");
+        let binding: Option<(String, Option<String>, i64)> = db
+            .query_row(
+                "SELECT space_uri, cap_pubkey_hex, expires_at
+                   FROM space_credential_bindings
+                  WHERE cred_jti = ?1",
+                params![cred_jti],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
         let Some((bound_space, cap_pubkey_hex, exp)) = binding else {
-            return Ok(());
+            return Err(SpacesdError::unauthorized(
+                "CredentialRevoked",
+                "credential binding not found",
+            ));
         };
-        if exp <= now_secs || bound_space != space_uri {
+        if exp <= now_i64 || bound_space != space_uri {
             return Err(SpacesdError::unauthorized(
                 "CredentialRevoked",
                 "credential is expired or unbound",
             ));
         }
-        let db = self.db.lock().expect("spacesd db mutex poisoned");
-        let revoked: Option<i64> = db
-            .query_row(
-                "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
-                params![space_uri, cap_pubkey_hex],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if revoked != Some(0) {
-            return Err(SpacesdError::unauthorized(
-                "CredentialRevoked",
-                "granting read capability has been revoked",
-            ));
+        if let Some(cap_pubkey_hex) = cap_pubkey_hex {
+            let revoked: Option<i64> = db
+                .query_row(
+                    "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
+                    params![space_uri, cap_pubkey_hex],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if revoked != Some(0) {
+                return Err(SpacesdError::unauthorized(
+                    "CredentialRevoked",
+                    "granting read capability has been revoked",
+                ));
+            }
         }
         Ok(())
     }
@@ -461,4 +486,63 @@ pub(crate) fn now_unix_u64() -> u64 {
 
 pub(crate) fn now_unix_i64() -> i64 {
     now_unix_u64() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn sqlite_error_response_is_sanitized() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sql_err = conn
+            .execute("SELECT * FROM nonexistent_secret_table_name", [])
+            .unwrap_err();
+        let raw_msg = sql_err.to_string();
+        assert!(raw_msg.contains("nonexistent_secret_table_name"));
+
+        let resp = SpacesdError::Sqlite(sql_err).into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let body = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"], "InternalServerError");
+        assert_eq!(parsed["message"], "internal database error");
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(!body_str.contains("nonexistent_secret_table_name"));
+        assert!(!body_str.to_lowercase().contains("sqlite"));
+    }
+
+    #[test]
+    fn record_credential_binding_prunes_expired_rows() {
+        let state = SpacesdState::new("did:web:prune.example", ":memory:").unwrap();
+        let space =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/c1";
+
+        state
+            .record_credential_binding("expired-jti", space, None, 100, 50)
+            .unwrap();
+        state
+            .record_credential_binding("active-jti", space, None, 500, 200)
+            .unwrap();
+
+        let db = state.db.lock().unwrap();
+        let count_expired: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM space_credential_bindings WHERE cred_jti = 'expired-jti'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let count_active: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM space_credential_bindings WHERE cred_jti = 'active-jti'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_expired, 0);
+        assert_eq!(count_active, 1);
+    }
 }
