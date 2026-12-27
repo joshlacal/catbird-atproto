@@ -15,6 +15,19 @@ fn clean_chat_namespace_exports_representative_dtos() {
 
 #[cfg(feature = "namespace-bluecatbird")]
 #[test]
+fn approval_device_limit_is_typed_and_preserves_its_message() {
+    use catbird_atproto::blue_catbird::chat::approve_device::ApproveDeviceError;
+
+    let wire = serde_json::json!({"error": "DeviceLimitReached", "message": "limit"});
+    let error: ApproveDeviceError = serde_json::from_value(wire.clone()).unwrap();
+    assert!(
+        matches!(&error, ApproveDeviceError::DeviceLimitReached(Some(msg)) if msg.as_str() == "limit")
+    );
+    assert_eq!(serde_json::to_value(error).unwrap(), wire);
+}
+
+#[cfg(feature = "namespace-bluecatbird")]
+#[test]
 fn signed_operation_expiry_is_typed_and_preserves_its_message() {
     use catbird_atproto::blue_catbird::chat::submit_transition::SubmitTransitionError;
 

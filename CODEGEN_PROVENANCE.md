@@ -30,7 +30,32 @@ cargo clippy --locked --all-targets --all-features
 
 `Scripts/regenerate.py` runs the generator into temporary staging. It then gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` modules in `com_atproto.rs` behind the `namespace-atproto-space` feature. The generator has no option to put a module behind a Cargo feature. The wrapper then formats the files with `rustfmt --edition 2021` and marks up schema labels, quoted placeholders and example URLs in `///` comments for rustdoc. `generate` then replaces `src/generated` and keeps the previous tree in the temporary directory. `check` compares every generated file, including unexpected stale files, with the committed tree and changes nothing.
 
-## Current generation (recovery share verify reads, 2026-12-22)
+## Current generation (device approval limit, 2026-12-27)
+
+The delivery service can reject a device approval when the account reaches
+its active device limit. The generated `ApproveDeviceError` now preserves that
+response as `DeviceLimitReached`, including the server's optional message.
+Compared with catbird-atproto `0b43830f634b74e1d1bafccdd2c494ba2b736943`,
+only `blue_catbird/chat/approve_device.rs` changed among the 706 generated files.
+
+To reproduce this projection, use Petrel `75784f9d7a3b1219fb97143b9fca90e3ca1985f4`
+and PetrelCatbird `eaa758b614a20cd8ed9e375b6d3b98417f87e9e1` as in the
+previous generation. In that overlay, use the updated
+`lexicons/blue/catbird/chat/blue.catbird.chat.approveDevice.json` from
+[delivery service PR #128](https://github.com/joshlacal/mls-ds/pull/128)
+at `a887176175c45f2a55a27521bb87296fa857e48c` under `lexicon/`. This
+file is identical to the initial input at `13da32d5ccd50839e935e892c2908c33f84e9554`.
+Use the canonical command above with the generator and lockfile from mls-ds
+`a385af968f3df4636bda307668f25bc45b0158b9`. Newer core and overlay
+snapshots would also change the Bluesky and Circles APIs.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| `blue.catbird.chat.approveDevice.json` | `42d2c5d03a0aa8baaf472518fe8d3798695c3a8754520427781886d2817fd1a5` |
+| `Scripts/regenerate.py` | `e0e77dff51dd7b4f7e4de64469583b830fa67d95e9ac3ff37397023baa1df288` |
+| Generated tree | `6093e5fdbd43e1894b74446afb3534c4dd5c4de0799c4cb7a4313460ec2865cd` |
+
+## Previous generation (recovery share verify reads, 2026-12-22)
 
 Petrel `75784f9d7a3b1219fb97143b9fca90e3ca1985f4` and PetrelCatbird
 `eaa758b614a20cd8ed9e375b6d3b98417f87e9e1` supply the core and overlay

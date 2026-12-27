@@ -76,6 +76,11 @@ pub enum ApproveDeviceError {
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
+    #[serde(rename = "DeviceLimitReached")]
+    DeviceLimitReached(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
     #[serde(rename = "DeviceNotFound")]
     DeviceNotFound(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
@@ -165,6 +170,13 @@ impl core::fmt::Display for ApproveDeviceError {
             }
             Self::DeviceAlreadyActive(msg) => {
                 write!(f, "DeviceAlreadyActive")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::DeviceLimitReached(msg) => {
+                write!(f, "DeviceLimitReached")?;
                 if let Some(msg) = msg {
                     write!(f, ": {}", msg)?;
                 }
