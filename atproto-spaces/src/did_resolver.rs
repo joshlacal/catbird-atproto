@@ -3,10 +3,11 @@
 //! Extracts `#atproto` signing keys (`ES256` / `ES256K`), `#atproto_kem` HPKE `did:key:zDn...`
 //! keys, and `#atproto_pds` / `#atproto_space_host` / `#atproto_mls` service endpoints.
 
+use crate::did_url::did_resolution_url;
 use crate::kem::{decode_p256_did_key, encode_p256_did_key};
 use crate::sync_engine::SpaceTransport;
 use crate::tokens::{SpaceKeyResolver, SpaceVerifyingKey};
-use crate::{is_valid_did, Result, SpacesError};
+use crate::{Result, SpacesError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use http::{HeaderMap, Method};
 use multibase::Base;
@@ -17,6 +18,7 @@ use web_time::{Duration, Instant};
 
 pub const DEFAULT_PLC_DIRECTORY_URL: &str = "https://plc.directory";
 pub const DEFAULT_DID_CACHE_TTL_SECS: u64 = 300;
+pub const DEFAULT_DID_CACHE_MAX_ENTRIES: usize = 1024;
 const K256_MULTICODEC_PREFIX: [u8; 2] = [0xe7, 0x01];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,13 +184,21 @@ impl SpaceDidResolver for StaticDidResolver {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedDidDocument {
+    inserted_at: Instant,
+    expires_at: Instant,
+    doc: DidDocument,
+}
+
 /// HTTP-backed `did:plc` + `did:web` resolver over any `SpaceTransport` (WASM `fetch` or `reqwest`).
 pub struct HttpDidResolver<T: SpaceTransport> {
     transport: T,
     plc_directory_url: String,
     allow_insecure_http_did_web: bool,
     ttl: Duration,
-    cache: RwLock<BTreeMap<String, (Instant, DidDocument)>>,
+    max_cache_entries: usize,
+    cache: RwLock<BTreeMap<String, CachedDidDocument>>,
 }
 
 impl<T: SpaceTransport> HttpDidResolver<T> {
@@ -198,6 +208,7 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
             plc_directory_url: DEFAULT_PLC_DIRECTORY_URL.to_string(),
             allow_insecure_http_did_web: false,
             ttl: Duration::from_secs(DEFAULT_DID_CACHE_TTL_SECS),
+            max_cache_entries: DEFAULT_DID_CACHE_MAX_ENTRIES,
             cache: RwLock::new(BTreeMap::new()),
         }
     }
@@ -212,40 +223,50 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         self
     }
 
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    pub fn with_max_cache_entries(mut self, max_entries: usize) -> Self {
+        self.max_cache_entries = max_entries;
+        self
+    }
+
     fn resolution_url(&self, did: &str) -> Result<String> {
-        if !is_valid_did(did) {
-            return Err(SpacesError::InvalidDid(did.to_string()));
+        did_resolution_url(
+            did,
+            &self.plc_directory_url,
+            self.allow_insecure_http_did_web,
+        )
+    }
+
+    fn insert_cache_entry(&self, did: &str, doc: DidDocument, now: Instant) {
+        if self.max_cache_entries == 0 {
+            return;
         }
-        if did.starts_with("did:plc:") {
-            return Ok(format!("{}/{did}", self.plc_directory_url));
-        }
-        if let Some(web_specific) = did.strip_prefix("did:web:") {
-            if web_specific.contains(':')
-                && !web_specific.contains("%3A")
-                && !web_specific.contains("%3a")
-            {
-                return Err(SpacesError::InvalidDid(
-                    "subpath did:web identifiers are not supported in ATProto".into(),
-                ));
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| now < entry.expires_at);
+        if !guard.contains_key(did) {
+            while guard.len() >= self.max_cache_entries {
+                let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.inserted_at, entry.expires_at))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest_key);
             }
-            let host = web_specific.replace("%3A", ":").replace("%3a", ":");
-            if !self.allow_insecure_http_did_web && is_loopback_or_private_host(&host) {
-                return Err(SpacesError::DidResolution(format!(
-                    "refusing loopback/private did:web host: {host}"
-                )));
-            }
-            let scheme = if self.allow_insecure_http_did_web
-                && (host.starts_with("localhost") || host.starts_with("127."))
-            {
-                "http"
-            } else {
-                "https"
-            };
-            return Ok(format!("{scheme}://{host}/.well-known/did.json"));
         }
-        Err(SpacesError::DidResolution(format!(
-            "unsupported DID method: {did}"
-        )))
+        guard.insert(
+            did.to_string(),
+            CachedDidDocument {
+                inserted_at: now,
+                expires_at: now + self.ttl,
+                doc,
+            },
+        );
     }
 }
 
@@ -269,9 +290,9 @@ impl<T: SpaceTransport> SpaceDidResolver for HttpDidResolver<T> {
     async fn resolve_did(&self, did: &str, force_refresh: bool) -> Result<DidDocument> {
         if !force_refresh {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((expires_at, doc)) = guard.get(did) {
-                if Instant::now() < *expires_at {
-                    return Ok(doc.clone());
+            if let Some(entry) = guard.get(did) {
+                if Instant::now() < entry.expires_at {
+                    return Ok(entry.doc.clone());
                 }
             }
         }
@@ -292,10 +313,7 @@ impl<T: SpaceTransport> SpaceDidResolver for HttpDidResolver<T> {
             )));
         }
         let doc = DidDocument::parse_json(did, &resp.body)?;
-        self.cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(did.to_string(), (Instant::now() + self.ttl, doc.clone()));
+        self.insert_cache_entry(did, doc.clone(), Instant::now());
         Ok(doc)
     }
 }
@@ -445,29 +463,82 @@ fn parse_kem_did_key(vm: &WireVerificationMethod) -> Result<String> {
     ))
 }
 
-fn is_loopback_or_private_host(host_with_optional_port: &str) -> bool {
-    let host = host_with_optional_port
-        .split(':')
-        .next()
-        .unwrap_or(host_with_optional_port)
-        .to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".local") || host.ends_with(".localhost") {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-            }
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-        };
-    }
-    false
-}
+pub use crate::did_url::is_loopback_or_private_host;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync_engine::HttpResponse;
+
+    struct DummyTransport;
+
+    #[async_trait::async_trait(?Send)]
+    impl SpaceTransport for DummyTransport {
+        async fn send_http(
+            &self,
+            _method: Method,
+            _url: &str,
+            _headers: &HeaderMap,
+            _body: Option<&[u8]>,
+        ) -> Result<HttpResponse> {
+            Err(SpacesError::DidResolution("dummy transport".into()))
+        }
+    }
+
+    #[test]
+    fn http_did_resolver_cache_enforces_max_entries_and_evicts_oldest() {
+        let resolver = HttpDidResolver::new(DummyTransport)
+            .with_max_cache_entries(2)
+            .with_cache_ttl(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let doc_for = |id: &str| DidDocument {
+            id: id.to_string(),
+            atproto_key: None,
+            atproto_kem_did_key: None,
+            services: BTreeMap::new(),
+        };
+
+        resolver.insert_cache_entry("did:web:a.example", doc_for("did:web:a.example"), t0);
+        resolver.insert_cache_entry(
+            "did:web:b.example",
+            doc_for("did:web:b.example"),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(resolver.cache.read().unwrap().len(), 2);
+
+        // Inserting a third entry must evict the oldest (`a.example`) and stay at capacity 2.
+        resolver.insert_cache_entry(
+            "did:web:c.example",
+            doc_for("did:web:c.example"),
+            t0 + Duration::from_secs(2),
+        );
+        let guard = resolver.cache.read().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(!guard.contains_key("did:web:a.example"));
+        assert!(guard.contains_key("did:web:b.example"));
+        assert!(guard.contains_key("did:web:c.example"));
+        drop(guard);
+
+        // Inserting after TTL elapses prunes expired entries before inserting.
+        resolver.insert_cache_entry(
+            "did:web:d.example",
+            doc_for("did:web:d.example"),
+            t0 + Duration::from_secs(120),
+        );
+        let guard = resolver.cache.read().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key("did:web:d.example"));
+    }
+
+    #[test]
+    fn is_loopback_or_private_host_delegates_to_did_url() {
+        assert!(is_loopback_or_private_host("[::1]"));
+        assert!(is_loopback_or_private_host("[fc00::1]"));
+        assert!(is_loopback_or_private_host("[fe80::1]"));
+        assert!(is_loopback_or_private_host("[::ffff:169.254.169.254]"));
+        assert!(is_loopback_or_private_host("169.254.169.254"));
+        assert!(!is_loopback_or_private_host("example.com"));
+    }
 
     /// `JsonWebKey2020` keys are read as JWK. A key's PEM-only `FromStr`
     /// rejects every JWK as "crypto error" (e2e federation_spaces_full_cutover

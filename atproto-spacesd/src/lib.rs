@@ -13,6 +13,7 @@ pub use auth::OwnerVerifyingKey;
 pub use db::SpacesdDb;
 
 use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver, DEFAULT_PLC_DIRECTORY_URL};
+use atproto_spaces::did_url::is_non_global_ip;
 use atproto_spaces::kem::P256SecretKey;
 use atproto_spaces::signature_replay::InMemorySignatureReplayCache;
 use atproto_spaces::tokens::{SpaceSigningKey, SpaceVerifyingKey};
@@ -26,13 +27,21 @@ use p256::elliptic_curve::Generate;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+
+pub const DEFAULT_REMOTE_OWNER_KEY_CACHE_CAPACITY: usize = 1024;
+pub const DEFAULT_REMOTE_OWNER_KEY_CACHE_TTL_SECS: u64 = 300;
+pub const DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS: u64 = 30;
+const DID_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DID_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum SpacesdError {
@@ -125,6 +134,139 @@ impl IntoResponse for SpacesdError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedRemoteOwnerKeys {
+    keys: Vec<OwnerVerifyingKey>,
+    inserted_at: Instant,
+    expires_at: Instant,
+    last_accessed: Instant,
+}
+
+pub(crate) struct RemoteOwnerKeyCache {
+    entries: HashMap<String, CachedRemoteOwnerKeys>,
+    max_entries: usize,
+    ttl: Duration,
+    refresh_cooldown: Duration,
+}
+
+impl RemoteOwnerKeyCache {
+    pub(crate) fn new(max_entries: usize, ttl: Duration, refresh_cooldown: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            ttl,
+            refresh_cooldown,
+        }
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        did: &str,
+        now: Instant,
+    ) -> Option<(Vec<OwnerVerifyingKey>, bool)> {
+        let expired = self
+            .entries
+            .get(did)
+            .is_some_and(|entry| now >= entry.expires_at);
+        if expired {
+            self.entries.remove(did);
+            return None;
+        }
+        let entry = self.entries.get_mut(did)?;
+        entry.last_accessed = now;
+        let refresh_eligible =
+            now.saturating_duration_since(entry.inserted_at) >= self.refresh_cooldown;
+        Some((entry.keys.clone(), refresh_eligible))
+    }
+
+    pub(crate) fn insert(&mut self, did: String, keys: Vec<OwnerVerifyingKey>, now: Instant) {
+        self.entries.retain(|_, entry| now < entry.expires_at);
+        if self.max_entries == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&did) {
+            while self.entries.len() >= self.max_entries {
+                let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.last_accessed, entry.inserted_at))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            did,
+            CachedRemoteOwnerKeys {
+                keys,
+                inserted_at: now,
+                expires_at: now + self.ttl,
+                last_accessed: now,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct SafeDidDnsResolver {
+    allow_loopback: Arc<AtomicBool>,
+}
+
+fn validate_resolved_socket_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    allow_loopback: bool,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("DNS lookup returned no addresses for {host}"),
+        )
+        .into());
+    }
+    for addr in &addrs {
+        let ip = addr.ip();
+        let loopback_allowed =
+            allow_loopback && host.eq_ignore_ascii_case("localhost") && ip.is_loopback();
+        if !loopback_allowed && is_non_global_ip(ip) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing non-global resolved IP {ip} for {host}"),
+            )
+            .into());
+        }
+    }
+    Ok(Box::new(addrs.into_iter()))
+}
+
+impl reqwest::dns::Resolve for SafeDidDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
+        Box::pin(async move {
+            let host = name.as_str();
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0)).await?.collect();
+            validate_resolved_socket_addrs(host, addrs, allow_loopback)
+        })
+    }
+}
+
+fn build_did_http_client(allow_loopback: Arc<AtomicBool>) -> Result<reqwest::Client, SpacesdError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DID_HTTP_CONNECT_TIMEOUT)
+        .timeout(DID_HTTP_REQUEST_TIMEOUT)
+        .no_proxy()
+        .dns_resolver(Arc::new(SafeDidDnsResolver { allow_loopback }))
+        .build()
+        .map_err(|e| SpacesdError::Internal(format!("build DID HTTP client: {e}")))
+}
+
 pub struct SpacesdState {
     pub service_did: String,
     pub signing_key: SpaceSigningKey,
@@ -133,12 +275,13 @@ pub struct SpacesdState {
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) self_key_resolver: StaticDidResolver,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<OwnerVerifyingKey>>>,
-    pub(crate) remote_owner_keys: RwLock<HashMap<String, Vec<OwnerVerifyingKey>>>,
+    pub(crate) remote_owner_keys: RwLock<RemoteOwnerKeyCache>,
     pub(crate) cred_cap_bindings: RwLock<HashMap<String, (String, String, u64)>>,
     pub(crate) signature_replay_cache: InMemorySignatureReplayCache,
     pub(crate) http_client: reqwest::Client,
     pub(crate) plc_directory_url: String,
     pub(crate) allow_insecure_http_did_web: bool,
+    pub(crate) allow_loopback_dns: Arc<AtomicBool>,
 }
 
 impl SpacesdState {
@@ -183,6 +326,9 @@ impl SpacesdState {
             &default_endpoint,
         ));
 
+        let allow_loopback_dns = Arc::new(AtomicBool::new(false));
+        let http_client = build_did_http_client(Arc::clone(&allow_loopback_dns))?;
+
         Ok(Self {
             service_did,
             signing_key,
@@ -191,12 +337,17 @@ impl SpacesdState {
             endpoint_url: RwLock::new(default_endpoint),
             self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
-            remote_owner_keys: RwLock::new(HashMap::new()),
+            remote_owner_keys: RwLock::new(RemoteOwnerKeyCache::new(
+                DEFAULT_REMOTE_OWNER_KEY_CACHE_CAPACITY,
+                Duration::from_secs(DEFAULT_REMOTE_OWNER_KEY_CACHE_TTL_SECS),
+                Duration::from_secs(DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS),
+            )),
             cred_cap_bindings: RwLock::new(HashMap::new()),
             signature_replay_cache: InMemorySignatureReplayCache::new(),
-            http_client: reqwest::Client::new(),
+            http_client,
             plc_directory_url: DEFAULT_PLC_DIRECTORY_URL.to_string(),
             allow_insecure_http_did_web: false,
+            allow_loopback_dns,
         })
     }
 
@@ -214,6 +365,7 @@ impl SpacesdState {
 
     pub fn set_allow_insecure_http_did_web(&mut self, allow: bool) {
         self.allow_insecure_http_did_web = allow;
+        self.allow_loopback_dns.store(allow, Ordering::Relaxed);
     }
 
     pub fn register_owner_space_key(&self, owner_did: impl Into<String>, key: SpaceVerifyingKey) {
@@ -242,19 +394,21 @@ impl SpacesdState {
             .cloned()
     }
 
-    pub(crate) fn cached_remote_owner_keys(&self, did: &str) -> Option<Vec<OwnerVerifyingKey>> {
+    pub(crate) fn cached_remote_owner_keys(
+        &self,
+        did: &str,
+    ) -> Option<(Vec<OwnerVerifyingKey>, bool)> {
         self.remote_owner_keys
-            .read()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get(did)
-            .cloned()
+            .get(did, Instant::now())
     }
 
     pub(crate) fn cache_remote_owner_keys(&self, did: &str, keys: Vec<OwnerVerifyingKey>) {
         self.remote_owner_keys
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(did.to_string(), keys);
+            .insert(did.to_string(), keys, Instant::now());
     }
 
     pub(crate) fn record_credential_cap_binding(
@@ -461,4 +615,143 @@ pub(crate) fn now_unix_u64() -> u64 {
 
 pub(crate) fn now_unix_i64() -> i64 {
     now_unix_u64() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn dummy_owner_key() -> Vec<OwnerVerifyingKey> {
+        vec![OwnerVerifyingKey::Space(
+            SpaceSigningKey::random_p256().verifying_key(),
+        )]
+    }
+
+    #[test]
+    fn remote_owner_key_cache_enforces_capacity_ttl_and_refresh_cooldown() {
+        let mut cache =
+            RemoteOwnerKeyCache::new(2, Duration::from_secs(60), Duration::from_secs(10));
+        let t0 = Instant::now();
+
+        cache.insert("did:web:a.example".into(), dummy_owner_key(), t0);
+        cache.insert(
+            "did:web:b.example".into(),
+            dummy_owner_key(),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(cache.len(), 2);
+
+        // Within cooldown -> refresh_eligible is false; accessing `a` makes `b` oldest-accessed.
+        let (_, refresh_a) = cache
+            .get("did:web:a.example", t0 + Duration::from_secs(5))
+            .expect("a cached");
+        assert!(!refresh_a);
+
+        // Inserting `c` evicts `b` (least recently accessed) and stays within capacity 2.
+        cache.insert(
+            "did:web:c.example".into(),
+            dummy_owner_key(),
+            t0 + Duration::from_secs(6),
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(cache
+            .get("did:web:b.example", t0 + Duration::from_secs(6))
+            .is_none());
+        assert!(cache
+            .get("did:web:a.example", t0 + Duration::from_secs(6))
+            .is_some());
+        assert!(cache
+            .get("did:web:c.example", t0 + Duration::from_secs(6))
+            .is_some());
+
+        // Past cooldown -> refresh_eligible is true.
+        let (_, refresh_after_cooldown) = cache
+            .get("did:web:a.example", t0 + Duration::from_secs(15))
+            .expect("a still cached");
+        assert!(refresh_after_cooldown);
+
+        // Past TTL -> expired entry is evicted on get.
+        assert!(cache
+            .get("did:web:a.example", t0 + Duration::from_secs(61))
+            .is_none());
+        assert_eq!(cache.len(), 1);
+
+        // Inserting after all entries expire prunes them and never exceeds capacity.
+        cache.insert(
+            "did:web:d.example".into(),
+            dummy_owner_key(),
+            t0 + Duration::from_secs(120),
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn dns_resolver_rejects_non_global_ips_and_respects_loopback_policy() {
+        let disallowed_ips: [IpAddr; 14] = [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("fc00::1".parse().unwrap()),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+            IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()),
+        ];
+
+        for ip in disallowed_ips {
+            let addrs = vec![SocketAddr::new(ip, 0)];
+            assert!(
+                validate_resolved_socket_addrs("rebind.example", addrs, false).is_err(),
+                "{ip} must be rejected when allow_loopback=false"
+            );
+        }
+
+        // Mixed public + private answers must fail as a whole.
+        let mixed = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 0),
+        ];
+        assert!(validate_resolved_socket_addrs("mixed.example", mixed, false).is_err());
+
+        // Public IPv4 and IPv6 answers succeed.
+        let public = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 0),
+            SocketAddr::new(
+                IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()),
+                0,
+            ),
+        ];
+        assert!(validate_resolved_socket_addrs("example.com", public, false).is_ok());
+
+        // With allow_loopback=true, localhost -> loopback succeeds, while private IPs
+        // and non-localhost -> loopback remain blocked.
+        assert!(validate_resolved_socket_addrs(
+            "localhost",
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+            true
+        )
+        .is_ok());
+        assert!(validate_resolved_socket_addrs(
+            "rebind.example",
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+            true
+        )
+        .is_err());
+        assert!(validate_resolved_socket_addrs(
+            "localhost",
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                0
+            )],
+            true
+        )
+        .is_err());
+    }
 }

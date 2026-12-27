@@ -1,5 +1,6 @@
 use crate::{SpacesdError, SpacesdState};
 use atproto_spaces::did_resolver::DidDocument;
+use atproto_spaces::did_url::did_resolution_url;
 use atproto_spaces::http_signature::verify_credential_request;
 use atproto_spaces::signature_replay::check_presentation_replay;
 use atproto_spaces::tokens::{
@@ -372,6 +373,8 @@ async fn verify_owner_jwt(
     })
 }
 
+const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
+
 async fn verify_with_owner_keys(
     state: &SpacesdState,
     did: &str,
@@ -389,38 +392,46 @@ async fn verify_with_owner_keys(
         }
     }
 
-    // Fallback to HTTP DID resolution (`did:web:` / `did:plc:`) if enabled.
-    for force_refresh in [false, true] {
-        let Ok(keys) = resolve_remote_owner_keys(state, did, force_refresh).await else {
-            return Ok(false);
-        };
-        if keys
+    // Check bounded remote owner key cache first to avoid fetch amplification.
+    if let Some((cached_keys, refresh_eligible)) = state.cached_remote_owner_keys(did) {
+        if cached_keys
             .iter()
             .any(|k| k.verify_raw(alg, signing_input, sig_bytes))
         {
             return Ok(true);
         }
+        if !refresh_eligible {
+            return Ok(false);
+        }
+        // A cached entry existed and its refresh cooldown has elapsed: allow one forced refresh.
+        let Ok(fresh_keys) = fetch_remote_owner_keys(state, did).await else {
+            return Ok(false);
+        };
+        return Ok(fresh_keys
+            .iter()
+            .any(|k| k.verify_raw(alg, signing_input, sig_bytes)));
     }
-    Ok(false)
+
+    // Cache miss: perform at most one outbound fetch.
+    let Ok(fresh_keys) = fetch_remote_owner_keys(state, did).await else {
+        return Ok(false);
+    };
+    Ok(fresh_keys
+        .iter()
+        .any(|k| k.verify_raw(alg, signing_input, sig_bytes)))
 }
 
-async fn resolve_remote_owner_keys(
+async fn fetch_remote_owner_keys(
     state: &SpacesdState,
     did: &str,
-    force_refresh: bool,
 ) -> Result<Vec<OwnerVerifyingKey>, SpacesdError> {
-    if !force_refresh {
-        if let Some(cached) = state.cached_remote_owner_keys(did) {
-            return Ok(cached);
-        }
-    }
-
-    let url = resolution_url(
+    let url = did_resolution_url(
         did,
         &state.plc_directory_url,
         state.allow_insecure_http_did_web,
-    )?;
-    let resp = state
+    )
+    .map_err(|e| SpacesdError::unauthorized("InvalidToken", e.to_string()))?;
+    let mut resp = state
         .http_client
         .get(&url)
         .header(
@@ -436,15 +447,33 @@ async fn resolve_remote_owner_keys(
             format!("DID resolution HTTP {}", resp.status().as_u16()),
         ));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| SpacesdError::unauthorized("InvalidToken", format!("DID body: {e}")))?;
-    if bytes.len() > 256 * 1024 {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_DID_DOCUMENT_BYTES as u64)
+    {
         return Err(SpacesdError::unauthorized(
             "InvalidToken",
             "DID document exceeds 256 KiB",
         ));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(MAX_DID_DOCUMENT_BYTES))
+        .unwrap_or(4096);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| SpacesdError::unauthorized("InvalidToken", format!("DID body: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DID_DOCUMENT_BYTES {
+            return Err(SpacesdError::unauthorized(
+                "InvalidToken",
+                "DID document exceeds 256 KiB",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     let mut keys = Vec::new();
@@ -526,47 +555,6 @@ fn extract_ed25519_keys_from_did_doc(
             }
         }
     }
-}
-
-fn resolution_url(
-    did: &str,
-    plc_directory_url: &str,
-    allow_insecure_http_did_web: bool,
-) -> Result<String, SpacesdError> {
-    if did.starts_with("did:plc:") {
-        return Ok(format!("{}/{did}", plc_directory_url.trim_end_matches('/')));
-    }
-    if let Some(web_specific) = did.strip_prefix("did:web:") {
-        if web_specific.contains(':')
-            && !web_specific.contains("%3A")
-            && !web_specific.contains("%3a")
-        {
-            return Err(SpacesdError::unauthorized(
-                "InvalidToken",
-                "subpath did:web identifiers are unsupported",
-            ));
-        }
-        let host = web_specific.replace("%3A", ":").replace("%3a", ":");
-        let is_loopback = host.starts_with("localhost")
-            || host.starts_with("127.0.0.1")
-            || host.starts_with("[::1]");
-        if !allow_insecure_http_did_web && is_loopback {
-            return Err(SpacesdError::unauthorized(
-                "InvalidToken",
-                "loopback did:web resolution disabled",
-            ));
-        }
-        let scheme = if allow_insecure_http_did_web && is_loopback {
-            "http"
-        } else {
-            "https"
-        };
-        return Ok(format!("{scheme}://{host}/.well-known/did.json"));
-    }
-    Err(SpacesdError::unauthorized(
-        "InvalidToken",
-        "unsupported DID method",
-    ))
 }
 
 /// Authenticate a read request (`getRecord`, `listRecords`, `listWriters`, `getSpace`) using

@@ -12,6 +12,7 @@
 pub mod capability;
 pub mod credential_cache;
 pub mod did_resolver;
+pub mod did_url;
 pub mod host;
 pub mod http_signature;
 pub mod kem;
