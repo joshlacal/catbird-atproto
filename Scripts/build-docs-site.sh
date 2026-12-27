@@ -7,7 +7,7 @@ export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 
 rm -rf _site target/doc
 cargo doc --no-deps --locked --workspace --all-features
-test -f "target/doc/catbird_atproto/index.html"
+test -f "target/doc/atproto_spaces/index.html"
 mkdir -p _site
 cp -R target/doc/. _site/
 touch _site/.nojekyll
@@ -16,13 +16,13 @@ cat > _site/index.html <<'HTML'
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>catbird-atproto API documentation</title>
-<link rel="canonical" href="catbird_atproto/index.html">
-<meta http-equiv="refresh" content="0; url=catbird_atproto/index.html">
+<title>atproto-spaces API documentation</title>
+<link rel="canonical" href="atproto_spaces/index.html">
+<meta http-equiv="refresh" content="0; url=atproto_spaces/index.html">
 </head>
 <body>
-<p><a href="catbird_atproto/index.html">catbird-atproto API documentation</a></p>
+<p><a href="atproto_spaces/index.html">atproto-spaces API documentation</a></p>
 </body>
 </html>
 HTML
-echo "Docs site ready: _site/catbird_atproto/index.html"
+echo "Docs site ready: _site/atproto_spaces/index.html"

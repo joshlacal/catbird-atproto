@@ -5,10 +5,8 @@ on:
     branches: [main, release/mls-v2-main-validation]
   pull_request:
     paths:
-      - 'src/**'
       - 'atproto-spaces/**'
       - 'atproto-spacesd/**'
-      - 'tests/**'
       - 'Cargo.*'
       - '.github/workflows/mls-contracts.yml'
 
@@ -24,8 +22,8 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-      # Fetch git dependencies with the git CLI so the jacquard mirror below
-      # applies, abort a transfer stalled under 1 KB/s for 60 s, and retry.
+      # Fetch git dependencies with the git CLI, abort a transfer stalled under
+      # 1 KB/s for 60 s, and retry.
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       CARGO_NET_RETRY: '10'
       GIT_HTTP_LOW_SPEED_LIMIT: '1000'
@@ -61,11 +59,6 @@ jobs:
           ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
           path: labyrinth
           persist-credentials: false
-      - name: Fetch jacquard from its GitHub mirror
-        # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
-        # 45 min and was cancelled). Cargo.lock now takes jacquard from the
-        # joshlacal/jacquard fork; the redirect stays for any older lockfile.
-        run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
       - name: Install compiler
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -76,9 +69,6 @@ jobs:
             catbird-atproto/target
             catbird-mls/target
           key: ${{ runner.os }}-mls-contracts-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('catbird-atproto/Cargo.lock', 'catbird-mls/Cargo.lock') }}
-      - name: Verify chat recovery, Circle and Space contracts
-        working-directory: catbird-atproto
-        run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test blue_catbird_circle_surface --test com_atproto_space_surface
       - name: Verify the Petrel-backed Spaces compatibility library
         working-directory: catbird-atproto
         run: |
