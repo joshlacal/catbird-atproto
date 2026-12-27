@@ -1,11 +1,12 @@
 use crate::auth::{
-    authenticate_owner, authenticate_read_credential, verify_owner_auth_or_delegation,
+    authenticate_owner, authenticate_read_credential, consume_used_jti,
+    verify_owner_auth_or_delegation,
 };
 use crate::db::{decode_tid_raw, next_monotonic_tid};
 use crate::{now_unix_i64, now_unix_u64, SpacesdError, SpacesdState};
 use atproto_spaces::kem::{decapsulate_p256, encode_p256_did_key};
 use atproto_spaces::lthash::{
-    compute_dagcbor_cid, compute_inventory_element_hash, compute_record_element_hash, LtHash,
+    compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
 };
 use atproto_spaces::mac::{
     parse_accept_signature, sign_commit_mac, sign_record_mac, MacProfile, ACCEPT_SIGNATURE_HEADER,
@@ -26,7 +27,7 @@ use base64::{
     Engine as _,
 };
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
-use rusqlite::{params, ErrorCode, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -407,30 +408,14 @@ async fn authorize_space_sync_inner(
                 "owner proof does not match Space authority",
             ));
         }
-        if let Some(jti) = proof.jti {
-            let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
-                params![now_i64],
-            )?;
-            match tx.execute(
-                "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
-                params![jti, proof.exp],
-            ) {
-                Ok(_) => {}
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.code == ErrorCode::ConstraintViolation =>
-                {
-                    return Err(SpacesdError::unauthorized(
-                        "InvalidDelegationToken",
-                        "replayed delegation jti",
-                    ));
-                }
-                Err(e) => return Err(e.into()),
-            }
-            tx.commit()?;
-        }
+        consume_used_jti(
+            state,
+            &proof.jti,
+            proof.exp,
+            now_i64,
+            "InvalidDelegationToken",
+            "replayed delegation jti",
+        )?;
         None
     };
 
@@ -449,22 +434,22 @@ async fn authorize_space_sync_inner(
         mint_delegated_space_credential(&state.signing_key, &cred_claims, &state.service_did)
             .map_err(|e| SpacesdError::Internal(e.to_string()))?;
 
-    if let Some(cap_pubkey_hex) = cap_binding {
-        state.record_credential_cap_binding(
-            cred_jti,
-            space_uri.to_string(),
-            cap_pubkey_hex,
-            exp_u64,
-        );
-    }
+    state.record_credential_binding(
+        &cred_jti,
+        space_uri,
+        cap_binding.as_deref(),
+        exp_u64,
+        now_u64,
+    )?;
 
     let latest_rev: Option<String> = {
         let db = state.db.lock().expect("spacesd db mutex poisoned");
         db.query_row(
-            "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1",
+            "SELECT latest_rev FROM space_inventory_state WHERE space_uri = ?1",
             params![space_uri],
             |row| row.get(0),
-        )?
+        )
+        .optional()?
     };
 
     let mut out = json!({ "credential": cred_jwt });
@@ -516,12 +501,185 @@ fn validate_and_cid_record(record: &Value) -> Result<(String, cid::Cid), Spacesd
     Ok((record_json, cid))
 }
 
-fn cid_for_stored_json(record_json: &str) -> Result<cid::Cid, SpacesdError> {
-    let val: petrel_core::Value = petrel_core::from_json_strict(record_json.as_bytes())
-        .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
-    let dagcbor = petrel_core::to_dag_cbor(&val)
-        .map_err(|e| SpacesdError::Internal(format!("stored record DAG-CBOR encode: {e}")))?;
-    Ok(compute_dagcbor_cid(&dagcbor))
+enum RecordMutation {
+    Put { record_json: String, cid: cid::Cid },
+    Delete,
+}
+
+fn parse_commitment_bytes(bytes: Vec<u8>) -> Result<[u8; LTHASH_COMMITMENT_BYTES], SpacesdError> {
+    bytes
+        .try_into()
+        .map_err(|_| SpacesdError::Internal("invalid materialized LtHash commitment length".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_materialized_record_mutation(
+    tx: &Transaction<'_>,
+    space_uri: &str,
+    writer_did: &str,
+    collection: &str,
+    rkey: &str,
+    now_i64: i64,
+    now_u64: u64,
+    explicit_rev: Option<&str>,
+    mutation: RecordMutation,
+) -> Result<String, SpacesdError> {
+    let existing_writer: Option<(String, Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT latest_rev, lthash_state, commitment
+               FROM space_writers
+              WHERE space_uri = ?1 AND writer_did = ?2",
+            params![space_uri, writer_did],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+
+    let prev_rev = existing_writer.as_ref().map(|(rev, _, _)| rev.as_str());
+    let rev = resolve_next_rev(now_u64, prev_rev, explicit_rev)?;
+
+    let mut writer_lt = match &existing_writer {
+        Some((_, state_bytes, _)) => LtHash::from_bytes(state_bytes)
+            .map_err(|e| SpacesdError::Internal(format!("invalid writer LtHash state: {e}")))?,
+        None => LtHash::empty(),
+    };
+
+    let existing_record: Option<(i64, Option<String>)> = tx
+        .query_row(
+            "SELECT deleted, cid
+               FROM space_records
+              WHERE space_uri = ?1 AND writer_did = ?2 AND collection = ?3 AND rkey = ?4",
+            params![space_uri, writer_did, collection, rkey],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((0, old_cid_opt)) = existing_record {
+        let old_cid_str = old_cid_opt
+            .ok_or_else(|| SpacesdError::Internal("live record missing persisted cid".into()))?;
+        let old_cid: cid::Cid = old_cid_str.parse().map_err(|e| {
+            SpacesdError::Internal(format!("invalid persisted cid {old_cid_str}: {e}"))
+        })?;
+        writer_lt.remove_record(collection, rkey, &old_cid);
+    }
+
+    match mutation {
+        RecordMutation::Put { record_json, cid } => {
+            writer_lt.add_record(collection, rkey, &cid);
+            tx.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)
+                 ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
+                     record_json = excluded.record_json,
+                     cid = excluded.cid,
+                     rev = excluded.rev,
+                     deleted = 0,
+                     updated_at = excluded.updated_at",
+                params![
+                    space_uri,
+                    writer_did,
+                    collection,
+                    rkey,
+                    record_json,
+                    cid.to_string(),
+                    rev,
+                    now_i64
+                ],
+            )?;
+        }
+        RecordMutation::Delete => {
+            tx.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '{}', NULL, ?5, 1, ?6)
+                 ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
+                     record_json = '{}',
+                     cid = NULL,
+                     rev = excluded.rev,
+                     deleted = 1,
+                     updated_at = excluded.updated_at",
+                params![space_uri, writer_did, collection, rkey, rev, now_i64],
+            )?;
+        }
+    }
+
+    let new_writer_state = writer_lt.checksum();
+    let new_writer_commitment = writer_lt.commitment();
+    tx.execute(
+        "INSERT INTO space_writers (space_uri, writer_did, latest_rev, lthash_state, commitment)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (space_uri, writer_did) DO UPDATE SET
+             latest_rev = excluded.latest_rev,
+             lthash_state = excluded.lthash_state,
+             commitment = excluded.commitment",
+        params![
+            space_uri,
+            writer_did,
+            rev,
+            new_writer_state.as_slice(),
+            new_writer_commitment.as_slice(),
+        ],
+    )?;
+
+    let existing_inv: Option<(String, i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT latest_rev, writer_count, lthash_state
+               FROM space_inventory_state
+              WHERE space_uri = ?1",
+            params![space_uri],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+
+    let (mut inv_latest_rev, mut writer_count, mut inv_lt) = match existing_inv {
+        Some((old_rev, count, state_bytes)) => {
+            let lt = LtHash::from_bytes(&state_bytes).map_err(|e| {
+                SpacesdError::Internal(format!("invalid inventory LtHash state: {e}"))
+            })?;
+            (old_rev, count, lt)
+        }
+        None => (String::new(), 0i64, LtHash::empty()),
+    };
+    if rev > inv_latest_rev {
+        inv_latest_rev = rev.clone();
+    }
+
+    if let Some((old_writer_rev, _, old_commitment_bytes)) = existing_writer {
+        let old_commitment = parse_commitment_bytes(old_commitment_bytes)?;
+        let old_elem = compute_inventory_element_hash(
+            writer_did,
+            &old_writer_rev,
+            &old_writer_rev,
+            &old_commitment,
+        )
+        .map_err(|e| SpacesdError::Internal(e.to_string()))?;
+        inv_lt.remove(&old_elem);
+    } else {
+        writer_count += 1;
+    }
+
+    let new_elem = compute_inventory_element_hash(writer_did, &rev, &rev, &new_writer_commitment)
+        .map_err(|e| SpacesdError::Internal(e.to_string()))?;
+    inv_lt.add(&new_elem);
+
+    let new_inv_state = inv_lt.checksum();
+    let new_inv_commitment = inv_lt.commitment();
+    tx.execute(
+        "INSERT INTO space_inventory_state (space_uri, latest_rev, writer_count, lthash_state, commitment)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (space_uri) DO UPDATE SET
+             latest_rev = excluded.latest_rev,
+             writer_count = excluded.writer_count,
+             lthash_state = excluded.lthash_state,
+             commitment = excluded.commitment",
+        params![
+            space_uri,
+            inv_latest_rev,
+            writer_count,
+            new_inv_state.as_slice(),
+            new_inv_commitment.as_slice(),
+        ],
+    )?;
+
+    Ok(rev)
 }
 
 pub(crate) async fn put_record(
@@ -569,40 +727,30 @@ async fn put_record_inner(
         .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
     let (record_json, cid) = validate_and_cid_record(&input.record)?;
 
-    let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let prev_rev: Option<String> = tx.query_row(
-        "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1 AND writer_did = ?2",
-        params![space.as_str(), owner_did],
-        |row| row.get(0),
-    )?;
-    let rev = resolve_next_rev(now_u64, prev_rev.as_deref(), input.rev.as_deref())?;
-
-    tx.execute(
-        "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
-         ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
-             record_json = excluded.record_json,
-             rev = excluded.rev,
-             deleted = 0,
-             updated_at = excluded.updated_at",
-        params![
+    let cid_str = cid.to_string();
+    let rev = {
+        let mut db = state.db.lock().expect("spacesd db mutex poisoned");
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rev = apply_materialized_record_mutation(
+            &tx,
             space.as_str(),
-            owner_did,
-            input.collection,
-            input.rkey,
-            record_json,
-            rev,
-            now_i64
-        ],
-    )?;
-    tx.commit()?;
+            &owner_did,
+            &input.collection,
+            &input.rkey,
+            now_i64,
+            now_u64,
+            input.rev.as_deref(),
+            RecordMutation::Put { record_json, cid },
+        )?;
+        tx.commit()?;
+        rev
+    };
 
     Ok((
         StatusCode::OK,
         Json(json!({
             "uri": record_uri,
-            "cid": cid.to_string(),
+            "cid": cid_str,
             "validationStatus": "unknown",
             "rev": rev,
         })),
@@ -659,33 +807,22 @@ async fn delete_record_inner(
         ));
     }
 
-    let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let prev_rev: Option<String> = tx.query_row(
-        "SELECT MAX(rev) FROM space_records WHERE space_uri = ?1 AND writer_did = ?2",
-        params![space.as_str(), owner_did],
-        |row| row.get(0),
-    )?;
-    let rev = resolve_next_rev(now_u64, prev_rev.as_deref(), input.rev.as_deref())?;
-
-    tx.execute(
-        "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
-         VALUES (?1, ?2, ?3, ?4, '{}', ?5, 1, ?6)
-         ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
-             record_json = '{}',
-             rev = excluded.rev,
-             deleted = 1,
-             updated_at = excluded.updated_at",
-        params![
+    {
+        let mut db = state.db.lock().expect("spacesd db mutex poisoned");
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        apply_materialized_record_mutation(
+            &tx,
             space.as_str(),
-            owner_did,
-            input.collection,
-            input.rkey,
-            rev,
-            now_i64
-        ],
-    )?;
-    tx.commit()?;
+            &owner_did,
+            &input.collection,
+            &input.rkey,
+            now_i64,
+            now_u64,
+            input.rev.as_deref(),
+            RecordMutation::Delete,
+        )?;
+        tx.commit()?;
+    }
 
     Ok((StatusCode::OK, Json(json!({}))).into_response())
 }
@@ -773,27 +910,27 @@ fn get_record_inner(
     authenticate_read_credential(state, headers, space.as_str(), now_u64)?;
     let requested_mac = negotiate_mac(state, headers, MacProfile::Record)?;
 
-    let row: Option<(String, String)> = {
+    let row: Option<(String, String, Option<String>)> = {
         let db = state.db.lock().expect("spacesd db mutex poisoned");
         db.query_row(
-            "SELECT record_json, rev
+            "SELECT record_json, rev, cid
                FROM space_records
               WHERE space_uri = ?1 AND writer_did = ?2 AND collection = ?3 AND rkey = ?4 AND deleted = 0",
             params![space.as_str(), repo, collection, rkey],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
     };
 
-    let Some((record_json, rev)) = row else {
+    let Some((record_json, rev, cid_opt)) = row else {
         return Err(SpacesdError::not_found(
             "RecordNotFound",
             format!("record not found: {repo}/{collection}/{rkey}"),
         ));
     };
 
-    let cid = cid_for_stored_json(&record_json)?;
-    let cid_str = cid.to_string();
+    let cid_str =
+        cid_opt.ok_or_else(|| SpacesdError::Internal("stored live record missing cid".into()))?;
     let value: Value = serde_json::from_str(&record_json)
         .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
     let record_uri = space
@@ -889,64 +1026,41 @@ fn list_records_inner(
     let now_u64 = now_unix_u64();
     authenticate_read_credential(state, headers, space.as_str(), now_u64)?;
 
-    let mut rows: Vec<(String, String, String, String)> = {
+    let rows = {
         let db = state.db.lock().expect("spacesd db mutex poisoned");
-        let mut stmt = db.prepare(
-            "SELECT collection, rkey, record_json, rev
-               FROM space_records
-              WHERE space_uri = ?1 AND writer_did = ?2 AND deleted = 0
-                AND (?3 IS NULL OR collection = ?3)
-              ORDER BY collection ASC, rkey ASC",
-        )?;
-        let mapped = stmt.query_map(params![space.as_str(), repo, collection_filter], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
-        let mut out = Vec::new();
-        for item in mapped {
-            out.push(item?);
-        }
-        out
+        query_list_records_page(
+            &db,
+            space.as_str(),
+            repo,
+            collection_filter,
+            cursor.as_ref().map(|(c, r)| (c.as_str(), r.as_str())),
+            reverse,
+            exclude_values,
+            limit,
+        )?
     };
-    if reverse {
-        rows.reverse();
-    }
 
-    let filtered: Vec<_> = rows
-        .into_iter()
-        .filter(|(col, rkey, _, _)| match &cursor {
-            None => true,
-            Some((c_col, c_rkey)) => {
-                let key = (col.as_str(), rkey.as_str());
-                let cur = (c_col.as_str(), c_rkey.as_str());
-                if reverse {
-                    key < cur
-                } else {
-                    key > cur
-                }
-            }
-        })
-        .collect();
-
-    let has_more = filtered.len() > limit;
-    let take_len = filtered.len().min(limit);
+    let has_more = rows.len() > limit;
+    let take_len = rows.len().min(limit);
     let next_cursor = if has_more {
-        filtered
-            .get(take_len.saturating_sub(1))
-            .map(|(col, rkey, _, _)| encode_record_cursor(col, rkey))
+        rows.get(take_len.saturating_sub(1))
+            .map(|r| encode_record_cursor(&r.collection, &r.rkey))
     } else {
         None
     };
 
     let mut records = Vec::with_capacity(take_len);
-    for (col, rkey, record_json, rev) in filtered.into_iter().take(take_len) {
-        let cid = cid_for_stored_json(&record_json)?;
+    for row in rows.into_iter().take(take_len) {
+        let cid_str = row
+            .cid
+            .ok_or_else(|| SpacesdError::Internal("stored live record missing cid".into()))?;
         let mut obj = json!({
-            "cid": cid.to_string(),
-            "collection": col,
-            "rkey": rkey,
-            "rev": rev,
+            "cid": cid_str,
+            "collection": row.collection,
+            "rkey": row.rkey,
+            "rev": row.rev,
         });
-        if !exclude_values {
+        if let Some(record_json) = row.record_json {
             let val: Value = serde_json::from_str(&record_json)
                 .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
             obj["value"] = val;
@@ -959,6 +1073,131 @@ fn list_records_inner(
         out["cursor"] = json!(c);
     }
     Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+struct ListedRecordRow {
+    collection: String,
+    rkey: String,
+    cid: Option<String>,
+    rev: String,
+    record_json: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_list_records_page(
+    db: &rusqlite::Connection,
+    space_uri: &str,
+    repo: &str,
+    collection_filter: Option<&str>,
+    cursor: Option<(&str, &str)>,
+    reverse: bool,
+    exclude_values: bool,
+    limit: usize,
+) -> Result<Vec<ListedRecordRow>, SpacesdError> {
+    let sql_limit = (limit + 1) as i64;
+    let select_cols = if exclude_values {
+        "SELECT collection, rkey, cid, rev"
+    } else {
+        "SELECT collection, rkey, cid, rev, record_json"
+    };
+    let order_by = if reverse {
+        "ORDER BY collection DESC, rkey DESC"
+    } else {
+        "ORDER BY collection ASC, rkey ASC"
+    };
+    let cmp_op = if reverse { "<" } else { ">" };
+
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ListedRecordRow> {
+        Ok(ListedRecordRow {
+            collection: r.get(0)?,
+            rkey: r.get(1)?,
+            cid: r.get(2)?,
+            rev: r.get(3)?,
+            record_json: if exclude_values {
+                None
+            } else {
+                Some(r.get(4)?)
+            },
+        })
+    };
+
+    if let Some(col) = collection_filter {
+        let rkey_bound: Option<&str> = match cursor {
+            None => None,
+            Some((c_col, c_rkey)) => {
+                if c_col == col {
+                    Some(c_rkey)
+                } else if (!reverse && c_col < col) || (reverse && c_col > col) {
+                    None
+                } else {
+                    return Ok(Vec::new());
+                }
+            }
+        };
+        if let Some(c_rkey) = rkey_bound {
+            let sql = format!(
+                "{select_cols}
+                   FROM space_records
+                  WHERE space_uri = ?1 AND writer_did = ?2 AND collection = ?3 AND rkey {cmp_op} ?4 AND deleted = 0
+                  {order_by}
+                  LIMIT ?5"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mapped =
+                stmt.query_map(params![space_uri, repo, col, c_rkey, sql_limit], map_row)?;
+            let mut out = Vec::with_capacity(limit + 1);
+            for item in mapped {
+                out.push(item?);
+            }
+            return Ok(out);
+        }
+        let sql = format!(
+            "{select_cols}
+               FROM space_records
+              WHERE space_uri = ?1 AND writer_did = ?2 AND collection = ?3 AND deleted = 0
+              {order_by}
+              LIMIT ?4"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let mapped = stmt.query_map(params![space_uri, repo, col, sql_limit], map_row)?;
+        let mut out = Vec::with_capacity(limit + 1);
+        for item in mapped {
+            out.push(item?);
+        }
+        return Ok(out);
+    }
+
+    if let Some((c_col, c_rkey)) = cursor {
+        let sql = format!(
+            "{select_cols}
+               FROM space_records
+              WHERE space_uri = ?1 AND writer_did = ?2 AND (collection, rkey) {cmp_op} (?3, ?4) AND deleted = 0
+              {order_by}
+              LIMIT ?5"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let mapped = stmt.query_map(params![space_uri, repo, c_col, c_rkey, sql_limit], map_row)?;
+        let mut out = Vec::with_capacity(limit + 1);
+        for item in mapped {
+            out.push(item?);
+        }
+        return Ok(out);
+    }
+
+    let sql = format!(
+        "{select_cols}
+           FROM space_records
+          WHERE space_uri = ?1 AND writer_did = ?2 AND deleted = 0
+          {order_by}
+          LIMIT ?3"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let mapped = stmt.query_map(params![space_uri, repo, sql_limit], map_row)?;
+    let mut out = Vec::with_capacity(limit + 1);
+    for item in mapped {
+        out.push(item?);
+    }
+    Ok(out)
 }
 
 fn encode_record_cursor(collection: &str, rkey: &str) -> String {
@@ -996,20 +1235,20 @@ pub(crate) async fn list_writers(
 }
 
 fn space_exists(db: &rusqlite::Connection, space_uri: &str) -> Result<bool, SpacesdError> {
+    let has_inv: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM space_inventory_state WHERE space_uri = ?1)",
+        params![space_uri],
+        |r| r.get(0),
+    )?;
+    if has_inv {
+        return Ok(true);
+    }
     let has_cap: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM space_capabilities WHERE space_uri = ?1)",
         params![space_uri],
         |r| r.get(0),
     )?;
-    if has_cap {
-        return Ok(true);
-    }
-    let has_rec: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM space_records WHERE space_uri = ?1)",
-        params![space_uri],
-        |r| r.get(0),
-    )?;
-    Ok(has_rec)
+    Ok(has_cap)
 }
 
 fn list_writers_inner(
@@ -1035,86 +1274,96 @@ fn list_writers_inner(
     authenticate_read_credential(state, headers, space.as_str(), now_u64)?;
     let requested_mac = negotiate_mac(state, headers, MacProfile::Commit)?;
 
-    let mut writers = {
-        let db = state.db.lock().expect("spacesd db mutex poisoned");
-        if !space_exists(&db, space.as_str())? {
-            return Err(SpacesdError::not_found(
-                "SpaceNotFound",
-                format!("space not found: {}", space.as_str()),
-            ));
-        }
-        let mut stmt = db.prepare(
-            "SELECT writer_did, collection, rkey, record_json, rev, deleted
-               FROM space_records
-              WHERE space_uri = ?1
-              ORDER BY writer_did ASC, collection ASC, rkey ASC",
-        )?;
-        let rows = stmt.query_map(params![space.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })?;
-        let mut grouped: BTreeMap<String, (String, LtHash)> = BTreeMap::new();
-        for row in rows {
-            let (writer_did, col, rkey, record_json, rev, deleted) = row?;
-            let entry = grouped
-                .entry(writer_did)
-                .or_insert_with(|| (String::new(), LtHash::empty()));
-            if rev > entry.0 {
-                entry.0 = rev;
-            }
-            if deleted == 0 {
-                let cid = cid_for_stored_json(&record_json)?;
-                entry.1.add(&compute_record_element_hash(&col, &rkey, &cid));
-            }
-        }
-        grouped
-            .into_iter()
-            .map(|(did, (rev, lt))| WriterEntry {
-                did,
-                repo_rev: rev.clone(),
-                space_rev: rev,
-                data: lt.commitment(),
-            })
-            .collect::<Vec<_>>()
-    };
-
     if let Some((label, key_share, shared_secret)) = requested_mac {
         // Snapshot mode (`Accept-Signature: atproto-space-commit`) orders by writer DID ASC.
-        let snapshot_rev = writers
-            .iter()
-            .map(|w| w.space_rev.as_str())
-            .max()
-            .unwrap_or(EMPTY_SPACE_SNAPSHOT_REV)
-            .to_string();
-        let mut inv = LtHash::empty();
-        for w in &writers {
-            let elem = compute_inventory_element_hash(&w.did, &w.repo_rev, &w.space_rev, &w.data)
-                .map_err(|e| SpacesdError::Internal(e.to_string()))?;
-            inv.add(&elem);
-        }
-        let commitment = inv.commitment();
-
         let offset = match params.get("cursor") {
             None => 0usize,
             Some(c) => c.parse::<usize>().map_err(|_| {
                 SpacesdError::bad_request("InvalidCursor", "invalid snapshot cursor")
             })?,
         };
-        if offset >= writers.len() && !(offset == 0 && writers.is_empty()) {
-            return Err(SpacesdError::bad_request(
-                "InvalidCursor",
-                "cursor past end of writer inventory",
-            ));
-        }
-        let end = offset.saturating_add(limit).min(writers.len());
-        let complete = end == writers.len();
-        let repos: Vec<Value> = writers[offset..end]
+
+        let (snapshot_rev, writer_count, commitment, writers) = {
+            let db = state.db.lock().expect("spacesd db mutex poisoned");
+            let inv_row: Option<(String, i64, Vec<u8>)> = db
+                .query_row(
+                    "SELECT latest_rev, writer_count, commitment
+                       FROM space_inventory_state
+                      WHERE space_uri = ?1",
+                    params![space.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+
+            let (snapshot_rev, writer_count, commitment) = match inv_row {
+                Some((latest_rev, count, commitment_bytes)) => {
+                    let count_usize = usize::try_from(count).map_err(|_| {
+                        SpacesdError::Internal("negative materialized writer_count".into())
+                    })?;
+                    let commitment = parse_commitment_bytes(commitment_bytes)?;
+                    (latest_rev, count_usize, commitment)
+                }
+                None => {
+                    let has_cap: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM space_capabilities WHERE space_uri = ?1)",
+                        params![space.as_str()],
+                        |r| r.get(0),
+                    )?;
+                    if !has_cap {
+                        return Err(SpacesdError::not_found(
+                            "SpaceNotFound",
+                            format!("space not found: {}", space.as_str()),
+                        ));
+                    }
+                    (
+                        EMPTY_SPACE_SNAPSHOT_REV.to_string(),
+                        0usize,
+                        LtHash::empty().commitment(),
+                    )
+                }
+            };
+
+            if offset >= writer_count && !(offset == 0 && writer_count == 0) {
+                return Err(SpacesdError::bad_request(
+                    "InvalidCursor",
+                    "cursor past end of writer inventory",
+                ));
+            }
+
+            let mut writers = Vec::new();
+            if writer_count > 0 {
+                let mut stmt = db.prepare(
+                    "SELECT writer_did, latest_rev, commitment
+                       FROM space_writers
+                      WHERE space_uri = ?1
+                      ORDER BY writer_did ASC
+                      LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows =
+                    stmt.query_map(params![space.as_str(), limit as i64, offset as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Vec<u8>>(2)?,
+                        ))
+                    })?;
+                for row in rows {
+                    let (did, rev, commitment_bytes) = row?;
+                    let data = parse_commitment_bytes(commitment_bytes)?;
+                    writers.push(WriterEntry {
+                        did,
+                        repo_rev: rev.clone(),
+                        space_rev: rev,
+                        data,
+                    });
+                }
+            }
+            (snapshot_rev, writer_count, commitment, writers)
+        };
+
+        let end = offset.saturating_add(writers.len()).min(writer_count);
+        let complete = end == writer_count;
+        let repos: Vec<Value> = writers
             .iter()
             .map(|w| {
                 json!({
@@ -1161,23 +1410,82 @@ fn list_writers_inner(
         return Ok(response);
     }
 
-    writers.sort_by(|a, b| a.space_rev.cmp(&b.space_rev).then(a.did.cmp(&b.did)));
     let cursor = params.get("cursor").map(String::as_str);
-    let filtered: Vec<_> = writers
-        .into_iter()
-        .filter(|w| cursor.is_none_or(|c| w.space_rev.as_str() > c))
-        .collect();
-    let has_more = filtered.len() > limit;
-    let take_len = filtered.len().min(limit);
+    let sql_limit = (limit + 1) as i64;
+    let writers = {
+        let db = state.db.lock().expect("spacesd db mutex poisoned");
+        if !space_exists(&db, space.as_str())? {
+            return Err(SpacesdError::not_found(
+                "SpaceNotFound",
+                format!("space not found: {}", space.as_str()),
+            ));
+        }
+        let mut out = Vec::with_capacity(limit + 1);
+        if let Some(c) = cursor {
+            let mut stmt = db.prepare(
+                "SELECT writer_did, latest_rev, commitment
+                   FROM space_writers
+                  WHERE space_uri = ?1 AND latest_rev > ?2
+                  ORDER BY latest_rev ASC, writer_did ASC
+                  LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![space.as_str(), c, sql_limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (did, rev, commitment_bytes) = row?;
+                let data = parse_commitment_bytes(commitment_bytes)?;
+                out.push(WriterEntry {
+                    did,
+                    repo_rev: rev.clone(),
+                    space_rev: rev,
+                    data,
+                });
+            }
+        } else {
+            let mut stmt = db.prepare(
+                "SELECT writer_did, latest_rev, commitment
+                   FROM space_writers
+                  WHERE space_uri = ?1
+                  ORDER BY latest_rev ASC, writer_did ASC
+                  LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![space.as_str(), sql_limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (did, rev, commitment_bytes) = row?;
+                let data = parse_commitment_bytes(commitment_bytes)?;
+                out.push(WriterEntry {
+                    did,
+                    repo_rev: rev.clone(),
+                    space_rev: rev,
+                    data,
+                });
+            }
+        }
+        out
+    };
+
+    let has_more = writers.len() > limit;
+    let take_len = writers.len().min(limit);
     let next_cursor = if has_more {
-        filtered
+        writers
             .get(take_len.saturating_sub(1))
             .map(|w| w.space_rev.clone())
     } else {
         None
     };
 
-    let repos: Vec<Value> = filtered
+    let repos: Vec<Value> = writers
         .into_iter()
         .take(take_len)
         .map(|w| {
@@ -1245,4 +1553,385 @@ fn get_space_inner(
         })),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{cid_for_stored_json, init_connection, SpacesdDb};
+    use crate::SpacesdState;
+    use atproto_spaces::http_signature::sign_credential_request_minimal;
+    use atproto_spaces::kem::{encode_p256_did_key, P256SecretKey};
+    use atproto_spaces::lthash::{compute_inventory_element_hash, LtHash};
+    use atproto_spaces::tokens::{mint_delegated_space_credential, SpaceTokenClaims};
+    use axum::body::to_bytes;
+    use p256::elliptic_curve::Generate;
+
+    type WriterCommitments = BTreeMap<String, (String, [u8; 32])>;
+    type InventorySummary = Option<(String, i64, [u8; 32])>;
+
+    fn recompute_all_from_space_records(
+        db: &rusqlite::Connection,
+        space_uri: &str,
+    ) -> (WriterCommitments, InventorySummary) {
+        let mut stmt = db
+            .prepare(
+                "SELECT writer_did, collection, rkey, record_json, rev, deleted
+                   FROM space_records
+                  WHERE space_uri = ?1
+                  ORDER BY writer_did ASC, collection ASC, rkey ASC",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![space_uri], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .unwrap();
+        let mut grouped: BTreeMap<String, (String, LtHash)> = BTreeMap::new();
+        for row in rows {
+            let (writer_did, col, rkey, record_json, rev, deleted) = row.unwrap();
+            let entry = grouped
+                .entry(writer_did)
+                .or_insert_with(|| (String::new(), LtHash::empty()));
+            if rev > entry.0 {
+                entry.0 = rev;
+            }
+            if deleted == 0 {
+                let cid = cid_for_stored_json(&record_json).unwrap();
+                entry.1.add_record(&col, &rkey, &cid);
+            }
+        }
+        let mut writers = BTreeMap::new();
+        let mut inv = LtHash::empty();
+        let mut max_rev = String::new();
+        for (did, (rev, lt)) in grouped {
+            let commit = lt.commitment();
+            if rev > max_rev {
+                max_rev = rev.clone();
+            }
+            let elem = compute_inventory_element_hash(&did, &rev, &rev, &commit).unwrap();
+            inv.add(&elem);
+            writers.insert(did, (rev, commit));
+        }
+        let inv_summary = if writers.is_empty() {
+            None
+        } else {
+            Some((max_rev, writers.len() as i64, inv.commitment()))
+        };
+        (writers, inv_summary)
+    }
+
+    fn assert_materialized_matches_recompute(db: &rusqlite::Connection, space_uri: &str) {
+        let (expected_writers, expected_inv) = recompute_all_from_space_records(db, space_uri);
+
+        let mut stmt = db
+            .prepare(
+                "SELECT writer_did, latest_rev, commitment
+                   FROM space_writers
+                  WHERE space_uri = ?1
+                  ORDER BY writer_did ASC",
+            )
+            .unwrap();
+        let actual_writers: BTreeMap<String, (String, [u8; 32])> = stmt
+            .query_map(params![space_uri], |r| {
+                let did: String = r.get(0)?;
+                let rev: String = r.get(1)?;
+                let commit: Vec<u8> = r.get(2)?;
+                Ok((did, (rev, parse_commitment_bytes(commit).unwrap())))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(actual_writers, expected_writers);
+
+        let actual_inv: Option<(String, i64, [u8; 32])> = db
+            .query_row(
+                "SELECT latest_rev, writer_count, commitment
+                   FROM space_inventory_state
+                  WHERE space_uri = ?1",
+                params![space_uri],
+                |r| {
+                    let rev: String = r.get(0)?;
+                    let count: i64 = r.get(1)?;
+                    let commit: Vec<u8> = r.get(2)?;
+                    Ok((rev, count, parse_commitment_bytes(commit).unwrap()))
+                },
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(actual_inv, expected_inv);
+    }
+
+    #[test]
+    fn incremental_materialized_commitments_match_recompute_across_all_edge_cases() {
+        let mut db = init_connection(&SpacesdDb::Memory).unwrap();
+        let space =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-1";
+        let alice = "did:plc:alice00000000000000000000";
+        let bob = "did:plc:bob0000000000000000000000";
+
+        let put = |db: &mut rusqlite::Connection,
+                   writer: &str,
+                   col: &str,
+                   rkey: &str,
+                   val: Value,
+                   t: u64| {
+            let (json, cid) = validate_and_cid_record(&val).unwrap();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            apply_materialized_record_mutation(
+                &tx,
+                space,
+                writer,
+                col,
+                rkey,
+                t as i64,
+                t,
+                None,
+                RecordMutation::Put {
+                    record_json: json,
+                    cid,
+                },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            assert_materialized_matches_recompute(db, space);
+        };
+
+        let del = |db: &mut rusqlite::Connection, writer: &str, col: &str, rkey: &str, t: u64| {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            apply_materialized_record_mutation(
+                &tx,
+                space,
+                writer,
+                col,
+                rkey,
+                t as i64,
+                t,
+                None,
+                RecordMutation::Delete,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            assert_materialized_matches_recompute(db, space);
+        };
+
+        // 1. Create records for Alice
+        put(
+            &mut db,
+            alice,
+            "app.bsky.feed.post",
+            "r1",
+            json!({"v": 1}),
+            1_700_000_001,
+        );
+        put(
+            &mut db,
+            alice,
+            "app.bsky.feed.post",
+            "r2",
+            json!({"v": 2}),
+            1_700_000_002,
+        );
+
+        // 2. Overwrite existing live record with different content
+        put(
+            &mut db,
+            alice,
+            "app.bsky.feed.post",
+            "r1",
+            json!({"v": 10}),
+            1_700_000_003,
+        );
+
+        // 3. Overwrite existing live record with identical content (same CID, new rev)
+        put(
+            &mut db,
+            alice,
+            "app.bsky.feed.post",
+            "r1",
+            json!({"v": 10}),
+            1_700_000_004,
+        );
+
+        // 4. Delete existing live record
+        del(&mut db, alice, "app.bsky.feed.post", "r1", 1_700_000_005);
+
+        // 5. Delete already-deleted record (must not double-remove from LtHash)
+        del(&mut db, alice, "app.bsky.feed.post", "r1", 1_700_000_006);
+
+        // 6. Delete missing record for new writer Bob (must not underflow LtHash)
+        del(&mut db, bob, "app.bsky.feed.post", "missing", 1_700_000_007);
+
+        // 7. Re-create deleted tombstone for Alice and Bob
+        put(
+            &mut db,
+            alice,
+            "app.bsky.feed.post",
+            "r1",
+            json!({"v": 99}),
+            1_700_000_008,
+        );
+        put(
+            &mut db,
+            bob,
+            "app.bsky.feed.post",
+            "missing",
+            json!({"v": 42}),
+            1_700_000_009,
+        );
+
+        // 8. Delete all of Alice's remaining live records -> Alice's LtHash returns to empty
+        del(&mut db, alice, "app.bsky.feed.post", "r1", 1_700_000_010);
+        del(&mut db, alice, "app.bsky.feed.post", "r2", 1_700_000_011);
+
+        let alice_commit: Vec<u8> = db
+            .query_row(
+                "SELECT commitment FROM space_writers WHERE space_uri = ?1 AND writer_did = ?2",
+                params![space, alice],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            alice_commit.as_slice(),
+            LtHash::empty().commitment().as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_handlers_use_persisted_cid_without_recomputing_or_reading_json_when_excluded() {
+        let state = SpacesdState::new("did:web:test.example", SpacesdDb::Memory).unwrap();
+        let space =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-1";
+        let alice = "did:plc:alice00000000000000000000";
+
+        let (record_json, cid) = validate_and_cid_record(&json!({"msg": "hello"})).unwrap();
+        let expected_cid = cid.to_string();
+        {
+            let mut db = state.db.lock().unwrap();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            apply_materialized_record_mutation(
+                &tx,
+                space,
+                alice,
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaa1",
+                1_700_000_001,
+                1_700_000_001,
+                None,
+                RecordMutation::Put { record_json, cid },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Mint a valid read credential directly from state.
+        let now = now_unix_u64();
+        let eph = P256SecretKey::generate();
+        let kid = encode_p256_did_key(&eph.public_key());
+        let cred = mint_delegated_space_credential(
+            &state.signing_key,
+            &SpaceTokenClaims {
+                iss: state.service_did.clone(),
+                sub: space.to_string(),
+                aud: None,
+                iat: now,
+                exp: now + 300,
+                jti: "unit-cred-1".to_string(),
+                cnf_kid: Some(kid),
+            },
+            &state.service_did,
+        )
+        .unwrap();
+        state
+            .record_credential_binding("unit-cred-1", space, None, now + 300, now)
+            .unwrap();
+
+        // Corrupt record_json in SQLite to invalid JSON: list_records with excludeValues=true
+        // must still succeed and return the persisted CID because it omits record_json from SQL.
+        {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "UPDATE space_records SET record_json = 'NOT_VALID_JSON{{{' WHERE rkey = '3l2aaaaaaaaa1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let headers = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+            .unwrap()
+            .to_header_map()
+            .unwrap();
+        let mut q = BTreeMap::new();
+        q.insert("space".into(), space.into());
+        q.insert("repo".into(), alice.into());
+        q.insert("excludeValues".into(), "true".into());
+        let resp = list_records_inner(&state, &headers, &q).unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["records"][0]["cid"], expected_cid);
+        assert!(body["records"][0].get("value").is_none());
+
+        // Now store JSON that serde_json accepts in a single pass but petrel_core::from_json_strict
+        // (called by cid_for_stored_json) rejects (floats are forbidden in ATProto IPLD).
+        // Both get_record and list_records(excludeValues=false) must succeed, proving they never
+        // call cid_for_stored_json and only parse record_json once via serde_json.
+        {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                r#"UPDATE space_records SET record_json = '{"floatVal":1.5}' WHERE rkey = '3l2aaaaaaaaa1'"#,
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            cid_for_stored_json(r#"{"floatVal":1.5}"#).is_err(),
+            "sanity check: strict IPLD JSON rejects floats"
+        );
+
+        let headers2 = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+            .unwrap()
+            .to_header_map()
+            .unwrap();
+        let mut q_get = BTreeMap::new();
+        q_get.insert("space".into(), space.into());
+        q_get.insert("repo".into(), alice.into());
+        q_get.insert("collection".into(), "blue.catbird.partridge.batch".into());
+        q_get.insert("rkey".into(), "3l2aaaaaaaaa1".into());
+        let get_resp = get_record_inner(&state, &headers2, &q_get).unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body: Value =
+            serde_json::from_slice(&to_bytes(get_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(get_body["cid"], expected_cid);
+        assert_eq!(get_body["value"], json!({"floatVal": 1.5}));
+
+        let headers3 = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+            .unwrap()
+            .to_header_map()
+            .unwrap();
+        let mut q_list = BTreeMap::new();
+        q_list.insert("space".into(), space.into());
+        q_list.insert("repo".into(), alice.into());
+        let list_resp = list_records_inner(&state, &headers3, &q_list).unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body: Value =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(list_body["records"][0]["cid"], expected_cid);
+        assert_eq!(list_body["records"][0]["value"], json!({"floatVal": 1.5}));
+    }
 }
