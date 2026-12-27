@@ -5,6 +5,11 @@ use atproto_spaces::lthash::{
 use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 1;
 
@@ -67,6 +72,171 @@ impl<T: Into<SpacesdDb>> From<Option<T>> for SpacesdDb {
     }
 }
 
+fn default_reader_pool_size() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 16)
+}
+
+#[derive(Clone)]
+struct ReaderPool {
+    conns: Arc<Mutex<Vec<Connection>>>,
+    sem: Arc<Semaphore>,
+}
+
+struct PooledReader {
+    conn: Option<Connection>,
+    conns: Arc<Mutex<Vec<Connection>>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PooledReader {
+    fn as_ref(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("pooled reader connection missing")
+    }
+}
+
+impl Drop for PooledReader {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+        }
+    }
+}
+
+/// Split SQLite pool: one serialized writer connection plus a bounded pool of read-only WAL
+/// connections for file-backed databases, falling back to a single connection for `:memory:`.
+#[derive(Clone)]
+pub(crate) struct DbPool {
+    writer: Arc<Mutex<Connection>>,
+    write_sem: Arc<Semaphore>,
+    readers: Option<ReaderPool>,
+}
+
+impl DbPool {
+    pub(crate) fn open(target: &SpacesdDb) -> Result<Self, SpacesdError> {
+        let writer = init_connection(target)?;
+        let readers = match target {
+            SpacesdDb::Memory => None,
+            SpacesdDb::File(path) => {
+                let pool_size = default_reader_pool_size();
+                let mut conns = Vec::with_capacity(pool_size);
+                for _ in 0..pool_size {
+                    conns.push(open_reader_connection(path)?);
+                }
+                Some(ReaderPool {
+                    conns: Arc::new(Mutex::new(conns)),
+                    sem: Arc::new(Semaphore::new(pool_size)),
+                })
+            }
+        };
+        Ok(Self {
+            writer: Arc::new(Mutex::new(writer)),
+            write_sem: Arc::new(Semaphore::new(1)),
+            readers,
+        })
+    }
+
+    pub(crate) async fn read<T, F>(&self, f: F) -> Result<T, SpacesdError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, SpacesdError> + Send + 'static,
+    {
+        if let Some(readers) = &self.readers {
+            let permit = readers
+                .sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| SpacesdError::Internal("reader pool closed".into()))?;
+            let conns = Arc::clone(&readers.conns);
+            tokio::task::spawn_blocking(move || {
+                let conn = conns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                    .ok_or_else(|| SpacesdError::Internal("reader pool exhausted".into()))?;
+                let guard = PooledReader {
+                    conn: Some(conn),
+                    conns,
+                    _permit: permit,
+                };
+                f(guard.as_ref())
+            })
+            .await
+            .map_err(|e| SpacesdError::Internal(format!("blocking read task failed: {e}")))?
+        } else {
+            let permit = self
+                .write_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| SpacesdError::Internal("writer pool closed".into()))?;
+            let writer = Arc::clone(&self.writer);
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let conn = writer
+                    .lock()
+                    .map_err(|_| SpacesdError::Internal("spacesd db mutex poisoned".into()))?;
+                f(&conn)
+            })
+            .await
+            .map_err(|e| SpacesdError::Internal(format!("blocking read task failed: {e}")))?
+        }
+    }
+
+    pub(crate) async fn write<T, F>(&self, f: F) -> Result<T, SpacesdError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, SpacesdError> + Send + 'static,
+    {
+        let permit = self
+            .write_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| SpacesdError::Internal("writer pool closed".into()))?;
+        let writer = Arc::clone(&self.writer);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut conn = writer
+                .lock()
+                .map_err(|_| SpacesdError::Internal("spacesd db mutex poisoned".into()))?;
+            f(&mut conn)
+        })
+        .await
+        .map_err(|e| SpacesdError::Internal(format!("blocking write task failed: {e}")))?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.writer.lock().expect("spacesd writer mutex poisoned")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader_count(&self) -> usize {
+        self.readers.as_ref().map_or(0, |r| {
+            r.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+        })
+    }
+}
+
+fn open_reader_connection(path: &Path) -> Result<Connection, SpacesdError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(conn)
+}
+
 pub(crate) fn cid_for_stored_json(record_json: &str) -> Result<cid::Cid, SpacesdError> {
     let val: petrel_core::Value = petrel_core::from_json_strict(record_json.as_bytes())
         .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
@@ -91,11 +261,12 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let conn = Connection::open_with_flags(path, flags)?;
+            conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn
         }
     };
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     migrate_if_needed(&mut conn)?;
     Ok(conn)

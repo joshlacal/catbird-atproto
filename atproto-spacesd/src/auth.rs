@@ -90,7 +90,7 @@ pub(crate) struct VerifiedOwnerProof {
 }
 
 /// Record a single-use JWT `jti` in `space_used_jtis`, pruning expired rows and rejecting replays.
-pub(crate) fn consume_used_jti(
+pub(crate) async fn consume_used_jti(
     state: &SpacesdState,
     jti: &str,
     exp: i64,
@@ -98,26 +98,31 @@ pub(crate) fn consume_used_jti(
     replay_code: &'static str,
     replay_message: &'static str,
 ) -> Result<(), SpacesdError> {
-    let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
-        params![now_secs],
-    )?;
-    match tx.execute(
-        "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
-        params![jti, exp],
-    ) {
-        Ok(_) => {}
-        Err(rusqlite::Error::SqliteFailure(err, _))
-            if err.code == ErrorCode::ConstraintViolation =>
-        {
-            return Err(SpacesdError::unauthorized(replay_code, replay_message));
-        }
-        Err(e) => return Err(e.into()),
-    }
-    tx.commit()?;
-    Ok(())
+    let jti = jti.to_string();
+    state
+        .db
+        .write(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
+                params![now_secs],
+            )?;
+            match tx.execute(
+                "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
+                params![jti, exp],
+            ) {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == ErrorCode::ConstraintViolation =>
+                {
+                    return Err(SpacesdError::unauthorized(replay_code, replay_message));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
 }
 
 /// Authenticate an owner request via `Authorization: Bearer <jwt>` (and optional matching
@@ -147,7 +152,8 @@ pub(crate) async fn authenticate_owner(
         now_secs,
         "InvalidToken",
         "replayed owner JWT jti",
-    )?;
+    )
+    .await?;
     Ok(proof.owner_did)
 }
 
@@ -744,7 +750,7 @@ fn extract_ed25519_keys_from_did_doc(
 /// Authenticate a read request (`getRecord`, `listRecords`, `listWriters`, `getSpace`) using
 /// RFC 9421 PoP + `atproto-space-credential+jwt` verified against `state.service_did` via
 /// `atproto_spaces::tokens::verify_delegated_space_credential`.
-pub(crate) fn authenticate_read_credential(
+pub(crate) async fn authenticate_read_credential(
     state: &SpacesdState,
     headers: &HeaderMap,
     expected_space_uri: &str,
@@ -812,7 +818,9 @@ pub(crate) fn authenticate_read_credential(
     )
     .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
 
-    state.ensure_credential_not_revoked(&claims.jti, expected_space_uri, now_secs)?;
+    state
+        .ensure_credential_not_revoked(&claims.jti, expected_space_uri, now_secs)
+        .await?;
 
     Ok(claims)
 }
