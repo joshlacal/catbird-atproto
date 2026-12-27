@@ -1984,6 +1984,327 @@ async fn spacesd_persists_credential_revocation_and_fails_closed_across_restart_
 }
 
 #[tokio::test]
+async fn spacesd_rejects_did_web_http_redirects_without_following_location() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_clone = Arc::clone(&target_hits);
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&target_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({ "id": "did:web:target.example" }))
+            }
+        }),
+    );
+    let target_handle = tokio::spawn(async move {
+        let _ = axum::serve(target_listener, target_app).await;
+    });
+
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_clone = Arc::clone(&redirect_hits);
+    let redirect_location = format!("http://{target_addr}/.well-known/did.json");
+    let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&redirect_hits_clone);
+            let loc = redirect_location.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, loc)],
+                )
+            }
+        }),
+    );
+    let redirect_handle = tokio::spawn(async move {
+        let _ = axum::serve(redirect_listener, redirect_app).await;
+    });
+
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let owner_did = format!("did:web:127.0.0.1%3A{}", redirect_addr.port());
+    let sk = SpaceSigningKey::random_p256();
+    let jwt = mint_owner_es256_bearer(
+        &sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "space": format!("at:space/{owner_did}/blue.catbird.partridge.conversation/{CONV_ID}-1"),
+            "capPubkeyHex": hex::encode([0x11u8; 32]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect Location target must never be contacted"
+    );
+
+    server.shutdown().await;
+    redirect_handle.abort();
+    target_handle.abort();
+}
+
+#[tokio::test]
+async fn spacesd_aborts_oversized_streaming_did_document_without_buffering_full_payload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let chunks_written = Arc::new(AtomicUsize::new(0));
+    let chunks_written_clone = Arc::clone(&chunks_written);
+    let stream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream_addr = stream_listener.local_addr().unwrap();
+    let total_chunks: usize = 512; // 512 * 16 KiB = 8 MiB
+
+    let stream_handle = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = stream_listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = socket.read(&mut req_buf).await;
+            let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(header).await.is_err() {
+                return;
+            }
+            let chunk_payload = vec![b'a'; 16 * 1024];
+            let chunk_header = format!("{:x}\r\n", chunk_payload.len());
+            for _ in 0..total_chunks {
+                if socket.write_all(chunk_header.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk_payload).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                    || socket.flush().await.is_err()
+                {
+                    break;
+                }
+                chunks_written_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let owner_did = format!("did:web:127.0.0.1%3A{}", stream_addr.port());
+    let sk = SpaceSigningKey::random_p256();
+    let jwt = mint_owner_es256_bearer(
+        &sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "space": format!("at:space/{owner_did}/blue.catbird.partridge.conversation/{CONV_ID}-1"),
+            "capPubkeyHex": hex::encode([0x22u8; 32]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    let written = chunks_written.load(Ordering::SeqCst);
+    assert!(
+        written < total_chunks,
+        "stream should abort early instead of sending all {total_chunks} chunks (wrote {written})"
+    );
+
+    server.shutdown().await;
+    stream_handle.abort();
+}
+
+#[tokio::test]
+async fn spacesd_limits_unauthenticated_invalid_signature_to_single_did_fetch_on_cache_miss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let real_owner_sk = SpaceSigningKey::random_p256();
+    let forged_sk = SpaceSigningKey::random_p256();
+    let real_pk_multibase = match real_owner_sk.verifying_key() {
+        atproto_spaces::tokens::SpaceVerifyingKey::P256(vk) => {
+            let dk = encode_p256_did_key(&p256::PublicKey::from(&vk));
+            dk.strip_prefix("did:key:").unwrap().to_string()
+        }
+        _ => unreachable!(),
+    };
+
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let fetch_count_clone = Arc::clone(&fetch_count);
+    let id_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id_addr = id_listener.local_addr().unwrap();
+    let owner_did = format!("did:web:127.0.0.1%3A{}", id_addr.port());
+    let did_doc = json!({
+        "id": owner_did,
+        "verificationMethod": [{
+            "id": format!("{owner_did}#atproto"),
+            "type": "Multikey",
+            "controller": owner_did,
+            "publicKeyMultibase": real_pk_multibase,
+        }],
+        "service": [],
+    });
+    let id_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let count = Arc::clone(&fetch_count_clone);
+            let doc = did_doc.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                axum::Json(doc)
+            }
+        }),
+    );
+    let id_handle = tokio::spawn(async move {
+        let _ = axum::serve(id_listener, id_app).await;
+    });
+
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let forged_jwt = mint_owner_es256_bearer(
+        &forged_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+
+    // First forged request (cache miss): must trigger at most 1 outbound DID fetch.
+    let resp1 = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&forged_jwt)
+        .json(&json!({
+            "space": format!("at:space/{owner_did}/blue.catbird.partridge.conversation/{CONV_ID}-1"),
+            "capPubkeyHex": hex::encode([0x33u8; 32]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), 401);
+    assert_eq!(
+        fetch_count.load(Ordering::SeqCst),
+        1,
+        "cache miss with invalid signature must perform at most one DID fetch"
+    );
+
+    // Immediate second forged request (within cooldown): must perform 0 additional fetches.
+    let resp2 = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&forged_jwt)
+        .json(&json!({
+            "space": format!("at:space/{owner_did}/blue.catbird.partridge.conversation/{CONV_ID}-1"),
+            "capPubkeyHex": hex::encode([0x33u8; 32]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 401);
+    assert_eq!(
+        fetch_count.load(Ordering::SeqCst),
+        1,
+        "repeated invalid signature within cooldown must not refetch"
+    );
+
+    server.shutdown().await;
+    id_handle.abort();
+}
+
+#[tokio::test]
+async fn spacesd_blocks_loopback_did_web_by_default() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let id_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id_addr = id_listener.local_addr().unwrap();
+    let id_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({ "id": "did:web:blocked" }))
+            }
+        }),
+    );
+    let id_handle = tokio::spawn(async move {
+        let _ = axum::serve(id_listener, id_app).await;
+    });
+
+    // Default SpacesdState has allow_insecure_http_did_web = false.
+    let state = Arc::new(SpacesdState::new("did:web:prod.example", ":memory:").unwrap());
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app_handle = tokio::spawn(async move {
+        let _ = axum::serve(app_listener, router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    let owner_did = format!("did:web:127.0.0.1%3A{}", id_addr.port());
+    let sk = SpaceSigningKey::random_p256();
+    let jwt = mint_owner_es256_bearer(
+        &sk,
+        &owner_did,
+        "did:web:prod.example",
+        "com.atproto.space.registerCapability",
+    );
+
+    let resp = client
+        .post(format!(
+            "http://{app_addr}/xrpc/com.atproto.space.registerCapability"
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "space": format!("at:space/{owner_did}/blue.catbird.partridge.conversation/{CONV_ID}-1"),
+            "capPubkeyHex": hex::encode([0x44u8; 32]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "loopback did:web target must not be contacted when allow_insecure_http_did_web is false"
+    );
+
+    app_handle.abort();
+    id_handle.abort();
+}
+
+#[tokio::test]
 async fn spacesd_sql_pagination_exclude_values_and_commitments_across_lifecycle() {
     let server = SpacesdServer::start_ephemeral("", ":memory:")
         .await
