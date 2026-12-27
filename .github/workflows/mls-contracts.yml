@@ -43,8 +43,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls
-          # This native revision consumes this checkout's Spaces bridge via a path dependency.
-          ref: b2b5d99293fac162dcd9f712c312ee9abc2e8595
+          # Companion native revision migrated off atproto-spaces onto petrel-spaces and p256 0.14.
+          ref: 723343708eec4758bfad772b05ad9b7f909b9ae2
           path: catbird-mls
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
-          ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
+          ref: 5447febed676d5d9ea8cf8fa4f019236c46274a8
           path: labyrinth
           persist-credentials: false
       - name: Fetch jacquard from its GitHub mirror
