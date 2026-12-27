@@ -67,15 +67,17 @@ jobs:
         # joshlacal/jacquard fork; the redirect stays for any older lockfile.
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
       - name: Install compiler
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup default "$RUSTUP_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            catbird-atproto/target
-            catbird-mls/target
-          key: ${{ runner.os }}-mls-contracts-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('catbird-atproto/Cargo.lock', 'catbird-mls/Cargo.lock') }}
+          workspaces: |
+            catbird-atproto
+            catbird-mls
+          shared-key: mls-contracts
+          cache-on-failure: true
       - name: Verify chat recovery, Circle and Space contracts
         working-directory: catbird-atproto
         run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test blue_catbird_circle_surface --test com_atproto_space_surface
