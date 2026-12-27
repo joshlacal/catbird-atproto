@@ -5,6 +5,7 @@ edition = "2021"
 description = "Standalone content-blind Proposal 0016 ATProto Space sidecar (#atproto_spaces)"
 
 [dependencies]
+async-trait = "0.1"
 atproto-spaces = { path = "../atproto-spaces" }
 axum = "0.8"
 base64 = "0.22"
@@ -15,6 +16,7 @@ http = "1"
 multibase = "0.9"
 p256 = { version = "0.14", features = ["ecdsa"] }
 petrel-core = { path = "../../Petrel/rust/petrel-core" }
+petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
 reqwest = { version = "0.12", features = ["json"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
