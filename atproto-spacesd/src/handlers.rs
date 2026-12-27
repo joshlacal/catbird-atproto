@@ -1,5 +1,6 @@
 use crate::auth::{
-    authenticate_owner, authenticate_read_credential, verify_owner_auth_or_delegation,
+    authenticate_owner, authenticate_read_credential, consume_used_jti,
+    verify_owner_auth_or_delegation,
 };
 use crate::db::{decode_tid_raw, next_monotonic_tid};
 use crate::{now_unix_i64, now_unix_u64, SpacesdError, SpacesdState};
@@ -407,30 +408,14 @@ async fn authorize_space_sync_inner(
                 "owner proof does not match Space authority",
             ));
         }
-        if let Some(jti) = proof.jti {
-            let mut db = state.db.lock().expect("spacesd db mutex poisoned");
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
-                params![now_i64],
-            )?;
-            match tx.execute(
-                "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
-                params![jti, proof.exp],
-            ) {
-                Ok(_) => {}
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.code == ErrorCode::ConstraintViolation =>
-                {
-                    return Err(SpacesdError::unauthorized(
-                        "InvalidDelegationToken",
-                        "replayed delegation jti",
-                    ));
-                }
-                Err(e) => return Err(e.into()),
-            }
-            tx.commit()?;
-        }
+        consume_used_jti(
+            state,
+            &proof.jti,
+            proof.exp,
+            now_i64,
+            "InvalidDelegationToken",
+            "replayed delegation jti",
+        )?;
         None
     };
 
@@ -449,14 +434,13 @@ async fn authorize_space_sync_inner(
         mint_delegated_space_credential(&state.signing_key, &cred_claims, &state.service_did)
             .map_err(|e| SpacesdError::Internal(e.to_string()))?;
 
-    if let Some(cap_pubkey_hex) = cap_binding {
-        state.record_credential_cap_binding(
-            cred_jti,
-            space_uri.to_string(),
-            cap_pubkey_hex,
-            exp_u64,
-        );
-    }
+    state.record_credential_binding(
+        &cred_jti,
+        space_uri,
+        cap_binding.as_deref(),
+        exp_u64,
+        now_u64,
+    )?;
 
     let latest_rev: Option<String> = {
         let db = state.db.lock().expect("spacesd db mutex poisoned");
