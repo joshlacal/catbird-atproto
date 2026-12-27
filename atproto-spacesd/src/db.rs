@@ -1,6 +1,12 @@
 use crate::SpacesdError;
-use rusqlite::{Connection, OpenFlags};
+use atproto_spaces::lthash::{
+    compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
+};
+use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
@@ -61,8 +67,16 @@ impl<T: Into<SpacesdDb>> From<Option<T>> for SpacesdDb {
     }
 }
 
+pub(crate) fn cid_for_stored_json(record_json: &str) -> Result<cid::Cid, SpacesdError> {
+    let val: petrel_core::Value = petrel_core::from_json_strict(record_json.as_bytes())
+        .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))?;
+    let dagcbor = petrel_core::to_dag_cbor(&val)
+        .map_err(|e| SpacesdError::Internal(format!("stored record DAG-CBOR encode: {e}")))?;
+    Ok(compute_dagcbor_cid(&dagcbor))
+}
+
 pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdError> {
-    let conn = match target {
+    let mut conn = match target {
         SpacesdDb::Memory => Connection::open_in_memory()?,
         SpacesdDb::File(path) => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -82,23 +96,54 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
         }
     };
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS space_records (
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    migrate_if_needed(&mut conn)?;
+    Ok(conn)
+}
+
+fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
+    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if tx_version >= CURRENT_SCHEMA_VERSION {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS space_records (
              space_uri TEXT NOT NULL,
              writer_did TEXT NOT NULL,
              collection TEXT NOT NULL,
              rkey TEXT NOT NULL,
              record_json TEXT NOT NULL,
+             cid TEXT,
              rev TEXT NOT NULL,
              deleted INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (space_uri, writer_did, collection, rkey)
          );
-         CREATE INDEX IF NOT EXISTS idx_space_records_list
-             ON space_records (space_uri, writer_did, collection, rkey);
-         CREATE INDEX IF NOT EXISTS idx_space_records_rev
-             ON space_records (space_uri, writer_did, rev);
+
+         CREATE TABLE IF NOT EXISTS space_writers (
+             space_uri TEXT NOT NULL,
+             writer_did TEXT NOT NULL,
+             latest_rev TEXT NOT NULL,
+             lthash_state BLOB NOT NULL,
+             commitment BLOB NOT NULL,
+             PRIMARY KEY (space_uri, writer_did)
+         );
+
+         CREATE TABLE IF NOT EXISTS space_inventory_state (
+             space_uri TEXT PRIMARY KEY,
+             latest_rev TEXT NOT NULL,
+             writer_count INTEGER NOT NULL,
+             lthash_state BLOB NOT NULL,
+             commitment BLOB NOT NULL
+         );
 
          CREATE TABLE IF NOT EXISTS space_capabilities (
              space_uri TEXT NOT NULL,
@@ -108,17 +153,184 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
              created_at INTEGER NOT NULL,
              PRIMARY KEY (space_uri, cap_pubkey_hex)
          );
-         CREATE INDEX IF NOT EXISTS idx_space_capabilities_owner
-             ON space_capabilities (space_uri, owner_did);
 
          CREATE TABLE IF NOT EXISTS space_used_jtis (
              jti TEXT PRIMARY KEY,
              expires_at INTEGER NOT NULL
-         );
+         );",
+    )?;
+
+    if !table_has_column(&tx, "space_records", "cid")? {
+        tx.execute("ALTER TABLE space_records ADD COLUMN cid TEXT", [])?;
+    }
+
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_space_records_list;
+         CREATE INDEX IF NOT EXISTS idx_space_records_rev
+             ON space_records (space_uri, writer_did, rev);
+         CREATE INDEX IF NOT EXISTS idx_space_records_space_rev
+             ON space_records (space_uri, rev);
+         CREATE INDEX IF NOT EXISTS idx_space_writers_rev
+             ON space_writers (space_uri, latest_rev, writer_did);
+         CREATE INDEX IF NOT EXISTS idx_space_capabilities_owner
+             ON space_capabilities (space_uri, owner_did);
          CREATE INDEX IF NOT EXISTS idx_space_used_jtis_exp
              ON space_used_jtis (expires_at);",
     )?;
-    Ok(conn)
+
+    backfill_cids_and_commitments(&tx)?;
+
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, SpacesdError> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn backfill_cids_and_commitments(tx: &Transaction<'_>) -> Result<(), SpacesdError> {
+    // 1. Backfill missing CIDs on live rows and ensure deleted rows have NULL CID.
+    let missing_cids: Vec<(String, String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT space_uri, writer_did, collection, rkey, record_json
+               FROM space_records
+              WHERE deleted = 0 AND cid IS NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    if !missing_cids.is_empty() {
+        let mut update_stmt = tx.prepare(
+            "UPDATE space_records
+                SET cid = ?1
+              WHERE space_uri = ?2 AND writer_did = ?3 AND collection = ?4 AND rkey = ?5",
+        )?;
+        for (space_uri, writer_did, collection, rkey, record_json) in missing_cids {
+            let cid = cid_for_stored_json(&record_json)?;
+            update_stmt.execute(params![
+                cid.to_string(),
+                space_uri,
+                writer_did,
+                collection,
+                rkey
+            ])?;
+        }
+    }
+    tx.execute(
+        "UPDATE space_records SET cid = NULL WHERE deleted != 0 AND cid IS NOT NULL",
+        [],
+    )?;
+
+    // 2. Rebuild materialized space_writers and space_inventory_state from space_records.
+    tx.execute("DELETE FROM space_writers", [])?;
+    tx.execute("DELETE FROM space_inventory_state", [])?;
+
+    let mut grouped: BTreeMap<(String, String), (String, LtHash)> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT space_uri, writer_did, collection, rkey, cid, rev, deleted
+               FROM space_records
+              ORDER BY space_uri ASC, writer_did ASC, collection ASC, rkey ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let space_uri: String = row.get(0)?;
+            let writer_did: String = row.get(1)?;
+            let collection: String = row.get(2)?;
+            let rkey: String = row.get(3)?;
+            let cid_opt: Option<String> = row.get(4)?;
+            let rev: String = row.get(5)?;
+            let deleted: i64 = row.get(6)?;
+
+            let entry = grouped
+                .entry((space_uri, writer_did))
+                .or_insert_with(|| (String::new(), LtHash::empty()));
+            if rev > entry.0 {
+                entry.0 = rev;
+            }
+            if deleted == 0 {
+                let cid_str = cid_opt.ok_or_else(|| {
+                    SpacesdError::Internal("live record missing cid during migration".into())
+                })?;
+                let cid: cid::Cid = cid_str.parse().map_err(|e| {
+                    SpacesdError::Internal(format!("invalid stored cid {cid_str}: {e}"))
+                })?;
+                entry.1.add_record(&collection, &rkey, &cid);
+            }
+        }
+    }
+
+    let mut spaces: BTreeMap<String, (String, i64, LtHash)> = BTreeMap::new();
+    {
+        let mut insert_writer = tx.prepare(
+            "INSERT INTO space_writers (space_uri, writer_did, latest_rev, lthash_state, commitment)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for ((space_uri, writer_did), (latest_rev, writer_lt)) in grouped {
+            let state_bytes = writer_lt.checksum();
+            let commitment: [u8; LTHASH_COMMITMENT_BYTES] = writer_lt.commitment();
+            insert_writer.execute(params![
+                space_uri,
+                writer_did,
+                latest_rev,
+                state_bytes.as_slice(),
+                commitment.as_slice(),
+            ])?;
+
+            let elem =
+                compute_inventory_element_hash(&writer_did, &latest_rev, &latest_rev, &commitment)
+                    .map_err(|e| SpacesdError::Internal(e.to_string()))?;
+            let space_entry = spaces
+                .entry(space_uri)
+                .or_insert_with(|| (String::new(), 0i64, LtHash::empty()));
+            if latest_rev > space_entry.0 {
+                space_entry.0 = latest_rev;
+            }
+            space_entry.1 += 1;
+            space_entry.2.add(&elem);
+        }
+    }
+
+    {
+        let mut insert_inv = tx.prepare(
+            "INSERT INTO space_inventory_state (space_uri, latest_rev, writer_count, lthash_state, commitment)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (space_uri, (latest_rev, writer_count, inv_lt)) in spaces {
+            let state_bytes = inv_lt.checksum();
+            let commitment = inv_lt.commitment();
+            insert_inv.execute(params![
+                space_uri,
+                latest_rev,
+                writer_count,
+                state_bytes.as_slice(),
+                commitment.as_slice(),
+            ])?;
+        }
+    }
+
+    Ok(())
 }
 
 const TID_CHARS: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
@@ -158,4 +370,315 @@ pub(crate) fn next_monotonic_tid(now_secs: u64, prev_rev: Option<&str>) -> Strin
         _ => candidate,
     };
     encode_tid_raw(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atproto_spaces::lthash::{compute_inventory_element_hash, LtHash, LTHASH_BYTES};
+    use rusqlite::Connection;
+
+    fn explain_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare EXPLAIN QUERY PLAN");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("query EXPLAIN QUERY PLAN");
+        rows.map(|r| r.expect("plan row")).collect()
+    }
+
+    type WriterCommitments = BTreeMap<String, (String, [u8; LTHASH_COMMITMENT_BYTES])>;
+    type InventorySummary = Option<(String, i64, [u8; LTHASH_COMMITMENT_BYTES])>;
+
+    fn full_recompute_commitments(
+        conn: &Connection,
+        space_uri: &str,
+    ) -> (WriterCommitments, InventorySummary) {
+        let mut stmt = conn
+            .prepare(
+                "SELECT writer_did, collection, rkey, record_json, rev, deleted
+                   FROM space_records
+                  WHERE space_uri = ?1
+                  ORDER BY writer_did ASC, collection ASC, rkey ASC",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![space_uri], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .unwrap();
+        let mut grouped: BTreeMap<String, (String, LtHash)> = BTreeMap::new();
+        for row in rows {
+            let (writer_did, col, rkey, record_json, rev, deleted) = row.unwrap();
+            let entry = grouped
+                .entry(writer_did)
+                .or_insert_with(|| (String::new(), LtHash::empty()));
+            if rev > entry.0 {
+                entry.0 = rev;
+            }
+            if deleted == 0 {
+                let cid = cid_for_stored_json(&record_json).unwrap();
+                entry.1.add_record(&col, &rkey, &cid);
+            }
+        }
+        let mut writers = BTreeMap::new();
+        let mut inv = LtHash::empty();
+        let mut max_rev = String::new();
+        for (did, (rev, lt)) in grouped {
+            let commit = lt.commitment();
+            if rev > max_rev {
+                max_rev = rev.clone();
+            }
+            let elem = compute_inventory_element_hash(&did, &rev, &rev, &commit).unwrap();
+            inv.add(&elem);
+            writers.insert(did, (rev, commit));
+        }
+        let inv_summary = if writers.is_empty() {
+            None
+        } else {
+            Some((max_rev, writers.len() as i64, inv.commitment()))
+        };
+        (writers, inv_summary)
+    }
+
+    #[test]
+    fn migration_backfills_pre_migration_db_and_is_idempotent() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+
+        let space_a =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-1";
+        let space_b =
+            "at:space/did:plc:bob0000000000000000000000/blue.catbird.partridge.conversation/conv-2";
+        let alice = "did:plc:alice00000000000000000000";
+        let bob = "did:plc:bob0000000000000000000000";
+        let carol = "did:plc:carol00000000000000000000";
+
+        // Create a pre-migration database (user_version = 0, no cid column, idx_space_records_list present).
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE space_records (
+                     space_uri TEXT NOT NULL,
+                     writer_did TEXT NOT NULL,
+                     collection TEXT NOT NULL,
+                     rkey TEXT NOT NULL,
+                     record_json TEXT NOT NULL,
+                     rev TEXT NOT NULL,
+                     deleted INTEGER NOT NULL DEFAULT 0,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (space_uri, writer_did, collection, rkey)
+                 );
+                 CREATE INDEX idx_space_records_list
+                     ON space_records (space_uri, writer_did, collection, rkey);
+                 CREATE INDEX idx_space_records_rev
+                     ON space_records (space_uri, writer_did, rev);
+                 CREATE TABLE space_capabilities (
+                     space_uri TEXT NOT NULL,
+                     owner_did TEXT NOT NULL,
+                     cap_pubkey_hex TEXT NOT NULL,
+                     revoked INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (space_uri, cap_pubkey_hex)
+                 );
+                 CREATE INDEX idx_space_capabilities_owner
+                     ON space_capabilities (space_uri, owner_did);
+                 CREATE TABLE space_used_jtis (
+                     jti TEXT PRIMARY KEY,
+                     expires_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX idx_space_used_jtis_exp
+                     ON space_used_jtis (expires_at);",
+            )
+            .unwrap();
+
+            // Space A: Alice has 2 live + 1 deleted; Bob has 1 live; Carol has only 1 deleted tombstone.
+            raw.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1000)",
+                params![space_a, alice, "app.bsky.feed.post", "3l2aaaaaaaaa1", r#"{"seq":1}"#, "3l2aaaaaaaaa1", 0],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1001)",
+                params![space_a, alice, "app.bsky.feed.post", "3l2aaaaaaaaa2", r#"{"seq":2}"#, "3l2aaaaaaaaa2", 0],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1002)",
+                params![space_a, alice, "app.bsky.feed.post", "3l2aaaaaaaaa3", "{}", "3l2aaaaaaaaa5", 1],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1003)",
+                params![space_a, bob, "app.bsky.feed.like", "3l2aaaaaaaaa4", r#"{"like":true}"#, "3l2aaaaaaaaa4", 0],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1004)",
+                params![space_a, carol, "app.bsky.feed.post", "3l2aaaaaaaaa6", "{}", "3l2aaaaaaaaa6", 1],
+            ).unwrap();
+            // Space B: Bob has 1 live record.
+            raw.execute(
+                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, rev, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1005)",
+                params![space_b, bob, "app.bsky.feed.post", "3l2aaaaaaaaa7", r#"{"space":"b"}"#, "3l2aaaaaaaaa7", 0],
+            ).unwrap();
+
+            let v: i32 = raw
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 0);
+        }
+
+        // Open via init_connection to run migration.
+        let conn = init_connection(&SpacesdDb::File(path.clone())).unwrap();
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        // Verify redundant index dropped and new indexes exist.
+        let idx_list_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_space_records_list')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!idx_list_exists, "idx_space_records_list must be dropped");
+
+        for expected_idx in [
+            "idx_space_records_rev",
+            "idx_space_records_space_rev",
+            "idx_space_writers_rev",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    params![expected_idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "expected index {expected_idx} to exist");
+        }
+
+        // Verify CIDs backfilled on live records and NULL on deleted records.
+        let live_null_cids: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM space_records WHERE deleted = 0 AND cid IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_null_cids, 0);
+        let deleted_non_null_cids: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM space_records WHERE deleted != 0 AND cid IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_non_null_cids, 0);
+
+        // Verify materialized commitments match full recomputation for both spaces.
+        for space in [space_a, space_b] {
+            let (expected_writers, expected_inv) = full_recompute_commitments(&conn, space);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT writer_did, latest_rev, lthash_state, commitment
+                       FROM space_writers
+                      WHERE space_uri = ?1
+                      ORDER BY writer_did ASC",
+                )
+                .unwrap();
+            let actual_writers: BTreeMap<String, (String, [u8; LTHASH_COMMITMENT_BYTES])> = stmt
+                .query_map(params![space], |r| {
+                    let did: String = r.get(0)?;
+                    let rev: String = r.get(1)?;
+                    let state: Vec<u8> = r.get(2)?;
+                    let commit: Vec<u8> = r.get(3)?;
+                    assert_eq!(state.len(), LTHASH_BYTES);
+                    let arr: [u8; LTHASH_COMMITMENT_BYTES] = commit.try_into().unwrap();
+                    Ok((did, (rev, arr)))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(actual_writers, expected_writers);
+
+            let (inv_rev, inv_count, inv_state, inv_commit): (String, i64, Vec<u8>, Vec<u8>) = conn
+                .query_row(
+                    "SELECT latest_rev, writer_count, lthash_state, commitment
+                       FROM space_inventory_state
+                      WHERE space_uri = ?1",
+                    params![space],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(inv_state.len(), LTHASH_BYTES);
+            let inv_arr: [u8; LTHASH_COMMITMENT_BYTES] = inv_commit.try_into().unwrap();
+            assert_eq!(Some((inv_rev, inv_count, inv_arr)), expected_inv);
+        }
+        drop(conn);
+
+        // Re-opening is idempotent and preserves user_version.
+        let conn2 = init_connection(&SpacesdDb::File(path)).unwrap();
+        let version2: i32 = conn2
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version2, CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn explain_query_plan_verifies_index_usage_and_no_temp_btrees() {
+        let conn = init_connection(&SpacesdDb::Memory).unwrap();
+
+        let queries = [
+            // list_records: no collection, no cursor, ASC & DESC
+            "SELECT collection, rkey, cid, rev FROM space_records WHERE space_uri = 's' AND writer_did = 'w' AND deleted = 0 ORDER BY collection ASC, rkey ASC LIMIT 51",
+            "SELECT collection, rkey, cid, rev FROM space_records WHERE space_uri = 's' AND writer_did = 'w' AND deleted = 0 ORDER BY collection DESC, rkey DESC LIMIT 51",
+            // list_records: no collection, with cursor, ASC & DESC
+            "SELECT collection, rkey, cid, rev FROM space_records WHERE space_uri = 's' AND writer_did = 'w' AND (collection, rkey) > ('c', 'r') AND deleted = 0 ORDER BY collection ASC, rkey ASC LIMIT 51",
+            "SELECT collection, rkey, cid, rev FROM space_records WHERE space_uri = 's' AND writer_did = 'w' AND (collection, rkey) < ('c', 'r') AND deleted = 0 ORDER BY collection DESC, rkey DESC LIMIT 51",
+            // list_records: with collection filter, no cursor & with cursor, ASC & DESC
+            "SELECT collection, rkey, cid, rev, record_json FROM space_records WHERE space_uri = 's' AND writer_did = 'w' AND collection = 'c' AND deleted = 0 ORDER BY collection ASC, rkey ASC LIMIT 51",
+            "SELECT collection, rkey, cid, rev, record_json FROM space_records WHERE space_uri = 's' AND writer_did = 'w' AND collection = 'c' AND rkey > 'r' AND deleted = 0 ORDER BY collection ASC, rkey ASC LIMIT 51",
+            "SELECT collection, rkey, cid, rev, record_json FROM space_records WHERE space_uri = 's' AND writer_did = 'w' AND collection = 'c' AND rkey < 'r' AND deleted = 0 ORDER BY collection DESC, rkey DESC LIMIT 51",
+            // list_writers: snapshot mode
+            "SELECT writer_did, latest_rev, commitment FROM space_writers WHERE space_uri = 's' ORDER BY writer_did ASC LIMIT 100 OFFSET 0",
+            // list_writers: incremental mode (no cursor & with cursor)
+            "SELECT writer_did, latest_rev, commitment FROM space_writers WHERE space_uri = 's' ORDER BY latest_rev ASC, writer_did ASC LIMIT 101",
+            "SELECT writer_did, latest_rev, commitment FROM space_writers WHERE space_uri = 's' AND latest_rev > '3l2aaaaaaaaaa' ORDER BY latest_rev ASC, writer_did ASC LIMIT 101",
+            // authorize_space_sync: latest_rev from space_inventory_state
+            "SELECT latest_rev FROM space_inventory_state WHERE space_uri = 's'",
+            // (space_uri, rev) index check
+            "SELECT MAX(rev) FROM space_records WHERE space_uri = 's'",
+        ];
+
+        for sql in queries {
+            let plan = explain_plan(&conn, sql);
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("SEARCH"),
+                "expected SEARCH index usage for `{sql}`, got: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN "),
+                "unexpected full table SCAN for `{sql}`, got: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE"),
+                "unexpected TEMP B-TREE sort for `{sql}`, got: {joined}"
+            );
+        }
+    }
 }
