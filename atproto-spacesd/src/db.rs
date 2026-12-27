@@ -287,7 +287,16 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
              expires_at INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_space_used_jtis_exp
-             ON space_used_jtis (expires_at);",
+             ON space_used_jtis (expires_at);
+
+         CREATE TABLE IF NOT EXISTS space_credential_bindings (
+             cred_jti TEXT PRIMARY KEY,
+             space_uri TEXT NOT NULL,
+             cap_pubkey_hex TEXT,
+             expires_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_space_credential_bindings_exp
+             ON space_credential_bindings (expires_at);",
     )?;
     Ok(conn)
 }

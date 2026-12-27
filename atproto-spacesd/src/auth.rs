@@ -5,16 +5,27 @@ use atproto_spaces::signature_replay::check_presentation_replay;
 use atproto_spaces::tokens::{
     inspect_untrusted_delegated_space_credential, verify_delegated_space_credential,
     SpaceTokenClaims, SpaceVerifyingKey, CLIENT_ATTESTATION_JWT_TYP, CREDENTIAL_JWT_TYP,
-    DELEGATION_JWT_TYP, MAX_COMPACT_JWT_BYTES,
+    DELEGATION_JWT_TYP, MAX_COMPACT_JWT_BYTES, MAX_JTI_BYTES,
 };
 use atproto_spaces::{is_valid_did, SPACE_READ_CAP_TYP};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use rusqlite::{params, ErrorCode, TransactionBehavior};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
+
+const OWNER_JWT_MAX_LIFETIME_SECS: i64 = 60;
+const OWNER_JWT_MAX_CLOCK_SKEW_SECS: i64 = 30;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedOwnerKey {
+    pub(crate) kid: Option<String>,
+    pub(crate) key: OwnerVerifyingKey,
+}
 
 #[derive(Debug, Clone)]
 pub enum OwnerVerifyingKey {
@@ -73,8 +84,44 @@ struct OwnerJwtClaims {
 
 pub(crate) struct VerifiedOwnerProof {
     pub owner_did: String,
-    pub jti: Option<String>,
+    pub jti: String,
     pub exp: i64,
+}
+
+/// Record a single-use JWT `jti` in `space_used_jtis`, pruning expired rows and rejecting replays.
+pub(crate) async fn consume_used_jti(
+    state: &SpacesdState,
+    jti: &str,
+    exp: i64,
+    now_secs: i64,
+    replay_code: &'static str,
+    replay_message: &'static str,
+) -> Result<(), SpacesdError> {
+    let jti = jti.to_string();
+    state
+        .db
+        .write(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
+                params![now_secs],
+            )?;
+            match tx.execute(
+                "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
+                params![jti, exp],
+            ) {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == ErrorCode::ConstraintViolation =>
+                {
+                    return Err(SpacesdError::unauthorized(replay_code, replay_message));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
 }
 
 /// Authenticate an owner request via `Authorization: Bearer <jwt>` (and optional matching
@@ -95,6 +142,15 @@ pub(crate) async fn authenticate_owner(
         false,
         None,
         now_secs,
+    )
+    .await?;
+    consume_used_jti(
+        state,
+        &proof.jti,
+        proof.exp,
+        now_secs,
+        "InvalidToken",
+        "replayed owner JWT jti",
     )
     .await?;
     Ok(proof.owner_did)
@@ -261,6 +317,13 @@ async fn verify_owner_jwt(
         ));
     }
 
+    if header.kid.as_deref().is_some_and(str::is_empty) {
+        return Err(SpacesdError::unauthorized(
+            "InvalidToken",
+            "owner JWT kid must not be empty",
+        ));
+    }
+
     let claims: OwnerJwtClaims = serde_json::from_slice(&payload_bytes).map_err(|e| {
         SpacesdError::unauthorized("InvalidToken", format!("malformed JWT claims: {e}"))
     })?;
@@ -280,6 +343,12 @@ async fn verify_owner_jwt(
     }
 
     let is_delegation = header.typ.as_deref() == Some(DELEGATION_JWT_TYP);
+    if is_delegation && !allow_delegation_aud {
+        return Err(SpacesdError::unauthorized(
+            "InvalidToken",
+            "delegation JWT is not valid for this endpoint",
+        ));
+    }
     let Some(aud) = claims.aud.as_deref() else {
         return Err(SpacesdError::unauthorized(
             "InvalidToken",
@@ -298,15 +367,15 @@ async fn verify_owner_jwt(
         ));
     }
 
-    if let Some(lxm) = claims.lxm.as_deref() {
-        if lxm != expected_lxm {
-            return Err(SpacesdError::unauthorized(
-                "InvalidToken",
-                format!("owner JWT lxm {lxm:?} != {expected_lxm:?}"),
-            ));
-        }
-    }
     if is_delegation {
+        if let Some(lxm) = claims.lxm.as_deref() {
+            if lxm != expected_lxm {
+                return Err(SpacesdError::unauthorized(
+                    "InvalidToken",
+                    format!("owner JWT lxm {lxm:?} != {expected_lxm:?}"),
+                ));
+            }
+        }
         if let Some(expected_sub) = expected_delegation_sub {
             if claims.sub.as_deref() != Some(expected_sub) {
                 return Err(SpacesdError::unauthorized(
@@ -315,31 +384,53 @@ async fn verify_owner_jwt(
                 ));
             }
         }
-        let Some(iat) = claims.iat else {
-            return Err(SpacesdError::unauthorized(
-                "InvalidDelegationToken",
-                "delegation JWT missing iat",
-            ));
-        };
-        if iat < 0 || claims.exp <= iat || claims.exp - iat > 60 {
-            return Err(SpacesdError::unauthorized(
-                "InvalidDelegationToken",
-                "delegation JWT lifetime invalid",
-            ));
-        }
-        if claims.jti.as_deref().is_none_or(str::is_empty) {
-            return Err(SpacesdError::unauthorized(
-                "InvalidDelegationToken",
-                "delegation JWT missing jti",
-            ));
-        }
-    } else if let Some(iat) = claims.iat {
-        if iat < 0 || claims.exp <= iat || iat > now_secs.saturating_add(30) {
+    } else {
+        let Some(lxm) = claims.lxm.as_deref() else {
             return Err(SpacesdError::unauthorized(
                 "InvalidToken",
-                "owner JWT iat/exp invalid",
+                "owner JWT missing required lxm",
+            ));
+        };
+        if lxm != expected_lxm {
+            return Err(SpacesdError::unauthorized(
+                "InvalidToken",
+                format!("owner JWT lxm {lxm:?} != {expected_lxm:?}"),
             ));
         }
+    }
+
+    let err_code = if is_delegation {
+        "InvalidDelegationToken"
+    } else {
+        "InvalidToken"
+    };
+    let Some(iat) = claims.iat else {
+        return Err(SpacesdError::unauthorized(
+            err_code,
+            "owner JWT missing iat",
+        ));
+    };
+    let lifetime = claims.exp.checked_sub(iat);
+    if iat < 0
+        || iat > now_secs.saturating_add(OWNER_JWT_MAX_CLOCK_SKEW_SECS)
+        || lifetime.is_none_or(|d| d <= 0 || d > OWNER_JWT_MAX_LIFETIME_SECS)
+    {
+        return Err(SpacesdError::unauthorized(
+            err_code,
+            "owner JWT iat/exp lifetime invalid",
+        ));
+    }
+    let Some(jti) = claims.jti.filter(|j| !j.trim().is_empty()) else {
+        return Err(SpacesdError::unauthorized(
+            err_code,
+            "owner JWT missing jti",
+        ));
+    };
+    if jti.len() > MAX_JTI_BYTES {
+        return Err(SpacesdError::unauthorized(
+            err_code,
+            "owner JWT jti exceeds maximum length",
+        ));
     }
     if claims.exp <= now_secs {
         return Err(SpacesdError::unauthorized(
@@ -367,24 +458,53 @@ async fn verify_owner_jwt(
 
     Ok(VerifiedOwnerProof {
         owner_did: claims.iss,
-        jti: claims.jti,
+        jti,
         exp: claims.exp,
     })
+}
+
+fn kid_matches(did: &str, jwt_kid: &str, key_kid: Option<&str>) -> bool {
+    let Some(key_kid) = key_kid else {
+        return false;
+    };
+    if jwt_kid == key_kid {
+        return true;
+    }
+    if jwt_kid.strip_prefix(did) == Some(key_kid) {
+        return true;
+    }
+    if key_kid.strip_prefix(did) == Some(jwt_kid) {
+        return true;
+    }
+    false
+}
+
+fn verify_against_resolved_keys(
+    did: &str,
+    kid: Option<&str>,
+    keys: &[ResolvedOwnerKey],
+    alg: &str,
+    signing_input: &[u8],
+    sig_bytes: &[u8],
+) -> bool {
+    keys.iter()
+        .filter(|entry| match kid {
+            Some(jwt_kid) => kid_matches(did, jwt_kid, entry.kid.as_deref()),
+            None => true,
+        })
+        .any(|entry| entry.key.verify_raw(alg, signing_input, sig_bytes))
 }
 
 async fn verify_with_owner_keys(
     state: &SpacesdState,
     did: &str,
-    _kid: Option<&str>,
+    kid: Option<&str>,
     alg: &str,
     signing_input: &[u8],
     sig_bytes: &[u8],
 ) -> Result<bool, SpacesdError> {
     if let Some(keys) = state.owner_keys_for(did) {
-        if keys
-            .iter()
-            .any(|k| k.verify_raw(alg, signing_input, sig_bytes))
-        {
+        if verify_against_resolved_keys(did, kid, &keys, alg, signing_input, sig_bytes) {
             return Ok(true);
         }
     }
@@ -394,10 +514,7 @@ async fn verify_with_owner_keys(
         let Ok(keys) = resolve_remote_owner_keys(state, did, force_refresh).await else {
             return Ok(false);
         };
-        if keys
-            .iter()
-            .any(|k| k.verify_raw(alg, signing_input, sig_bytes))
-        {
+        if verify_against_resolved_keys(did, kid, &keys, alg, signing_input, sig_bytes) {
             return Ok(true);
         }
     }
@@ -408,7 +525,7 @@ async fn resolve_remote_owner_keys(
     state: &SpacesdState,
     did: &str,
     force_refresh: bool,
-) -> Result<Vec<OwnerVerifyingKey>, SpacesdError> {
+) -> Result<Vec<ResolvedOwnerKey>, SpacesdError> {
     if !force_refresh {
         if let Some(cached) = state.cached_remote_owner_keys(did) {
             return Ok(cached);
@@ -450,7 +567,10 @@ async fn resolve_remote_owner_keys(
     let mut keys = Vec::new();
     if let Ok(doc) = DidDocument::parse_json(did, &bytes) {
         if let Some(k) = doc.atproto_key {
-            keys.push(OwnerVerifyingKey::Space(k));
+            keys.push(ResolvedOwnerKey {
+                kid: Some("#atproto".to_string()),
+                key: OwnerVerifyingKey::Space(k),
+            });
         }
     }
     extract_ed25519_keys_from_did_doc(did, &bytes, &mut keys);
@@ -464,10 +584,60 @@ async fn resolve_remote_owner_keys(
     Ok(keys)
 }
 
+fn normalize_did_fragment<'a>(expected_did: &str, id: &'a str) -> Option<&'a str> {
+    if id.starts_with('#') && id.len() > 1 {
+        return Some(id);
+    }
+    let rest = id.strip_prefix(expected_did)?;
+    if rest.starts_with('#') && rest.len() > 1 {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn push_ed25519_vm_keys(
+    frag: &str,
+    public_key_multibase: Option<&str>,
+    public_key_jwk: Option<&serde_json::Value>,
+    out: &mut Vec<ResolvedOwnerKey>,
+) {
+    if let Some(mb) = public_key_multibase {
+        if let Ok((_, raw)) = multibase::decode(mb) {
+            if raw.len() == 34 && raw[..2] == [0xed, 0x01] {
+                if let Ok(arr) = <[u8; 32]>::try_from(&raw[2..]) {
+                    if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
+                        out.push(ResolvedOwnerKey {
+                            kid: Some(frag.to_string()),
+                            key: OwnerVerifyingKey::Ed25519(vk),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(jwk) = public_key_jwk {
+        if jwk.get("crv").and_then(|v| v.as_str()) == Some("Ed25519") {
+            if let Some(x) = jwk.get("x").and_then(|v| v.as_str()) {
+                if let Ok(raw) = BASE64URL.decode(x) {
+                    if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                        if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
+                            out.push(ResolvedOwnerKey {
+                                kid: Some(frag.to_string()),
+                                key: OwnerVerifyingKey::Ed25519(vk),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn extract_ed25519_keys_from_did_doc(
     expected_did: &str,
     bytes: &[u8],
-    out: &mut Vec<OwnerVerifyingKey>,
+    out: &mut Vec<ResolvedOwnerKey>,
 ) {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -475,6 +645,14 @@ fn extract_ed25519_keys_from_did_doc(
         id: String,
         #[serde(default)]
         verification_method: Vec<WireVm>,
+        #[serde(default)]
+        authentication: Vec<WireAuthEntry>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireAuthEntry {
+        Ref(String),
+        Embedded(WireVm),
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -492,39 +670,41 @@ fn extract_ed25519_keys_from_did_doc(
     if doc.id != expected_did {
         return;
     }
-    for vm in doc.verification_method {
-        let is_target = vm.id.starts_with('#')
-            || vm
-                .id
-                .strip_prefix(expected_did)
-                .is_some_and(|rest| rest.starts_with('#'));
-        if !is_target {
+
+    let mut auth_fragments = HashSet::new();
+    for entry in &doc.authentication {
+        match entry {
+            WireAuthEntry::Ref(reference) => {
+                if let Some(frag) = normalize_did_fragment(expected_did, reference) {
+                    auth_fragments.insert(frag.to_string());
+                }
+            }
+            WireAuthEntry::Embedded(vm) => {
+                if let Some(frag) = normalize_did_fragment(expected_did, &vm.id) {
+                    push_ed25519_vm_keys(
+                        frag,
+                        vm.public_key_multibase.as_deref(),
+                        vm.public_key_jwk.as_ref(),
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
+    for vm in &doc.verification_method {
+        let Some(frag) = normalize_did_fragment(expected_did, &vm.id) else {
+            continue;
+        };
+        if frag != "#atproto" && !auth_fragments.contains(frag) {
             continue;
         }
-        if let Some(mb) = &vm.public_key_multibase {
-            if let Ok((_, raw)) = multibase::decode(mb) {
-                if raw.len() == 34 && raw[..2] == [0xed, 0x01] {
-                    if let Ok(arr) = <[u8; 32]>::try_from(&raw[2..]) {
-                        if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
-                            out.push(OwnerVerifyingKey::Ed25519(vk));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(jwk) = &vm.public_key_jwk {
-            if jwk.get("crv").and_then(|v| v.as_str()) == Some("Ed25519") {
-                if let Some(x) = jwk.get("x").and_then(|v| v.as_str()) {
-                    if let Ok(raw) = BASE64URL.decode(x) {
-                        if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
-                            if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
-                                out.push(OwnerVerifyingKey::Ed25519(vk));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        push_ed25519_vm_keys(
+            frag,
+            vm.public_key_multibase.as_deref(),
+            vm.public_key_jwk.as_ref(),
+            out,
+        );
     }
 }
 
@@ -653,5 +833,94 @@ fn poll_ready_sync<F: Future>(fut: F) -> F::Output {
     match fut.as_mut().poll(&mut cx) {
         Poll::Ready(out) => out,
         Poll::Pending => panic!("self_key_resolver unexpectedly yielded Poll::Pending"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use serde_json::json;
+
+    fn ed25519_multibase(sk: &SigningKey) -> String {
+        let mut raw = Vec::with_capacity(34);
+        raw.extend_from_slice(&[0xed, 0x01]);
+        raw.extend_from_slice(sk.verifying_key().as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, raw)
+    }
+
+    #[test]
+    fn extract_ed25519_keys_restricts_to_atproto_and_authentication() {
+        let did = "did:web:alice.example";
+        let atproto_sk = SigningKey::from_bytes(&[0x01; 32]);
+        let auth_ref_sk = SigningKey::from_bytes(&[0x02; 32]);
+        let auth_embed_sk = SigningKey::from_bytes(&[0x03; 32]);
+        let unauth_sk = SigningKey::from_bytes(&[0x04; 32]);
+
+        let doc = json!({
+            "id": did,
+            "verificationMethod": [
+                {
+                    "id": format!("{did}#atproto"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": ed25519_multibase(&atproto_sk),
+                },
+                {
+                    "id": format!("{did}#auth-ref"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": ed25519_multibase(&auth_ref_sk),
+                },
+                {
+                    "id": format!("{did}#assertion-only"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": ed25519_multibase(&unauth_sk),
+                }
+            ],
+            "authentication": [
+                format!("{did}#auth-ref"),
+                {
+                    "id": "#auth-embed",
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": ed25519_multibase(&auth_embed_sk),
+                }
+            ]
+        });
+
+        let mut keys = Vec::new();
+        extract_ed25519_keys_from_did_doc(did, &serde_json::to_vec(&doc).unwrap(), &mut keys);
+
+        let kids: Vec<&str> = keys.iter().filter_map(|k| k.kid.as_deref()).collect();
+        assert_eq!(kids.len(), 3);
+        assert!(kids.contains(&"#atproto"));
+        assert!(kids.contains(&"#auth-ref"));
+        assert!(kids.contains(&"#auth-embed"));
+        assert!(!kids.contains(&"#assertion-only"));
+    }
+
+    #[test]
+    fn kid_matches_fragment_and_full_did_url_and_rejects_mismatch() {
+        let did = "did:web:alice.example";
+        assert!(kid_matches(did, "#atproto", Some("#atproto")));
+        assert!(kid_matches(
+            did,
+            "did:web:alice.example#atproto",
+            Some("#atproto")
+        ));
+        assert!(kid_matches(
+            did,
+            "#auth-1",
+            Some("did:web:alice.example#auth-1")
+        ));
+        assert!(!kid_matches(did, "#other", Some("#atproto")));
+        assert!(!kid_matches(
+            did,
+            "did:web:bob.example#atproto",
+            Some("#atproto")
+        ));
+        assert!(!kid_matches(did, "#atproto", None));
     }
 }
