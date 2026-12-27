@@ -408,13 +408,13 @@ async fn spacesd_rejects_jti_replay_and_wrong_audience_or_space() {
     let space_b = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-2");
     let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x55u8; 32], CONV_ID, 1);
 
-    let reg_jwt = mint_owner_es256_bearer(
-        &alice_sk,
-        ALICE,
-        server.service_did(),
-        "com.atproto.space.registerCapability",
-    );
     for space in [&space_a, &space_b] {
+        let reg_jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            server.service_did(),
+            "com.atproto.space.registerCapability",
+        );
         let resp = client
             .post(format!(
                 "{}/xrpc/com.atproto.space.registerCapability",
@@ -879,12 +879,18 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
         .unwrap();
     assert_eq!(r5.status(), 200);
 
+    let alice_put_2 = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.putRecord",
+    );
     let r6 = client
         .post(format!(
             "{}/xrpc/com.atproto.space.putRecord",
             server.base_url()
         ))
-        .bearer_auth(&alice_put)
+        .bearer_auth(&alice_put_2)
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
@@ -899,12 +905,18 @@ async fn spacesd_rejects_non_owner_writes_capability_mutations_oversize_and_non_
     assert_eq!(r6.status(), 400);
 
     let oversize = "x".repeat(1_048_600);
+    let alice_put_3 = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.putRecord",
+    );
     let r7 = client
         .post(format!(
             "{}/xrpc/com.atproto.space.putRecord",
             server.base_url()
         ))
-        .bearer_auth(&alice_put)
+        .bearer_auth(&alice_put_3)
         .json(&json!({
             "space": space_uri,
             "repo": ALICE,
@@ -1166,6 +1178,809 @@ async fn spacesd_persists_records_and_capabilities_across_restart_and_resolves_d
 
     server2.shutdown().await;
     id_handle.abort();
+}
+
+fn mint_custom_es256_jwt(sk: &SpaceSigningKey, header: Value, claims: Value) -> String {
+    let hdr = BASE64URL.encode(serde_json::to_vec(&header).unwrap());
+    let payload = BASE64URL.encode(serde_json::to_vec(&claims).unwrap());
+    let signing_input = format!("{hdr}.{payload}");
+    let p256_sig = match sk {
+        SpaceSigningKey::P256 { signing_key, .. } => {
+            use p256::ecdsa::signature::Signer as _;
+            let sig: p256::ecdsa::Signature = signing_key.sign(signing_input.as_bytes());
+            sig.normalize_s().to_bytes().to_vec()
+        }
+        _ => unreachable!(),
+    };
+    format!("{signing_input}.{}", BASE64URL.encode(p256_sig))
+}
+
+fn mint_custom_ed25519_jwt(sk: &SigningKey, header: Value, claims: Value) -> String {
+    let hdr = BASE64URL.encode(serde_json::to_vec(&header).unwrap());
+    let payload = BASE64URL.encode(serde_json::to_vec(&claims).unwrap());
+    let signing_input = format!("{hdr}.{payload}");
+    let sig = sk.sign(signing_input.as_bytes()).to_bytes();
+    format!("{signing_input}.{}", BASE64URL.encode(sig))
+}
+
+#[tokio::test]
+async fn spacesd_enforces_strict_owner_jwt_claims_and_jti_replay_across_mutating_endpoints() {
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    let alice_sk = SpaceSigningKey::random_p256();
+    server
+        .state()
+        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+
+    let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
+    let (_, cap_pk) = derive_space_read_capability_keypair(&[0x44u8; 32], CONV_ID, 1);
+    let now = now_secs();
+    let std_hdr = json!({ "alg": "ES256", "typ": "at+jwt", "kid": "#atproto" });
+
+    // Missing lxm -> 401 InvalidToken
+    let no_lxm = mint_custom_es256_jwt(
+        &alice_sk,
+        std_hdr.clone(),
+        json!({
+            "iss": ALICE,
+            "aud": server.service_did(),
+            "iat": now,
+            "exp": now + 60,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&no_lxm)
+        .json(&json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"], "InvalidToken");
+
+    // Wrong lxm -> 401 InvalidToken
+    let wrong_lxm = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.putRecord",
+    );
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&wrong_lxm)
+        .json(&json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"], "InvalidToken");
+
+    // Missing jti -> 401 InvalidToken
+    let no_jti = mint_custom_es256_jwt(
+        &alice_sk,
+        std_hdr.clone(),
+        json!({
+            "iss": ALICE,
+            "aud": server.service_did(),
+            "lxm": "com.atproto.space.registerCapability",
+            "iat": now,
+            "exp": now + 60,
+        }),
+    );
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&no_jti)
+        .json(&json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"], "InvalidToken");
+
+    // Lifetime > 60s -> 401 InvalidToken
+    let too_long = mint_custom_es256_jwt(
+        &alice_sk,
+        std_hdr.clone(),
+        json!({
+            "iss": ALICE,
+            "aud": server.service_did(),
+            "lxm": "com.atproto.space.registerCapability",
+            "iat": now,
+            "exp": now + 61,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&too_long)
+        .json(&json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"], "InvalidToken");
+
+    // iat beyond allowed clock skew -> 401 InvalidToken
+    let future_iat = mint_custom_es256_jwt(
+        &alice_sk,
+        std_hdr.clone(),
+        json!({
+            "iss": ALICE,
+            "aud": server.service_did(),
+            "lxm": "com.atproto.space.registerCapability",
+            "iat": now + 45,
+            "exp": now + 90,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&future_iat)
+        .json(&json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"], "InvalidToken");
+
+    // Replay protection across registerCapability, putRecord, deleteRecord, revokeCapability, authorizeSpaceSync
+    let reg_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    let reg_body = json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) });
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&reg_jwt)
+            .json(&reg_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&reg_jwt)
+            .json(&reg_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    let put_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.putRecord",
+    );
+    let put_body = json!({
+        "space": space_uri,
+        "repo": ALICE,
+        "collection": "blue.catbird.partridge.batch",
+        "rkey": "3l2aaaaaaaaaa",
+        "record": { "cipher": "v1" },
+    });
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.putRecord",
+                server.base_url()
+            ))
+            .bearer_auth(&put_jwt)
+            .json(&put_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.putRecord",
+                server.base_url()
+            ))
+            .bearer_auth(&put_jwt)
+            .json(&put_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    let del_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.deleteRecord",
+    );
+    let del_body = json!({
+        "space": space_uri,
+        "repo": ALICE,
+        "collection": "blue.catbird.partridge.batch",
+        "rkey": "3l2aaaaaaaaaa",
+    });
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.deleteRecord",
+                server.base_url()
+            ))
+            .bearer_auth(&del_jwt)
+            .json(&del_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.deleteRecord",
+                server.base_url()
+            ))
+            .bearer_auth(&del_jwt)
+            .json(&del_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    let rev_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.revokeCapability",
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.revokeCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&rev_jwt)
+            .json(&reg_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.revokeCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&rev_jwt)
+            .json(&reg_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    let alice_eph = P256SecretKey::generate();
+    let alice_kid = encode_p256_did_key(&alice_eph.public_key());
+    let sync_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.authorizeSpaceSync",
+    );
+    let sync_body = json!({
+        "space": space_uri,
+        "credentialKey": alice_kid,
+    });
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+                server.base_url()
+            ))
+            .bearer_auth(&sync_jwt)
+            .json(&sync_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+                server.base_url()
+            ))
+            .bearer_auth(&sync_jwt)
+            .json(&sync_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn spacesd_enforces_did_document_auth_key_filtering_and_kid_matching() {
+    let auth_ref_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let auth_embed_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let unauth_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+
+    let encode_ed_mb = |sk: &SigningKey| -> String {
+        let mut raw = Vec::with_capacity(34);
+        raw.extend_from_slice(&[0xed, 0x01]);
+        raw.extend_from_slice(sk.verifying_key().as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, raw)
+    };
+
+    let id_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id_addr = id_listener.local_addr().unwrap();
+    let alice_did = format!("did:web:127.0.0.1%3A{}", id_addr.port());
+    let alice_did_doc = json!({
+        "id": alice_did,
+        "verificationMethod": [
+            {
+                "id": format!("{alice_did}#auth-ed"),
+                "type": "Multikey",
+                "controller": alice_did,
+                "publicKeyMultibase": encode_ed_mb(&auth_ref_sk),
+            },
+            {
+                "id": format!("{alice_did}#other-ed"),
+                "type": "Multikey",
+                "controller": alice_did,
+                "publicKeyMultibase": encode_ed_mb(&unauth_sk),
+            }
+        ],
+        "authentication": [
+            format!("{alice_did}#auth-ed"),
+            {
+                "id": format!("{alice_did}#embed-auth"),
+                "type": "Multikey",
+                "controller": alice_did,
+                "publicKeyMultibase": encode_ed_mb(&auth_embed_sk),
+            }
+        ],
+        "service": [],
+    });
+    let id_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let doc = alice_did_doc.clone();
+            async move { axum::Json(doc) }
+        }),
+    );
+    let id_handle = tokio::spawn(async move {
+        let _ = axum::serve(id_listener, id_app).await;
+    });
+
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let space_uri = format!("at:space/{alice_did}/blue.catbird.partridge.conversation/{CONV_ID}-1");
+    let (_, cap_pk) = derive_space_read_capability_keypair(&[0xab; 32], CONV_ID, 1);
+    let cap_body = json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) });
+    let now = now_secs();
+
+    // Key outside #atproto and authentication is rejected (even without kid)
+    let unauth_jwt = mint_custom_ed25519_jwt(
+        &unauth_sk,
+        json!({ "alg": "EdDSA", "typ": "at+jwt" }),
+        json!({
+            "iss": alice_did,
+            "aud": server.service_did(),
+            "lxm": "com.atproto.space.registerCapability",
+            "iat": now,
+            "exp": now + 60,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&unauth_jwt)
+            .json(&cap_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Authorized key with mismatched kid is rejected
+    let wrong_kid_jwt = mint_custom_ed25519_jwt(
+        &auth_ref_sk,
+        json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": "#embed-auth" }),
+        json!({
+            "iss": alice_did,
+            "aud": server.service_did(),
+            "lxm": "com.atproto.space.registerCapability",
+            "iat": now,
+            "exp": now + 60,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&wrong_kid_jwt)
+            .json(&cap_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Authorized key with matching fragment kid succeeds
+    let matching_kid_jwt = mint_custom_ed25519_jwt(
+        &auth_ref_sk,
+        json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": "#auth-ed" }),
+        json!({
+            "iss": alice_did,
+            "aud": server.service_did(),
+            "lxm": "com.atproto.space.registerCapability",
+            "iat": now,
+            "exp": now + 60,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&matching_kid_jwt)
+            .json(&cap_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Embedded authentication key with full DID#fragment kid succeeds
+    let embed_kid_jwt = mint_custom_ed25519_jwt(
+        &auth_embed_sk,
+        json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": format!("{alice_did}#embed-auth") }),
+        json!({
+            "iss": alice_did,
+            "aud": server.service_did(),
+            "lxm": "com.atproto.space.putRecord",
+            "iat": now,
+            "exp": now + 60,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.putRecord",
+                server.base_url()
+            ))
+            .bearer_auth(&embed_kid_jwt)
+            .json(&json!({
+                "space": space_uri,
+                "repo": alice_did,
+                "collection": "blue.catbird.partridge.batch",
+                "rkey": "3l2aaaaaaaaaa",
+                "record": { "ok": true },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    server.shutdown().await;
+    id_handle.abort();
+}
+
+#[tokio::test]
+async fn spacesd_persists_credential_revocation_and_fails_closed_across_restart_with_keys() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_path_buf();
+    let service_did = "did:web:persistent-keys.example";
+    let signing_key = SpaceSigningKey::random_p256();
+    let kem_key = P256SecretKey::generate();
+    let alice_sk = SpaceSigningKey::random_p256();
+    let space_uri = format!("at:space/{ALICE}/blue.catbird.partridge.conversation/{CONV_ID}-1");
+    let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0xcd; 32], CONV_ID, 1);
+    let client = reqwest::Client::new();
+
+    let bob_eph = P256SecretKey::generate();
+    let bob_kid = encode_p256_did_key(&bob_eph.public_key());
+    let alice_eph = P256SecretKey::generate();
+    let alice_kid = encode_p256_did_key(&alice_eph.public_key());
+
+    // Start first daemon instance with persistent keys
+    let (bob_cred_jwt, alice_cred_jwt) = {
+        let state1 = Arc::new(
+            SpacesdState::with_keys(service_did, signing_key.clone(), kem_key.clone(), &db_path)
+                .unwrap(),
+        );
+        state1.register_owner_space_key(ALICE, alice_sk.verifying_key());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state1))
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let reg_jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            service_did,
+            "com.atproto.space.registerCapability",
+        );
+        assert_eq!(
+            client
+                .post(format!(
+                    "{base_url}/xrpc/com.atproto.space.registerCapability"
+                ))
+                .bearer_auth(&reg_jwt)
+                .json(&json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let put_jwt =
+            mint_owner_es256_bearer(&alice_sk, ALICE, service_did, "com.atproto.space.putRecord");
+        assert_eq!(
+            client
+                .post(format!("{base_url}/xrpc/com.atproto.space.putRecord"))
+                .bearer_auth(&put_jwt)
+                .json(&json!({
+                    "space": space_uri,
+                    "repo": ALICE,
+                    "collection": "blue.catbird.partridge.batch",
+                    "rkey": "3l2aaaaaaaaaa",
+                    "record": { "secret": "payload" },
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // Mint capability-backed credential for Bob
+        let now = now_secs();
+        let cap_proof = mint_space_read_cap_jwt(
+            &cap_sk,
+            &SpaceReadCapClaims {
+                iss: BOB.to_string(),
+                aud: service_did.to_string(),
+                sub: space_uri.clone(),
+                jti: "cap-before-restart-1".to_string(),
+                iat: now,
+                exp: now + 60,
+            },
+        )
+        .unwrap();
+        let bob_auth = client
+            .post(format!(
+                "{base_url}/xrpc/com.atproto.space.authorizeSpaceSync"
+            ))
+            .json(&json!({
+                "space": space_uri,
+                "credentialKey": bob_kid,
+                "capabilityProof": cap_proof,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_auth.status(), 200);
+        let bob_cred = bob_auth.json::<Value>().await.unwrap()["credential"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Mint owner-issued credential for Alice
+        let alice_sync_jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            service_did,
+            "com.atproto.space.authorizeSpaceSync",
+        );
+        let alice_auth = client
+            .post(format!(
+                "{base_url}/xrpc/com.atproto.space.authorizeSpaceSync"
+            ))
+            .bearer_auth(&alice_sync_jwt)
+            .json(&json!({
+                "space": space_uri,
+                "credentialKey": alice_kid,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_auth.status(), 200);
+        let alice_cred = alice_auth.json::<Value>().await.unwrap()["credential"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Revoke Bob's capability before restart
+        let rev_jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            service_did,
+            "com.atproto.space.revokeCapability",
+        );
+        assert_eq!(
+            client
+                .post(format!(
+                    "{base_url}/xrpc/com.atproto.space.revokeCapability"
+                ))
+                .bearer_auth(&rev_jwt)
+                .json(&json!({ "space": space_uri, "capPubkeyHex": hex::encode(cap_pk) }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let _ = tx.send(());
+        let _ = handle.await;
+        (bob_cred, alice_cred)
+    };
+
+    // Restart daemon with the SAME persistent signing key and SQLite file
+    let state2 = Arc::new(
+        SpacesdState::with_keys(service_did, signing_key.clone(), kem_key, &db_path).unwrap(),
+    );
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let base_url2 = format!("http://{addr2}");
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+    let handle2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, router(state2))
+            .with_graceful_shutdown(async move {
+                let _ = rx2.await;
+            })
+            .await;
+    });
+
+    // Bob's previously issued capability-backed credential fails with 401 CredentialRevoked
+    let bob_pop = sign_credential_request_minimal(&bob_eph, &bob_cred_jwt, service_did)
+        .unwrap()
+        .to_header_map()
+        .unwrap();
+    let bob_read = client
+        .get(format!("{base_url2}/xrpc/com.atproto.space.getRecord"))
+        .query(&[
+            ("space", space_uri.as_str()),
+            ("repo", ALICE),
+            ("collection", "blue.catbird.partridge.batch"),
+            ("rkey", "3l2aaaaaaaaaa"),
+        ])
+        .headers(to_reqwest_headers(&bob_pop))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_read.status(), 401);
+    assert_eq!(
+        bob_read.json::<Value>().await.unwrap()["error"],
+        "CredentialRevoked"
+    );
+
+    // Alice's owner-issued credential (stored with NULL cap_pubkey_hex) still works after restart
+    let alice_pop = sign_credential_request_minimal(&alice_eph, &alice_cred_jwt, service_did)
+        .unwrap()
+        .to_header_map()
+        .unwrap();
+    let alice_read = client
+        .get(format!("{base_url2}/xrpc/com.atproto.space.getRecord"))
+        .query(&[
+            ("space", space_uri.as_str()),
+            ("repo", ALICE),
+            ("collection", "blue.catbird.partridge.batch"),
+            ("rkey", "3l2aaaaaaaaaa"),
+        ])
+        .headers(to_reqwest_headers(&alice_pop))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_read.status(), 200);
+
+    // Unknown cred_jti minted out-of-band with the same signing key fails closed with 401 CredentialRevoked
+    let now_u64 = now_secs() as u64;
+    let unknown_cred = atproto_spaces::tokens::mint_delegated_space_credential(
+        &signing_key,
+        &SpaceTokenClaims {
+            iss: service_did.to_string(),
+            sub: space_uri.clone(),
+            aud: None,
+            iat: now_u64,
+            exp: now_u64 + 600,
+            jti: "unknown-unbound-jti".to_string(),
+            cnf_kid: Some(bob_kid.clone()),
+        },
+        service_did,
+    )
+    .unwrap();
+    let unknown_pop = sign_credential_request_minimal(&bob_eph, &unknown_cred, service_did)
+        .unwrap()
+        .to_header_map()
+        .unwrap();
+    let unknown_read = client
+        .get(format!("{base_url2}/xrpc/com.atproto.space.getRecord"))
+        .query(&[
+            ("space", space_uri.as_str()),
+            ("repo", ALICE),
+            ("collection", "blue.catbird.partridge.batch"),
+            ("rkey", "3l2aaaaaaaaaa"),
+        ])
+        .headers(to_reqwest_headers(&unknown_pop))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_read.status(), 401);
+    assert_eq!(
+        unknown_read.json::<Value>().await.unwrap()["error"],
+        "CredentialRevoked"
+    );
+
+    let _ = tx2.send(());
+    let _ = handle2.await;
 }
 
 #[tokio::test]

@@ -175,7 +175,16 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
          CREATE INDEX IF NOT EXISTS idx_space_capabilities_owner
              ON space_capabilities (space_uri, owner_did);
          CREATE INDEX IF NOT EXISTS idx_space_used_jtis_exp
-             ON space_used_jtis (expires_at);",
+             ON space_used_jtis (expires_at);
+
+         CREATE TABLE IF NOT EXISTS space_credential_bindings (
+             cred_jti TEXT PRIMARY KEY,
+             space_uri TEXT NOT NULL,
+             cap_pubkey_hex TEXT,
+             expires_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_space_credential_bindings_exp
+             ON space_credential_bindings (expires_at);",
     )?;
 
     backfill_cids_and_commitments(&tx)?;
