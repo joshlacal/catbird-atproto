@@ -67,7 +67,7 @@ jobs:
         # joshlacal/jacquard fork; the redirect stays for any older lockfile.
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
       - name: Install compiler
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -76,6 +76,12 @@ jobs:
             catbird-atproto/target
             catbird-mls/target
           key: ${{ runner.os }}-mls-contracts-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('catbird-atproto/Cargo.lock', 'catbird-mls/Cargo.lock') }}
+      - name: Check Rust formatting
+        working-directory: catbird-atproto
+        run: cargo fmt --all --check
+      - name: Run Clippy across all workspace targets
+        working-directory: catbird-atproto
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Verify chat recovery, Circle and Space contracts
         working-directory: catbird-atproto
         run: cargo test --locked --features streaming,namespace-atproto-space --test blue_catbird_chat_surface --test blue_catbird_circle_surface --test com_atproto_space_surface

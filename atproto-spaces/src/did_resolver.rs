@@ -371,7 +371,10 @@ fn jwk_point(jwk: &serde_json::Value, curve: &str) -> Result<[u8; 65]> {
     }
     let mut point = [0u8; 65];
     point[0] = 0x04;
-    for (name, coord) in ["x", "y"].into_iter().zip(point[1..].chunks_exact_mut(32)) {
+    for (name, coord) in ["x", "y"]
+        .into_iter()
+        .zip(point[1..].as_chunks_mut::<32>().0.iter_mut())
+    {
         let encoded = jwk[name].as_str().unwrap_or_default();
         if BASE64URL.decode_slice(encoded, coord) != Ok(32) {
             return Err(SpacesError::DidResolution(format!(
