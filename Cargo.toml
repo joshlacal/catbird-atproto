@@ -1,5 +1,39 @@
 [workspace]
 members = [".", "atproto-spaces", "atproto-spacesd"]
+resolver = "2"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.23"
+blake3 = "1"
+bytes = { version = "1", features = ["serde"] }
+ciborium = "0.2"
+cid = "0.11"
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+hex = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+http = "1"
+ipld-core = "0.4"
+k256 = { version = "0.14", features = ["ecdsa"] }
+multibase = "0.9"
+multihash = "0.19.3"
+p256 = { version = "0.14", features = ["ecdsa"] }
+petrel-api = { path = "../Petrel/rust/petrel-api", default-features = false, features = ["com_atproto"] }
+petrel-core = { path = "../Petrel/rust/petrel-core" }
+reqwest = { version = "0.13", features = ["json", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_ipld_dagcbor = "0.6"
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+web-time = "1"
+zeroize = { version = "1", default-features = false }
 
 [package]
 name = "catbird-atproto"
@@ -15,17 +49,17 @@ namespace-site-standard = []
 streaming = ["jacquard-common/websocket", "dep:serde_ipld_dagcbor"]
 
 [dependencies]
-bytes = { version = "1", features = ["serde"] }
+bytes = { workspace = true }
 jacquard-common = { git = "https://github.com/joshlacal/jacquard", rev = "7a695dd560c0da2df578f6088e3db1e6026e3825" }
 jacquard-derive = { git = "https://github.com/joshlacal/jacquard", rev = "7a695dd560c0da2df578f6088e3db1e6026e3825" }
 jacquard-lexicon = { git = "https://github.com/joshlacal/jacquard", rev = "7a695dd560c0da2df578f6088e3db1e6026e3825" }
 miette = "7"
 rustversion = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_ipld_dagcbor = { version = "0.6", optional = true }
-thiserror = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_ipld_dagcbor = { workspace = true, optional = true }
+thiserror = { workspace = true }
 unicode-segmentation = "1"
 
 [dev-dependencies]
-serde_ipld_dagcbor = "0.6"
+serde_ipld_dagcbor = { workspace = true }

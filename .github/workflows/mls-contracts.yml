@@ -67,7 +67,9 @@ jobs:
         # joshlacal/jacquard fork; the redirect stays for any older lockfile.
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
       - name: Install compiler
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" wasm32-unknown-unknown
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -83,6 +85,7 @@ jobs:
         working-directory: catbird-atproto
         run: |
           cargo test --locked -p atproto-spaces
+          cargo check --locked --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
           tree=$(cargo tree --locked -p atproto-spaces -e normal,build)
           if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
             exit 1
