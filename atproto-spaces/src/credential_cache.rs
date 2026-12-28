@@ -20,8 +20,10 @@ use petrel_api::generated::com::atproto::space::authorize_space_sync::{
 use petrel_core::SpaceRef;
 use petrel_core::Uri;
 use std::collections::BTreeMap;
+use std::future::poll_fn;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Poll, Waker};
 
 pub const CREDENTIAL_CACHE_MAX_TTL_SECS: u64 = 600;
 pub const CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECS: u64 = 30;
@@ -61,6 +63,28 @@ struct CachedCredential {
     ephemeral_key: P256SecretKey,
     expires_at_sec: u64,
     space_rev: Option<String>,
+    /// Minimal RFC 9421 signed headers cached per `audience_did` for this `(space_uri, jwt)`.
+    signed_headers: BTreeMap<String, SpaceRequestHeaders>,
+}
+
+struct MintGuard<'a> {
+    in_flight: &'a Mutex<BTreeMap<String, Vec<Waker>>>,
+    key: String,
+}
+
+impl Drop for MintGuard<'_> {
+    fn drop(&mut self) {
+        let waiters = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        if let Some(waiters) = waiters {
+            for waker in waiters {
+                waker.wake();
+            }
+        }
+    }
 }
 
 pub struct CredentialCache<T, R, M> {
@@ -70,6 +94,9 @@ pub struct CredentialCache<T, R, M> {
     client_attestation: Option<String>,
     notify: Option<NotifyRegistration>,
     entries: RwLock<BTreeMap<String, CachedCredential>>,
+    in_flight_mints: Mutex<BTreeMap<String, Vec<Waker>>>,
+    #[cfg(test)]
+    sign_count: std::sync::atomic::AtomicUsize,
 }
 
 impl<T, R, M> CredentialCache<T, R, M>
@@ -86,6 +113,9 @@ where
             client_attestation: None,
             notify: None,
             entries: RwLock::new(BTreeMap::new()),
+            in_flight_mints: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            sign_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -103,10 +133,32 @@ where
     }
 
     pub fn evict(&self, space_uri: &str) {
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(space_uri);
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(space_uri);
+        if let Ok(parsed) = SpaceUri::parse(space_uri) {
+            if parsed.as_str() != space_uri {
+                guard.remove(parsed.as_str());
+            }
+        }
+    }
+
+    /// Evict the cached credential (and its cached signed headers) for `space_uri` only if it
+    /// still matches `authorization`. This prevents concurrent retries from evicting a fresh
+    /// credential already minted by another in-flight request.
+    pub(crate) fn evict_if_authorization(&self, space_uri: &str, authorization: &str) {
+        let revoked_jwt = authorization
+            .strip_prefix("Atproto-Space-Credential ")
+            .unwrap_or(authorization);
+        let key = SpaceUri::parse(space_uri)
+            .map(|s| s.raw)
+            .unwrap_or_else(|_| space_uri.to_string());
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let should_remove = guard
+            .get(&key)
+            .is_some_and(|entry| entry.jwt == revoked_jwt);
+        if should_remove {
+            guard.remove(&key);
+        }
     }
 
     /// Last `spaceRev` observed during `authorizeSpaceSync` for `space_uri`, if cached.
@@ -118,29 +170,114 @@ where
             .and_then(|c| c.space_rev.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn sign_count(&self) -> usize {
+        self.sign_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Obtain signed RFC 9421 request headers for `space_uri` bound to `audience_did`,
     /// minting and Gate-7-verifying a fresh Space credential via `authorizeSpaceSync` if missing or expiring.
+    ///
+    /// Minimal RFC 9421 headers are cached per `(space_uri, audience_did, credential_jwt)` and
+    /// automatically invalidated when the credential is evicted or refreshed.
     pub async fn signed_headers_for_request(
         &self,
         space_uri: &str,
         audience_did: &str,
         now_sec: u64,
     ) -> Result<SpaceRequestHeaders> {
-        let cred = self.get_or_mint(space_uri, now_sec).await?;
-        sign_credential_request_minimal(&cred.ephemeral_key, &cred.jwt, audience_did)
-    }
-
-    async fn get_or_mint(&self, space_uri: &str, now_sec: u64) -> Result<CachedCredential> {
         let space = SpaceUri::parse(space_uri)?;
         let canonical_space = space.as_str();
         {
             let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(canonical_space) {
                 if now_sec < entry.expires_at_sec {
-                    return Ok(entry.clone());
+                    if let Some(headers) = entry.signed_headers.get(audience_did) {
+                        return Ok(headers.clone());
+                    }
                 }
             }
         }
+
+        let cred = self.get_or_mint(space_uri, now_sec).await?;
+        if let Some(headers) = cred.signed_headers.get(audience_did) {
+            return Ok(headers.clone());
+        }
+
+        #[cfg(test)]
+        self.sign_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let headers =
+            sign_credential_request_minimal(&cred.ephemeral_key, &cred.jwt, audience_did)?;
+        {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(canonical_space) {
+                if entry.jwt == cred.jwt {
+                    entry
+                        .signed_headers
+                        .insert(audience_did.to_string(), headers.clone());
+                }
+            }
+        }
+        Ok(headers)
+    }
+
+    async fn get_or_mint(&self, space_uri: &str, now_sec: u64) -> Result<CachedCredential> {
+        let space = SpaceUri::parse(space_uri)?;
+        let canonical_space = space.as_str();
+        let _mint_guard = loop {
+            {
+                let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get(canonical_space) {
+                    if now_sec < entry.expires_at_sec {
+                        return Ok(entry.clone());
+                    }
+                }
+            }
+
+            let is_leader = {
+                let mut in_flight = self
+                    .in_flight_mints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if in_flight.contains_key(canonical_space) {
+                    false
+                } else {
+                    in_flight.insert(canonical_space.to_string(), Vec::new());
+                    true
+                }
+            };
+
+            if is_leader {
+                let guard = MintGuard {
+                    in_flight: &self.in_flight_mints,
+                    key: canonical_space.to_string(),
+                };
+                // Re-check cache after becoming leader to close any race with a finishing mint.
+                let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = entries.get(canonical_space) {
+                    if now_sec < entry.expires_at_sec {
+                        return Ok(entry.clone());
+                    }
+                }
+                drop(entries);
+                break guard;
+            }
+
+            poll_fn(|cx| {
+                let mut in_flight = self
+                    .in_flight_mints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(waiters) = in_flight.get_mut(canonical_space) {
+                    waiters.push(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        };
 
         let authority_doc = self
             .did_resolver
@@ -233,6 +370,7 @@ where
             ephemeral_key,
             expires_at_sec: capped_exp,
             space_rev,
+            signed_headers: BTreeMap::new(),
         };
         self.entries
             .write()
@@ -380,5 +518,184 @@ mod tests {
             parse_xrpc_error(403, b""),
             SpacesError::Forbidden("HTTP 403".into())
         );
+    }
+
+    #[test]
+    fn signed_headers_cache_reuses_minimal_headers_and_invalidates_on_evict() {
+        use crate::did_resolver::{DidDocument, StaticDidResolver};
+        use crate::host::{InMemorySpaceHostBackend, SpaceHost, SpaceRecordPolicy};
+        use crate::sync_engine::{HttpResponse, SpaceTransport};
+        use crate::tokens::{mint_space_token, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind};
+        use petrel_api::generated::com::atproto::space::authorize_space_sync::Input as AuthorizeSpaceSync;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut fut = Box::pin(fut);
+            loop {
+                if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    return out;
+                }
+            }
+        }
+
+        struct TestMinter {
+            user_did: String,
+            user_key: SpaceSigningKey,
+            now_sec: u64,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl super::DelegationMinter for TestMinter {
+            async fn mint_delegation_token(
+                &self,
+                space_uri: &str,
+                authority_did: &str,
+            ) -> crate::Result<String> {
+                let claims = SpaceTokenClaims {
+                    iss: self.user_did.clone(),
+                    sub: space_uri.to_string(),
+                    aud: Some(format!("{authority_did}#atproto_pds")),
+                    iat: self.now_sec,
+                    exp: self.now_sec + 60,
+                    jti: uuid::Uuid::new_v4().to_string(),
+                    cnf_kid: None,
+                };
+                mint_space_token(SpaceTokenKind::Delegation, &self.user_key, &claims)
+            }
+        }
+
+        struct AuthTransport {
+            host: Arc<SpaceHost<InMemorySpaceHostBackend, Arc<StaticDidResolver>>>,
+            now_sec: u64,
+            authorize_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl SpaceTransport for AuthTransport {
+            async fn send_http(
+                &self,
+                method: http::Method,
+                url: &str,
+                _headers: &http::HeaderMap,
+                body: Option<&[u8]>,
+            ) -> crate::Result<HttpResponse> {
+                assert_eq!(method, http::Method::POST);
+                assert!(url.ends_with("/xrpc/com.atproto.space.authorizeSpaceSync"));
+                self.authorize_calls.fetch_add(1, Ordering::SeqCst);
+                let req: AuthorizeSpaceSync =
+                    serde_json::from_slice(body.unwrap_or_default()).unwrap();
+                let out = self
+                    .host
+                    .handle_authorize_space_sync(req, self.now_sec)
+                    .await
+                    .unwrap();
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: serde_json::to_vec(&out).unwrap(),
+                })
+            }
+        }
+
+        block_on(async {
+            let now_sec = 1_762_000_000u64;
+            let authority_did = "did:web:mls.catbird.blue";
+            let user_did = "did:plc:user000000000000000000000";
+            let writer_a = "did:plc:writera000000000000000000";
+            let writer_b = "did:plc:writerb000000000000000000";
+            let space_uri =
+                "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a99";
+
+            let authority_sk = SpaceSigningKey::random_p256();
+            let user_sk = SpaceSigningKey::random_p256();
+
+            let resolver = Arc::new(StaticDidResolver::new());
+            resolver.insert(DidDocument::with_keys(
+                authority_did,
+                authority_sk.verifying_key(),
+                None,
+                "https://mls.catbird.blue",
+            ));
+            resolver.insert(DidDocument::with_keys(
+                user_did,
+                user_sk.verifying_key(),
+                None,
+                "https://pds-user.example",
+            ));
+
+            let backend = InMemorySpaceHostBackend::new();
+            backend.create_space(
+                space_uri,
+                authority_did,
+                SpaceRecordPolicy::Members(vec![user_did.to_string()]),
+            );
+            let host = Arc::new(SpaceHost::new(
+                authority_did.to_string(),
+                authority_sk,
+                resolver.clone(),
+                backend,
+            ));
+
+            let authorize_calls = Arc::new(AtomicUsize::new(0));
+            let transport = AuthTransport {
+                host,
+                now_sec,
+                authorize_calls: authorize_calls.clone(),
+            };
+            let minter = TestMinter {
+                user_did: user_did.to_string(),
+                user_key: user_sk,
+                now_sec,
+            };
+            let cache = super::CredentialCache::new(transport, resolver, minter);
+
+            let h1 = cache
+                .signed_headers_for_request(space_uri, writer_a, now_sec)
+                .await
+                .unwrap();
+            let h2 = cache
+                .signed_headers_for_request(space_uri, writer_a, now_sec)
+                .await
+                .unwrap();
+            assert_eq!(h1, h2);
+            assert_eq!(authorize_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                cache.sign_count(),
+                1,
+                "same (space_uri, audience_did, credential_jwt) must reuse cached signature"
+            );
+
+            let h_b1 = cache
+                .signed_headers_for_request(space_uri, writer_b, now_sec)
+                .await
+                .unwrap();
+            let h_b2 = cache
+                .signed_headers_for_request(space_uri, writer_b, now_sec)
+                .await
+                .unwrap();
+            assert_eq!(h_b1, h_b2);
+            assert_eq!(h_b1.atproto_space_audience, writer_b);
+            assert_ne!(h_b1.signature, h1.signature);
+            assert_eq!(authorize_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                cache.sign_count(),
+                2,
+                "new audience_did signs once and reuses thereafter"
+            );
+
+            // Evicting the space must invalidate cached headers and force a fresh mint + sign.
+            cache.evict(space_uri);
+            let h_after_evict = cache
+                .signed_headers_for_request(space_uri, writer_a, now_sec)
+                .await
+                .unwrap();
+            assert_eq!(authorize_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(cache.sign_count(), 3);
+            assert_ne!(h_after_evict.authorization, h1.authorization);
+            assert_ne!(h_after_evict.signature, h1.signature);
+        });
     }
 }
