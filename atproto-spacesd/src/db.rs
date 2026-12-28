@@ -263,6 +263,22 @@ pub(crate) fn cid_for_stored_json(record_json: &str) -> Result<cid::Cid, Spacesd
     Ok(compute_dagcbor_cid(&dagcbor))
 }
 
+/// Create a missing database file for this account alone. SQLite copies its mode to the WAL files.
+fn create_private_file(path: &Path) -> Result<(), SpacesdError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(SpacesdError::Internal(format!(
+            "create db file {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdError> {
     let mut conn = match target {
         SpacesdDb::Memory => Connection::open_in_memory()?,
@@ -275,6 +291,7 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
                     ))
                 })?;
             }
+            create_private_file(path)?;
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX;
