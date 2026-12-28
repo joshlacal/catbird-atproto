@@ -21,8 +21,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 pub use capability::{
-    derive_space_read_capability_keypair, mint_space_read_cap_jwt, verify_space_read_cap_jwt,
-    SpaceReadCapClaims, SPACE_READ_CAP_MAX_LIFETIME_SECS, SPACE_READ_CAP_SALT, SPACE_READ_CAP_TYP,
+    derive_space_read_capability_keypair, mint_space_read_cap_jwt, parse_space_read_cap_jwt,
+    verify_space_read_cap_jwt, ParsedSpaceReadCapJwt, SpaceReadCapClaims,
+    SPACE_READ_CAP_MAX_LIFETIME_SECS, SPACE_READ_CAP_SALT, SPACE_READ_CAP_TYP,
 };
 pub use db::SpacesdDb;
 pub use did_cache::{
@@ -41,12 +42,12 @@ use petrel_crypto::ATProtoJWTVerificationKey;
 use petrel_spaces::{
     InMemorySignatureReplayCache, SigningKeyPair, SpaceError, DEFAULT_REPLAY_MAX_ENTRIES,
 };
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -54,6 +55,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+pub const DEFAULT_DB_PRUNE_INTERVAL_SECS: i64 = 30;
 const DID_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DID_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -232,6 +234,8 @@ pub struct SpacesdState {
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
     pub(crate) remote_owner_keys: did_cache::RemoteOwnerKeyResolver,
+    pub(crate) last_jti_prune_secs: AtomicI64,
+    pub(crate) last_binding_prune_secs: AtomicI64,
     pub(crate) signature_replay_cache: InMemorySignatureReplayCache,
     pub(crate) http_client: reqwest::Client,
     pub(crate) allow_insecure_http_did_web: bool,
@@ -288,6 +292,8 @@ impl SpacesdState {
             endpoint_url: RwLock::new(default_endpoint),
             owner_keys: RwLock::new(HashMap::new()),
             remote_owner_keys,
+            last_jti_prune_secs: AtomicI64::new(i64::MIN),
+            last_binding_prune_secs: AtomicI64::new(i64::MIN),
             signature_replay_cache: InMemorySignatureReplayCache::new(DEFAULT_REPLAY_MAX_ENTRIES),
             http_client,
             allow_insecure_http_did_web: false,
@@ -362,6 +368,23 @@ impl SpacesdState {
             .cloned()
     }
 
+    pub(crate) fn should_prune_used_jtis(&self, now_secs: i64) -> bool {
+        try_claim_prune_slot(
+            &self.last_jti_prune_secs,
+            now_secs,
+            DEFAULT_DB_PRUNE_INTERVAL_SECS,
+        )
+    }
+
+    pub(crate) fn should_prune_credential_bindings(&self, now_secs: i64) -> bool {
+        try_claim_prune_slot(
+            &self.last_binding_prune_secs,
+            now_secs,
+            DEFAULT_DB_PRUNE_INTERVAL_SECS,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) async fn record_credential_binding(
         &self,
         cred_jti: &str,
@@ -372,20 +395,21 @@ impl SpacesdState {
     ) -> Result<(), SpacesdError> {
         let now_i64 = i64::try_from(now_secs).unwrap_or(i64::MAX);
         let exp_i64 = i64::try_from(exp).unwrap_or(i64::MAX);
+        let prune_expired = self.should_prune_credential_bindings(now_i64);
         let cred_jti = cred_jti.to_string();
         let space_uri = space_uri.to_string();
         let cap_pubkey_hex = cap_pubkey_hex.map(str::to_string);
         self.db
             .write(move |db| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "DELETE FROM space_credential_bindings WHERE expires_at <= ?1",
-                    params![now_i64],
-                )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO space_credential_bindings (cred_jti, space_uri, cap_pubkey_hex, expires_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![cred_jti, space_uri, cap_pubkey_hex, exp_i64],
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                record_credential_binding_in_tx(
+                    &tx,
+                    &cred_jti,
+                    &space_uri,
+                    cap_pubkey_hex.as_deref(),
+                    exp_i64,
+                    now_i64,
+                    prune_expired,
                 )?;
                 tx.commit()?;
                 Ok(())
@@ -444,6 +468,47 @@ impl SpacesdState {
             })
             .await
     }
+}
+
+fn try_claim_prune_slot(last_prune: &AtomicI64, now_secs: i64, interval_secs: i64) -> bool {
+    let mut current = last_prune.load(Ordering::Relaxed);
+    loop {
+        if now_secs.saturating_sub(current) < interval_secs {
+            return false;
+        }
+        match last_prune.compare_exchange_weak(
+            current,
+            now_secs,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+pub(crate) fn record_credential_binding_in_tx(
+    tx: &Connection,
+    cred_jti: &str,
+    space_uri: &str,
+    cap_pubkey_hex: Option<&str>,
+    exp_i64: i64,
+    now_i64: i64,
+    prune_expired: bool,
+) -> Result<(), SpacesdError> {
+    if prune_expired {
+        tx.execute(
+            "DELETE FROM space_credential_bindings WHERE expires_at <= ?1",
+            params![now_i64],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO space_credential_bindings (cred_jti, space_uri, cap_pubkey_hex, expires_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cred_jti, space_uri, cap_pubkey_hex, exp_i64],
+    )?;
+    Ok(())
 }
 
 fn derive_default_endpoint(service_did: &str) -> String {
@@ -951,5 +1016,59 @@ mod tests {
             .unwrap();
         assert_eq!(count_expired, 0);
         assert_eq!(count_active, 1);
+    }
+
+    #[tokio::test]
+    async fn interval_gated_pruning_skips_deletes_within_window_and_prunes_after() {
+        let state = SpacesdState::new("did:web:prune-gate.example", ":memory:").unwrap();
+        let space =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/c1";
+
+        // First call at t=100 claims the prune slot.
+        assert!(state.should_prune_used_jtis(100));
+        // Calls within 30s do not claim the slot.
+        assert!(!state.should_prune_used_jtis(100));
+        assert!(!state.should_prune_used_jtis(129));
+        // Call at t=130 (>= 30s) claims the slot again.
+        assert!(state.should_prune_used_jtis(130));
+        assert!(!state.should_prune_used_jtis(159));
+
+        // Verify binding pruning skips DELETE within the 30s window and prunes once elapsed.
+        state
+            .record_credential_binding("b1", space, None, 105, 100)
+            .await
+            .unwrap();
+        // t=110 is within 30s of t=100, so b1 (exp=105) is NOT deleted yet.
+        state
+            .record_credential_binding("b2", space, None, 500, 110)
+            .await
+            .unwrap();
+        {
+            let db = state.db.writer_lock();
+            let count_b1: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM space_credential_bindings WHERE cred_jti = 'b1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count_b1, 1, "b1 should not be pruned inside 30s window");
+        }
+        // t=131 is >= 30s after t=100, so b1 is now pruned.
+        state
+            .record_credential_binding("b3", space, None, 500, 131)
+            .await
+            .unwrap();
+        {
+            let db = state.db.writer_lock();
+            let count_b1: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM space_credential_bindings WHERE cred_jti = 'b1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count_b1, 0, "b1 must be pruned once 30s interval elapses");
+        }
     }
 }

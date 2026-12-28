@@ -51,12 +51,102 @@ pub struct SpaceReadCapClaims {
 struct CapJoseHeader {
     alg: String,
     typ: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
     #[serde(default, skip_serializing)]
     jwk: Option<serde_json::Value>,
     #[serde(default, skip_serializing)]
     crit: Option<serde_json::Value>,
     #[serde(default, skip_serializing)]
     b64: Option<serde_json::Value>,
+}
+
+fn encode_hex_lower(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// A `catbird-space-read-cap+jwt` compact JWS whose base64url parts, JOSE header,
+/// signature bytes, and claims have been parsed once so callers can verify the Ed25519
+/// signature against one or more candidate public keys without re-decoding.
+#[derive(Debug, Clone)]
+pub struct ParsedSpaceReadCapJwt {
+    kid: Option<String>,
+    signing_input: Vec<u8>,
+    signature: Signature,
+    claims: Result<SpaceReadCapClaims, CapabilityError>,
+}
+
+impl ParsedSpaceReadCapJwt {
+    /// Optional JOSE `kid` header carrying the 64-character hex Ed25519 capability public key.
+    pub fn kid(&self) -> Option<&str> {
+        self.kid.as_deref()
+    }
+
+    /// Verify only the Ed25519 signature against `expected_pk` without re-decoding the JWT.
+    pub fn verify_signature(&self, expected_pk: &[u8; 32]) -> Result<(), CapabilityError> {
+        let vk = VerifyingKey::from_bytes(expected_pk).map_err(|e| {
+            CapabilityError::BadSignature(format!("invalid Ed25519 capability public key: {e}"))
+        })?;
+        vk.verify_strict(&self.signing_input, &self.signature)
+            .map_err(|_| {
+                CapabilityError::BadSignature("capability JWT Ed25519 signature invalid".into())
+            })
+    }
+
+    /// Validate the already-parsed claims against `expected_aud`, `expected_sub`, and `now_secs`.
+    pub fn validate_claims(
+        &self,
+        expected_aud: &str,
+        expected_sub: &str,
+        now_secs: i64,
+    ) -> Result<&SpaceReadCapClaims, CapabilityError> {
+        let claims = match &self.claims {
+            Ok(c) => c,
+            Err(e) => return Err(e.clone()),
+        };
+        if expected_aud.is_empty() || claims.aud != expected_aud {
+            return Err(CapabilityError::InvalidToken(format!(
+                "capability aud {:?} != expected {:?}",
+                claims.aud, expected_aud
+            )));
+        }
+        if expected_sub.is_empty() || claims.sub != expected_sub {
+            return Err(CapabilityError::InvalidToken(format!(
+                "capability sub {:?} != expected {:?}",
+                claims.sub, expected_sub
+            )));
+        }
+        if claims.exp <= now_secs {
+            return Err(CapabilityError::InvalidToken(
+                "capability JWT is expired".into(),
+            ));
+        }
+        if now_secs > 0 && claims.iat > now_secs.saturating_add(MAX_IAT_SKEW_SECS) {
+            return Err(CapabilityError::InvalidToken(
+                "capability JWT iat is in the future beyond allowed skew".into(),
+            ));
+        }
+        Ok(claims)
+    }
+
+    /// Verify the Ed25519 signature against `expected_pk` and validate all claims.
+    pub fn verify_with_key(
+        &self,
+        expected_pk: &[u8; 32],
+        expected_aud: &str,
+        expected_sub: &str,
+        now_secs: i64,
+    ) -> Result<SpaceReadCapClaims, CapabilityError> {
+        self.verify_signature(expected_pk)?;
+        self.validate_claims(expected_aud, expected_sub, now_secs)
+            .cloned()
+    }
 }
 
 /// Derive a deterministic `(sk_seed, pk_bytes)` Ed25519 capability keypair from `gen_secret`,
@@ -84,9 +174,12 @@ pub fn mint_space_read_cap_jwt(
     claims: &SpaceReadCapClaims,
 ) -> Result<String, CapabilityError> {
     validate_cap_claims(claims)?;
+    let signing_key = SigningKey::from_bytes(sk_seed);
+    let pk_bytes = signing_key.verifying_key().to_bytes();
     let header = CapJoseHeader {
         alg: SPACE_READ_CAP_ALG.to_string(),
         typ: SPACE_READ_CAP_TYP.to_string(),
+        kid: Some(encode_hex_lower(&pk_bytes)),
         jwk: None,
         crit: None,
         b64: None,
@@ -100,21 +193,14 @@ pub fn mint_space_read_cap_jwt(
             .map_err(|e| CapabilityError::InvalidToken(format!("claims encode: {e}")))?,
     );
     let signing_input = format!("{hdr_b64}.{claims_b64}");
-    let signing_key = SigningKey::from_bytes(sk_seed);
     let sig_bytes = signing_key.sign(signing_input.as_bytes()).to_bytes();
     let sig_b64 = BASE64URL.encode(sig_bytes);
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
-/// Verify a `catbird-space-read-cap+jwt` compact JWS against `expected_pk`, `expected_aud`,
-/// `expected_sub`, and `now_secs`.
-pub fn verify_space_read_cap_jwt(
-    token: &str,
-    expected_pk: &[u8; 32],
-    expected_aud: &str,
-    expected_sub: &str,
-    now_secs: i64,
-) -> Result<SpaceReadCapClaims, CapabilityError> {
+/// Parse and structurally validate a `catbird-space-read-cap+jwt` compact JWS once without
+/// checking the Ed25519 signature yet.
+pub fn parse_space_read_cap_jwt(token: &str) -> Result<ParsedSpaceReadCapJwt, CapabilityError> {
     if token.is_empty() || token.len() > MAX_COMPACT_JWT_BYTES {
         return Err(CapabilityError::BadSignature(
             "empty or oversized capability JWT".into(),
@@ -166,45 +252,39 @@ pub fn verify_space_read_cap_jwt(
         )));
     }
 
-    let vk = VerifyingKey::from_bytes(expected_pk).map_err(|e| {
-        CapabilityError::BadSignature(format!("invalid Ed25519 capability public key: {e}"))
-    })?;
-    let signature = Signature::from_bytes(&sig_arr);
-    let signing_input = format!("{}.{}", parts[0], parts[1]);
-    vk.verify_strict(signing_input.as_bytes(), &signature)
-        .map_err(|_| {
-            CapabilityError::BadSignature("capability JWT Ed25519 signature invalid".into())
-        })?;
+    let claims = serde_json::from_slice::<SpaceReadCapClaims>(&payload_bytes)
+        .map_err(|e| {
+            CapabilityError::InvalidToken(format!("malformed capability claims JSON: {e}"))
+        })
+        .and_then(|c| {
+            validate_cap_claims(&c)?;
+            Ok(c)
+        });
 
-    let claims: SpaceReadCapClaims = serde_json::from_slice(&payload_bytes).map_err(|e| {
-        CapabilityError::InvalidToken(format!("malformed capability claims JSON: {e}"))
-    })?;
-    validate_cap_claims(&claims)?;
+    let mut signing_input = Vec::with_capacity(parts[0].len() + 1 + parts[1].len());
+    signing_input.extend_from_slice(parts[0].as_bytes());
+    signing_input.push(b'.');
+    signing_input.extend_from_slice(parts[1].as_bytes());
 
-    if expected_aud.is_empty() || claims.aud != expected_aud {
-        return Err(CapabilityError::InvalidToken(format!(
-            "capability aud {:?} != expected {:?}",
-            claims.aud, expected_aud
-        )));
-    }
-    if expected_sub.is_empty() || claims.sub != expected_sub {
-        return Err(CapabilityError::InvalidToken(format!(
-            "capability sub {:?} != expected {:?}",
-            claims.sub, expected_sub
-        )));
-    }
-    if claims.exp <= now_secs {
-        return Err(CapabilityError::InvalidToken(
-            "capability JWT is expired".into(),
-        ));
-    }
-    if now_secs > 0 && claims.iat > now_secs.saturating_add(MAX_IAT_SKEW_SECS) {
-        return Err(CapabilityError::InvalidToken(
-            "capability JWT iat is in the future beyond allowed skew".into(),
-        ));
-    }
+    Ok(ParsedSpaceReadCapJwt {
+        kid: header.kid,
+        signing_input,
+        signature: Signature::from_bytes(&sig_arr),
+        claims,
+    })
+}
 
-    Ok(claims)
+/// Verify a `catbird-space-read-cap+jwt` compact JWS against `expected_pk`, `expected_aud`,
+/// `expected_sub`, and `now_secs`.
+pub fn verify_space_read_cap_jwt(
+    token: &str,
+    expected_pk: &[u8; 32],
+    expected_aud: &str,
+    expected_sub: &str,
+    now_secs: i64,
+) -> Result<SpaceReadCapClaims, CapabilityError> {
+    let parsed = parse_space_read_cap_jwt(token)?;
+    parsed.verify_with_key(expected_pk, expected_aud, expected_sub, now_secs)
 }
 
 fn validate_cap_claims(claims: &SpaceReadCapClaims) -> Result<(), CapabilityError> {
@@ -314,5 +394,73 @@ mod tests {
             verify_space_read_cap_jwt(&token, &pk, TEST_AUD, TEST_SPACE, now + 60),
             Err(CapabilityError::InvalidToken(_))
         ));
+    }
+
+    #[test]
+    fn mint_populates_kid_single_parse_matches_verify_and_legacy_without_kid_verifies() {
+        let (sk_seed, pk) = derive_space_read_capability_keypair(&[0x33u8; 32], "conv-kid", 2);
+        let (_, wrong_pk) = derive_space_read_capability_keypair(&[0x44u8; 32], "conv-kid", 2);
+        let now = 1_762_000_000i64;
+        let claims = SpaceReadCapClaims {
+            iss: TEST_ISS.to_string(),
+            aud: TEST_AUD.to_string(),
+            sub: TEST_SPACE.to_string(),
+            jti: "cap-jti-kid-001".to_string(),
+            iat: now,
+            exp: now + 60,
+        };
+
+        let token = mint_space_read_cap_jwt(&sk_seed, &claims).expect("mint capability jwt");
+        let parsed = parse_space_read_cap_jwt(&token).expect("parse capability jwt");
+        assert_eq!(parsed.kid(), Some(encode_hex_lower(&pk).as_str()));
+        assert_eq!(parsed.kid().unwrap().len(), 64);
+
+        // Single-parse verification matches verify_space_read_cap_jwt on success and failure.
+        assert_eq!(
+            parsed.verify_with_key(&pk, TEST_AUD, TEST_SPACE, now + 10),
+            verify_space_read_cap_jwt(&token, &pk, TEST_AUD, TEST_SPACE, now + 10)
+        );
+        assert_eq!(
+            parsed.verify_with_key(&wrong_pk, TEST_AUD, TEST_SPACE, now + 10),
+            verify_space_read_cap_jwt(&token, &wrong_pk, TEST_AUD, TEST_SPACE, now + 10)
+        );
+        assert_eq!(
+            parsed.verify_with_key(&pk, "did:web:other.example", TEST_SPACE, now + 10),
+            verify_space_read_cap_jwt(&token, &pk, "did:web:other.example", TEST_SPACE, now + 10)
+        );
+        assert_eq!(
+            parsed.verify_with_key(&pk, TEST_AUD, TEST_SPACE, now + 60),
+            verify_space_read_cap_jwt(&token, &pk, TEST_AUD, TEST_SPACE, now + 60)
+        );
+
+        // Legacy token without `kid` header still parses (kid == None) and verifies.
+        let legacy_hdr = BASE64URL.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "alg": SPACE_READ_CAP_ALG,
+                "typ": SPACE_READ_CAP_TYP,
+            }))
+            .unwrap(),
+        );
+        let claims_b64 = BASE64URL.encode(serde_json::to_vec(&claims).unwrap());
+        let signing_input = format!("{legacy_hdr}.{claims_b64}");
+        let sig = SigningKey::from_bytes(&sk_seed)
+            .sign(signing_input.as_bytes())
+            .to_bytes();
+        let legacy_token = format!("{signing_input}.{}", BASE64URL.encode(sig));
+
+        let parsed_legacy =
+            parse_space_read_cap_jwt(&legacy_token).expect("parse legacy capability jwt");
+        assert_eq!(parsed_legacy.kid(), None);
+        assert_eq!(
+            parsed_legacy
+                .verify_with_key(&pk, TEST_AUD, TEST_SPACE, now + 10)
+                .expect("verify legacy capability jwt"),
+            claims
+        );
+        assert_eq!(
+            verify_space_read_cap_jwt(&legacy_token, &pk, TEST_AUD, TEST_SPACE, now + 10)
+                .expect("verify_space_read_cap_jwt legacy"),
+            claims
+        );
     }
 }
