@@ -5,7 +5,7 @@
 
 use crate::{Result, SpacesError};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
