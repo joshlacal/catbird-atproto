@@ -3,7 +3,7 @@
 //! Extracts `#atproto` signing keys (`ES256` / `ES256K`), `#atproto_kem` HPKE `did:key:zDn...`
 //! keys, and `#atproto_pds` / `#atproto_space_host` / `#atproto_mls` service endpoints.
 
-use crate::did_url::did_resolution_url;
+use crate::did_url::{did_resolution_url, validate_service_endpoint_url};
 use crate::kem::{decode_p256_did_key, encode_p256_did_key};
 use crate::sync_engine::SpaceTransport;
 use crate::tokens::{SpaceKeyResolver, SpaceVerifyingKey};
@@ -83,6 +83,16 @@ impl DidDocument {
     }
 
     pub fn parse_json(expected_did: &str, bytes: &[u8]) -> Result<Self> {
+        Self::parse_json_with_options(expected_did, bytes, false)
+    }
+
+    /// Parse a DID document JSON payload, optionally permitting `http://` loopback service
+    /// endpoints (`localhost`, `127.0.0.0/8`, `[::1]`) for local integration tests.
+    pub fn parse_json_with_options(
+        expected_did: &str,
+        bytes: &[u8],
+        allow_insecure_loopback: bool,
+    ) -> Result<Self> {
         if bytes.len() > 256 * 1024 {
             return Err(SpacesError::DidResolution(
                 "DID document exceeds 256 KiB".into(),
@@ -117,9 +127,10 @@ impl DidDocument {
         for svc in wire.service {
             if let Some(frag) = extract_fragment(&wire.id, &svc.id) {
                 if let Some(endpoint) = svc.service_endpoint.as_str() {
-                    let trimmed = endpoint.trim_end_matches('/');
-                    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                        services.insert(frag.to_string(), trimmed.to_string());
+                    if let Ok(validated) =
+                        validate_service_endpoint_url(endpoint, allow_insecure_loopback)
+                    {
+                        services.insert(frag.to_string(), validated);
                     }
                 }
             }
@@ -331,7 +342,11 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         let url = self.resolution_url(did)?;
         let bytes = fetch(url).await?;
         let ed25519_auth_keys = parse_ed25519_auth_keys(did, &bytes);
-        let doc = match DidDocument::parse_json(did, &bytes) {
+        let doc = match DidDocument::parse_json_with_options(
+            did,
+            &bytes,
+            self.allow_insecure_http_did_web,
+        ) {
             Ok(doc) => doc,
             Err(_) if !ed25519_auth_keys.is_empty() => DidDocument {
                 id: did.to_string(),
@@ -393,7 +408,11 @@ impl<T: SpaceTransport> SpaceDidResolver for HttpDidResolver<T> {
                 resp.status
             )));
         }
-        let doc = DidDocument::parse_json(did, &resp.body)?;
+        let doc = DidDocument::parse_json_with_options(
+            did,
+            &resp.body,
+            self.allow_insecure_http_did_web,
+        )?;
         let ed25519_auth_keys = parse_ed25519_auth_keys(did, &resp.body);
         self.insert_cache_entry_with_ed25519(did, doc.clone(), ed25519_auth_keys, Instant::now());
         Ok(doc)
@@ -826,5 +845,194 @@ mod tests {
             key["x"] = invalid.into();
             assert!(jwk_point(&key, "P-256").is_err());
         }
+    }
+
+    #[test]
+    fn parse_json_omits_unsafe_service_endpoints_and_keeps_valid_public_https() {
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let unsafe_endpoints = [
+            "http://pds.example.com",
+            "http://127.0.0.1:4100",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://[fc00::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:169.254.169.254]",
+            "https://db.internal",
+            "https://router.local",
+            "https://metadata",
+            "https://user:pass@pds.example.com",
+            "https://pds.example.com?foo=bar",
+            "https://pds.example.com#frag",
+            "https://pds.example.com:8443",
+        ];
+
+        for bad in unsafe_endpoints {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "id": did,
+                "service": [
+                    {
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": bad,
+                    },
+                    {
+                        "id": "#atproto_space_host",
+                        "type": "AtprotoSpaceHost",
+                        "serviceEndpoint": bad,
+                    },
+                ],
+            }))
+            .unwrap();
+            let doc = DidDocument::parse_json(did, &bytes).unwrap();
+            assert!(
+                doc.service_endpoint("#atproto_pds").is_none(),
+                "{bad} must be omitted from #atproto_pds"
+            );
+            assert!(
+                doc.pds_endpoint().is_err(),
+                "{bad} must cause pds_endpoint() to fail"
+            );
+            assert!(
+                doc.space_host_endpoint().is_err(),
+                "{bad} must cause space_host_endpoint() to fail"
+            );
+        }
+
+        let valid_bytes = serde_json::to_vec(&serde_json::json!({
+            "id": did,
+            "service": [
+                {
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": "https://pds.example.com:443///",
+                },
+                {
+                    "id": "#atproto_space_host",
+                    "type": "AtprotoSpaceHost",
+                    "serviceEndpoint": "https://spaces.catbird.blue/",
+                },
+            ],
+        }))
+        .unwrap();
+        let doc = DidDocument::parse_json(did, &valid_bytes).unwrap();
+        assert_eq!(doc.pds_endpoint().unwrap(), "https://pds.example.com");
+        assert_eq!(
+            doc.space_host_endpoint().unwrap(),
+            "https://spaces.catbird.blue"
+        );
+    }
+
+    #[test]
+    fn parse_json_with_options_allows_loopback_only_when_enabled() {
+        let did = "did:web:127.0.0.1%3A4100";
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "id": did,
+            "service": [
+                {
+                    "id": "#atproto_space_host",
+                    "type": "AtprotoSpaceHost",
+                    "serviceEndpoint": "http://127.0.0.1:4100/",
+                },
+                {
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": "http://169.254.169.254/latest/meta-data",
+                },
+            ],
+        }))
+        .unwrap();
+
+        let strict = DidDocument::parse_json(did, &bytes).unwrap();
+        assert!(strict.space_host_endpoint().is_err());
+        assert!(strict.pds_endpoint().is_err());
+
+        let loopback = DidDocument::parse_json_with_options(did, &bytes, true).unwrap();
+        assert_eq!(
+            loopback.space_host_endpoint().unwrap(),
+            "http://127.0.0.1:4100"
+        );
+        assert!(
+            loopback.pds_endpoint().is_err(),
+            "metadata IP must still be omitted even with loopback opt-in"
+        );
+    }
+
+    #[test]
+    fn http_did_resolver_passes_allow_insecure_http_did_web_to_service_endpoint_parsing() {
+        struct StaticBodyTransport(Vec<u8>);
+
+        #[async_trait::async_trait(?Send)]
+        impl SpaceTransport for StaticBodyTransport {
+            async fn send_http(
+                &self,
+                _method: Method,
+                _url: &str,
+                _headers: &HeaderMap,
+                _body: Option<&[u8]>,
+            ) -> Result<HttpResponse> {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: HeaderMap::new(),
+                    body: self.0.clone(),
+                })
+            }
+        }
+
+        fn block_on_ready<F: Future>(fut: F) -> F::Output {
+            use std::pin::pin;
+            use std::task::{Context, Poll, Waker};
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut fut = pin!(fut);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => out,
+                Poll::Pending => panic!("expected immediately-ready future"),
+            }
+        }
+
+        let did = "did:web:127.0.0.1%3A4100";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": did,
+            "service": [
+                {
+                    "id": "#atproto_space_host",
+                    "type": "AtprotoSpaceHost",
+                    "serviceEndpoint": "http://127.0.0.1:4100/",
+                },
+                {
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": "https://169.254.169.254/",
+                },
+            ],
+        }))
+        .unwrap();
+
+        let resolver_loopback = HttpDidResolver::new(StaticBodyTransport(body.clone()))
+            .with_allow_insecure_http_did_web(true);
+        let doc = block_on_ready(resolver_loopback.resolve_did(did, false)).unwrap();
+        assert_eq!(doc.space_host_endpoint().unwrap(), "http://127.0.0.1:4100");
+        assert!(doc.pds_endpoint().is_err());
+
+        // Strict resolver (default): public did:web with loopback serviceEndpoint omits it.
+        let public_did = "did:web:spaces.catbird.blue";
+        let public_body = serde_json::to_vec(&serde_json::json!({
+            "id": public_did,
+            "service": [
+                {
+                    "id": "#atproto_space_host",
+                    "type": "AtprotoSpaceHost",
+                    "serviceEndpoint": "http://127.0.0.1:4100/",
+                },
+            ],
+        }))
+        .unwrap();
+        let resolver_strict = HttpDidResolver::new(StaticBodyTransport(public_body));
+        let strict_doc = block_on_ready(resolver_strict.resolve_did(public_did, false)).unwrap();
+        assert!(strict_doc.space_host_endpoint().is_err());
     }
 }

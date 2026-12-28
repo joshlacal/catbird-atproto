@@ -83,7 +83,7 @@ jobs:
         with:
           workspaces: catbird-atproto
           shared-key: mls-contracts
-          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check Rust formatting
         working-directory: ${{ env.CI_REPO }}
         run: cargo fmt --all --check
@@ -106,7 +106,12 @@ jobs:
           fi
       - name: Test the standalone Spaces service
         working-directory: ${{ env.CI_REPO }}
-        run: cargo test --locked -p atproto-spacesd
+        run: |
+          cargo test --locked -p atproto-spacesd
+          tree=$(cargo tree --locked -p atproto-spacesd -e normal,build)
+          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
+            exit 1
+          fi
       - name: Compile the matching native client against this SDK
         working-directory: ${{ env.CI_MLS_REPO }}
         run: cargo check --lib

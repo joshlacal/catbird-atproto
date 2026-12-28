@@ -14,26 +14,34 @@
 
 use crate::credential_cache::{parse_xrpc_error, CredentialCache, DelegationMinter};
 use crate::did_resolver::SpaceDidResolver;
-use crate::kem::encapsulate_p256;
+use crate::kem::{
+    decode_p256_did_key, encapsulate_p256, encapsulate_p256_public_key, P256PublicKey,
+};
 use crate::lthash::{compute_dagcbor_cid, compute_record_element_hash, LtHash};
 use crate::mac::{
     format_accept_signature, verify_commit_mac, verify_record_mac, MacProfile,
     ACCEPT_SIGNATURE_HEADER,
 };
-use crate::star::{read_star_repo_authenticated, validate_canonical_dagcbor_record};
+use crate::star::{encode_validated_canonical_dagcbor_record, read_star_repo_authenticated};
 use crate::{Result, SpaceUri, SpacesError};
 use cid::Cid;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use petrel_api::generated::com::atproto::space::get_record::Output as GetRecordOutput;
 use petrel_api::generated::com::atproto::space::list_records::Output as ListRecordsOutput;
 use petrel_api::generated::com::atproto::space::list_repo_ops::Output as ListRepoOpsOutput;
 use petrel_api::generated::com::atproto::space::list_writers::{
     Output as ListWritersOutput, OutputRepos as ListWritersOutputReposItem,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::Poll;
 use url::Url;
+
+/// Default maximum number of concurrent `com.atproto.space.getRecord` requests issued during
+/// `SpaceSyncEngine::fetch_newest_records_verified`.
+pub const DEFAULT_GET_RECORD_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -144,6 +152,7 @@ pub struct SpaceSyncEngine<T, R, M> {
     transport: T,
     did_resolver: R,
     credential_cache: CredentialCacheRef<T, R, M>,
+    get_record_concurrency: usize,
 }
 
 pub enum CredentialCacheRef<T, R, M> {
@@ -195,7 +204,15 @@ where
             transport,
             did_resolver,
             credential_cache: credential_cache.into(),
+            get_record_concurrency: DEFAULT_GET_RECORD_CONCURRENCY,
         }
+    }
+
+    /// Configure the maximum number of in-flight `com.atproto.space.getRecord` requests issued
+    /// concurrently by `fetch_newest_records_verified`. Values less than 1 are clamped to 1.
+    pub fn with_get_record_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.get_record_concurrency = max_concurrency.max(1);
+        self
     }
 
     /// Query `com.atproto.space.listWriters` for `space_uri`, returning `#repoWrite` and
@@ -337,85 +354,82 @@ where
         let listed: ListRecordsOutput = serde_json::from_slice(&list_resp.body)
             .map_err(|e| SpacesError::Sync(format!("decode listRecords: {e}")))?;
 
-        let mut verified_records = Vec::with_capacity(listed.records.len());
-        for stub in listed.records {
-            let rkey = stub.rkey.as_str().to_string();
-            let encap = encapsulate_p256(&kem_did_key)?;
-            let accept_sig = format_accept_signature(MacProfile::Record, &encap.key_share_did_key)?;
-
-            let mut get_url =
-                Url::parse(&format!("{pds_endpoint}/xrpc/com.atproto.space.getRecord"))
-                    .map_err(|e| SpacesError::Sync(format!("bad getRecord URL: {e}")))?;
-            {
-                let mut qp = get_url.query_pairs_mut();
-                qp.append_pair("space", canonical_space);
-                qp.append_pair("repo", writer_did);
-                qp.append_pair("collection", collection);
-                qp.append_pair("rkey", &rkey);
-            }
-
-            let resp = self
-                .send_authenticated_get(
-                    canonical_space,
-                    writer_did,
-                    get_url.as_str(),
-                    Some(&accept_sig),
-                    now_sec,
-                )
-                .await?;
-
-            // Parse minimal envelope (uri + cid) to verify record MAC BEFORE touching value!
-            let minimal: MinimalRecordEnvelope = serde_json::from_slice(&resp.body)
-                .map_err(|e| SpacesError::Sync(format!("decode getRecord envelope: {e}")))?;
-            let claimed_cid: Cid = minimal
-                .cid
-                .parse()
-                .map_err(|e| SpacesError::MacMismatch(format!("invalid record CID: {e}")))?;
-            let claimed_cid_str = claimed_cid.to_string();
-            if claimed_cid_str != minimal.cid {
-                return Err(SpacesError::MacMismatch(
-                    "non-canonical CID string in getRecord response".into(),
-                ));
-            }
-            let expected_uri = space.record_uri(writer_did, collection, &rkey)?;
-            if minimal.uri != expected_uri {
-                return Err(SpacesError::MacMismatch(format!(
-                    "getRecord URI {:?} != expected {:?}",
-                    minimal.uri, expected_uri
-                )));
-            }
-
-            // CRITICAL: Verify record MAC BEFORE deserializing or accepting `value`!
-            verify_record_mac(
-                &encap.shared_secret,
-                &encap.key_share_did_key,
-                &resp.headers,
-                &expected_uri,
-                &claimed_cid_str,
-            )?;
-
-            let full: GetRecordOutput = serde_json::from_slice(&resp.body)
-                .map_err(|e| SpacesError::Sync(format!("decode getRecord value: {e}")))?;
-            let dagcbor = petrel_core::to_dag_cbor(&full.value)
-                .map_err(|e| SpacesError::Sync(format!("encode record DAG-CBOR: {e}")))?;
-            validate_canonical_dagcbor_record(&dagcbor)?;
-            let computed_cid = compute_dagcbor_cid(&dagcbor);
-            if computed_cid != claimed_cid {
-                return Err(SpacesError::SetHashMismatch(format!(
-                    "getRecord value CID {computed_cid} != authenticated CID {claimed_cid}"
-                )));
-            }
-
-            verified_records.push(VerifiedSpaceRecord {
-                uri: expected_uri,
-                collection: collection.to_string(),
-                rkey,
-                cid: computed_cid,
-                record_dagcbor: dagcbor,
-            });
+        if listed.records.is_empty() {
+            return Ok(Vec::new());
         }
 
-        Ok(verified_records)
+        // Decode the writer's #atproto_kem P-256 public key once before fan-out.
+        let kem_public_key = decode_p256_did_key(&kem_did_key)?;
+        let rkeys: Vec<String> = listed
+            .records
+            .into_iter()
+            .map(|stub| stub.rkey.as_str().to_string())
+            .collect();
+
+        let space_ref = &space;
+        let pds_endpoint_ref = pds_endpoint.as_str();
+        let kem_public_key_ref = &kem_public_key;
+
+        run_bounded_ordered(rkeys, self.get_record_concurrency, move |rkey| async move {
+            self.fetch_single_record_verified(
+                space_ref,
+                writer_did,
+                collection,
+                rkey,
+                pds_endpoint_ref,
+                kem_public_key_ref,
+                now_sec,
+            )
+            .await
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_single_record_verified(
+        &self,
+        space: &SpaceUri,
+        writer_did: &str,
+        collection: &str,
+        rkey: String,
+        pds_endpoint: &str,
+        kem_public_key: &P256PublicKey,
+        now_sec: u64,
+    ) -> Result<VerifiedSpaceRecord> {
+        let canonical_space = space.as_str();
+        let encap = encapsulate_p256_public_key(kem_public_key)?;
+        let accept_sig = format_accept_signature(MacProfile::Record, &encap.key_share_did_key)?;
+
+        let mut get_url = Url::parse(&format!("{pds_endpoint}/xrpc/com.atproto.space.getRecord"))
+            .map_err(|e| SpacesError::Sync(format!("bad getRecord URL: {e}")))?;
+        {
+            let mut qp = get_url.query_pairs_mut();
+            qp.append_pair("space", canonical_space);
+            qp.append_pair("repo", writer_did);
+            qp.append_pair("collection", collection);
+            qp.append_pair("rkey", &rkey);
+        }
+
+        let resp = self
+            .send_authenticated_get(
+                canonical_space,
+                writer_did,
+                get_url.as_str(),
+                Some(&accept_sig),
+                now_sec,
+            )
+            .await?;
+
+        let expected_uri = space.record_uri(writer_did, collection, &rkey)?;
+        verify_and_decode_get_record_response(
+            &resp.body,
+            &resp.headers,
+            &expected_uri,
+            collection,
+            rkey,
+            &encap.shared_secret,
+            &encap.key_share_did_key,
+        )
     }
 
     /// Incrementally sync `writer_did`'s repo in `space_uri` via `listRepoOps`, verifying
@@ -564,10 +578,7 @@ where
                         SpacesError::SetHashMismatch(format!("invalid op.cid CID: {e}"))
                     })?;
                     if let Some(val) = &op.value {
-                        let dagcbor = petrel_core::to_dag_cbor(val).map_err(|e| {
-                            SpacesError::Sync(format!("encode op.value DAG-CBOR: {e}"))
-                        })?;
-                        validate_canonical_dagcbor_record(&dagcbor)?;
+                        let dagcbor = encode_validated_canonical_dagcbor_record(val)?;
                         let computed_cid = compute_dagcbor_cid(&dagcbor);
                         if computed_cid != new_cid {
                             return Err(SpacesError::SetHashMismatch(format!(
@@ -763,7 +774,9 @@ where
             }
             let err = parse_xrpc_error(resp.status, &resp.body);
             if matches!(err, SpacesError::CredentialRevoked) && attempt == 0 {
-                self.credential_cache.as_ref().evict(space_uri);
+                self.credential_cache
+                    .as_ref()
+                    .evict_if_authorization(space_uri, &signed.authorization);
                 continue;
             }
             return Err(err);
@@ -773,9 +786,136 @@ where
 }
 
 #[derive(serde::Deserialize)]
-struct MinimalRecordEnvelope {
+struct RawGetRecordEnvelope<'a> {
     uri: String,
     cid: String,
+    #[serde(borrow, default)]
+    value: Option<&'a serde_json::value::RawValue>,
+}
+
+/// Single-pass outer JSON parse + strict MAC-before-parse verification + single-pass canonical
+/// DAG-CBOR encoding for a `com.atproto.space.getRecord` response.
+fn verify_and_decode_get_record_response(
+    body: &[u8],
+    headers: &HeaderMap,
+    expected_uri: &str,
+    collection: &str,
+    rkey: String,
+    shared_secret: &[u8; 32],
+    key_share_did_key: &str,
+) -> Result<VerifiedSpaceRecord> {
+    // Single outer JSON pass: extract `uri`, `cid`, and an unparsed raw slice for `value`.
+    let envelope: RawGetRecordEnvelope<'_> = serde_json::from_slice(body)
+        .map_err(|e| SpacesError::Sync(format!("decode getRecord envelope: {e}")))?;
+    let claimed_cid: Cid = envelope
+        .cid
+        .parse()
+        .map_err(|e| SpacesError::MacMismatch(format!("invalid record CID: {e}")))?;
+    let claimed_cid_str = claimed_cid.to_string();
+    if claimed_cid_str != envelope.cid {
+        return Err(SpacesError::MacMismatch(
+            "non-canonical CID string in getRecord response".into(),
+        ));
+    }
+    if envelope.uri != expected_uri {
+        return Err(SpacesError::MacMismatch(format!(
+            "getRecord URI {:?} != expected {:?}",
+            envelope.uri, expected_uri
+        )));
+    }
+
+    // CRITICAL: Verify record MAC BEFORE deserializing or accepting `value`!
+    verify_record_mac(
+        shared_secret,
+        key_share_did_key,
+        headers,
+        expected_uri,
+        &claimed_cid_str,
+    )?;
+
+    let raw_value = envelope
+        .value
+        .ok_or_else(|| SpacesError::Sync("decode getRecord value: missing field `value`".into()))?;
+    let value: petrel_core::Value = petrel_core::from_json(raw_value.get().as_bytes())
+        .map_err(|e| SpacesError::Sync(format!("decode getRecord value: {e}")))?;
+    let dagcbor = encode_validated_canonical_dagcbor_record(&value)?;
+    let computed_cid = compute_dagcbor_cid(&dagcbor);
+    if computed_cid != claimed_cid {
+        return Err(SpacesError::SetHashMismatch(format!(
+            "getRecord value CID {computed_cid} != authenticated CID {claimed_cid}"
+        )));
+    }
+
+    Ok(VerifiedSpaceRecord {
+        uri: expected_uri.to_string(),
+        collection: collection.to_string(),
+        rkey,
+        cid: computed_cid,
+        record_dagcbor: dagcbor,
+    })
+}
+
+/// Drive up to `max_concurrency` `?Send`-compatible futures concurrently while preserving the exact
+/// input ordering in the returned `Vec<R>`. Fails fast on the first error, dropping all remaining
+/// in-flight futures.
+async fn run_bounded_ordered<T, R, F, Fut>(
+    items: Vec<T>,
+    max_concurrency: usize,
+    mut make_future: F,
+) -> Result<Vec<R>>
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<R>>,
+{
+    let total = items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = max_concurrency.max(1);
+    let mut iter = items.into_iter().enumerate();
+    let mut in_flight: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(cap.min(total));
+    let mut results: Vec<Option<R>> = (0..total).map(|_| None).collect();
+
+    poll_fn(move |cx| loop {
+        while in_flight.len() < cap {
+            let Some((idx, item)) = iter.next() else {
+                break;
+            };
+            in_flight.push((idx, Box::pin(make_future(item))));
+        }
+
+        if in_flight.is_empty() {
+            let ordered = results
+                .iter_mut()
+                .map(|slot| slot.take().expect("all bounded slots populated"))
+                .collect();
+            return Poll::Ready(Ok(ordered));
+        }
+
+        let mut made_progress = false;
+        let mut i = 0;
+        while i < in_flight.len() {
+            match in_flight[i].1.as_mut().poll(cx) {
+                Poll::Ready(Ok(val)) => {
+                    let (idx, _) = in_flight.swap_remove(i);
+                    results[idx] = Some(val);
+                    made_progress = true;
+                }
+                Poll::Ready(Err(err)) => {
+                    in_flight.clear();
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => {
+                    i += 1;
+                }
+            }
+        }
+
+        if !made_progress {
+            return Poll::Pending;
+        }
+    })
+    .await
 }
 
 // Pre-migration hosts omitted a null prev on creates and a null cid on deletes.
@@ -813,4 +953,138 @@ struct MinimalCommit {
     space: String,
     rev: String,
     data: petrel_core::Bytes,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kem::{decapsulate_p256, encode_p256_did_key, P256SecretKey};
+    use crate::mac::sign_record_mac;
+    use p256::elliptic_curve::Generate;
+
+    #[test]
+    fn verify_and_decode_get_record_response_enforces_mac_before_parse_and_rejects_floats_and_malformed_values(
+    ) {
+        let writer_kem_sk = P256SecretKey::generate();
+        let writer_kem_pk = decode_p256_did_key(&encode_p256_did_key(&writer_kem_sk.public_key()))
+            .expect("decode kem pk");
+        let encap = encapsulate_p256_public_key(&writer_kem_pk).expect("encap");
+        let server_secret = decapsulate_p256(&writer_kem_sk, &encap.key_share_did_key).unwrap();
+
+        let expected_uri = "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11/did:plc:alice00000000000000000000/blue.catbird.partridge.batch/3l2aaaaaaaaab";
+        let valid_value = petrel_core::from_json::<petrel_core::Value>(
+            br#"{"$type":"blue.catbird.partridge.batch","seq":1}"#,
+        )
+        .unwrap();
+        let valid_dagcbor = encode_validated_canonical_dagcbor_record(&valid_value).unwrap();
+        let valid_cid = compute_dagcbor_cid(&valid_dagcbor);
+        let valid_cid_str = valid_cid.to_string();
+
+        let (mac_headers, _) = sign_record_mac(
+            &server_secret,
+            &encap.key_share_did_key,
+            "atproto-space-record",
+            expected_uri,
+            &valid_cid_str,
+        )
+        .unwrap();
+        let valid_headers = mac_headers.to_header_map().unwrap();
+
+        // 1. Valid response succeeds in single outer JSON pass + single canonical DAG-CBOR encode.
+        let ok_body = serde_json::to_vec(&serde_json::json!({
+            "uri": expected_uri,
+            "cid": valid_cid_str,
+            "value": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+        }))
+        .unwrap();
+        let verified = verify_and_decode_get_record_response(
+            &ok_body,
+            &valid_headers,
+            expected_uri,
+            "blue.catbird.partridge.batch",
+            "3l2aaaaaaaaab".to_string(),
+            &encap.shared_secret,
+            &encap.key_share_did_key,
+        )
+        .expect("valid getRecord response succeeds");
+        assert_eq!(verified.cid, valid_cid);
+        assert_eq!(verified.record_dagcbor, valid_dagcbor);
+
+        // 2. Float-containing value with valid MAC fails validation AFTER MAC verification.
+        let float_body = format!(
+            r#"{{"uri":"{expected_uri}","cid":"{valid_cid_str}","value":{{"$type":"blue.catbird.partridge.batch","score":3.14}}}}"#
+        );
+        let float_err = verify_and_decode_get_record_response(
+            float_body.as_bytes(),
+            &valid_headers,
+            expected_uri,
+            "blue.catbird.partridge.batch",
+            "3l2aaaaaaaaab".to_string(),
+            &encap.shared_secret,
+            &encap.key_share_did_key,
+        )
+        .expect_err("float-containing value must fail validation");
+        assert!(matches!(float_err, SpacesError::StarFormat(_)));
+
+        // 3. Non-object value with valid MAC fails validation AFTER MAC verification.
+        let array_body =
+            format!(r#"{{"uri":"{expected_uri}","cid":"{valid_cid_str}","value":[1,2,3]}}"#);
+        let array_err = verify_and_decode_get_record_response(
+            array_body.as_bytes(),
+            &valid_headers,
+            expected_uri,
+            "blue.catbird.partridge.batch",
+            "3l2aaaaaaaaab".to_string(),
+            &encap.shared_secret,
+            &encap.key_share_did_key,
+        )
+        .expect_err("non-map value must fail validation");
+        assert!(matches!(array_err, SpacesError::StarFormat(_)));
+
+        // 4. Tampered MAC with float-containing or missing value MUST fail with MacMismatch FIRST.
+        let mut bad_headers = valid_headers.clone();
+        bad_headers.insert(
+            HeaderName::from_static("signature"),
+            HeaderValue::from_static(
+                "atproto-space-record=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:",
+            ),
+        );
+        let mac_err = verify_and_decode_get_record_response(
+            float_body.as_bytes(),
+            &bad_headers,
+            expected_uri,
+            "blue.catbird.partridge.batch",
+            "3l2aaaaaaaaab".to_string(),
+            &encap.shared_secret,
+            &encap.key_share_did_key,
+        )
+        .expect_err("tampered MAC must fail before parsing value");
+        assert!(matches!(mac_err, SpacesError::MacMismatch(_)));
+
+        let missing_val_body = format!(r#"{{"uri":"{expected_uri}","cid":"{valid_cid_str}"}}"#);
+        let mac_err_missing = verify_and_decode_get_record_response(
+            missing_val_body.as_bytes(),
+            &bad_headers,
+            expected_uri,
+            "blue.catbird.partridge.batch",
+            "3l2aaaaaaaaab".to_string(),
+            &encap.shared_secret,
+            &encap.key_share_did_key,
+        )
+        .expect_err("tampered MAC with missing value must still fail with MacMismatch");
+        assert!(matches!(mac_err_missing, SpacesError::MacMismatch(_)));
+
+        // 5. Missing value with valid MAC fails after MAC verification.
+        let missing_err = verify_and_decode_get_record_response(
+            missing_val_body.as_bytes(),
+            &valid_headers,
+            expected_uri,
+            "blue.catbird.partridge.batch",
+            "3l2aaaaaaaaab".to_string(),
+            &encap.shared_secret,
+            &encap.key_share_did_key,
+        )
+        .expect_err("missing value fails after MAC verification");
+        assert!(matches!(missing_err, SpacesError::Sync(_)));
+    }
 }

@@ -28,3 +28,11 @@ The generated tree reflects the December 14–15, 2026 Catbird overlay updates:
 ## Check or regenerate schema types
 
 With `Petrel/`, `PetrelCatbird/`, and `mls-ds/` checked out beside this repository in the Catbird workspace, run `./scripts/regenerate-atproto-types.sh check` from the **workspace root** (or `python3 Scripts/regenerate.py check --generator ../mls-ds/target/debug/gen-lexicons` from this repo). It builds `gen-lexicons` (`mls-codegen`), stages output from `Petrel/generator/lexicons` and `PetrelCatbird/lexicons`, applies the `namespace-atproto-space` feature gate and `rustfmt --edition 2021`, and compares the result against `src/generated/`. For an intentional update, checkpoint this repository with `jj new` first and run the `generate` action. [Reproduction instructions and pinned inputs](CODEGEN_PROVENANCE.md)
+
+## Coordinated root-crate retirement path
+
+`atproto-spaces` and `atproto-spacesd` are already Petrel-only crates with zero dependency on Jacquard or root `catbird-atproto` (enforced via `cargo tree` in `.github/workflows/mls-contracts.yml`). The root `catbird-atproto` crate, `Scripts/regenerate.py`, and `tests/*.rs` remain preserved until all of the following prerequisites are complete:
+
+1. **Replacement contract coverage**: Port the chat (`blue.catbird.*`), Space (`com.atproto.{space,memberspace,managedspace,personalspace}`), and `site.standard.*` surface checks currently in `tests/*.rs` to Petrel-backed test suites (`PetrelCatbird/rust/petrel-catbird`, `Petrel/rust/petrel-api`, and/or `atproto-spaces`).
+2. **Workspace caller migration**: Retire or repoint the Catbird workspace's `scripts/regenerate-atproto-types.sh` entry point and the `PetrelCatbird/rust/parity` harness so nothing invokes `Scripts/regenerate.py` or depends on root `catbird-atproto`.
+3. **Final Jacquard tag**: Publish a final Git tag on the last Jacquard `main` revision before converting `Cargo.toml` to a Petrel-only virtual workspace and pruning Jacquard-only advisory ignores from `deny.toml` and `osv-scanner.toml`.

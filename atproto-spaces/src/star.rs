@@ -343,6 +343,58 @@ pub fn validate_canonical_dagcbor_record(bytes: &[u8]) -> Result<()> {
     validate_no_cbor_floats_and_canonical(bytes, true)
 }
 
+/// Validate ATProto record constraints on an in-memory `petrel_core::Value` (map root, string
+/// keys, no floats, max nesting depth 64, valid CID links) and encode canonical DAG-CBOR in one
+/// pass without running extra CBOR decode/re-encode passes.
+pub fn encode_validated_canonical_dagcbor_record(value: &petrel_core::Value) -> Result<Vec<u8>> {
+    if !matches!(value, petrel_core::Value::Object(_)) {
+        return Err(SpacesError::StarFormat(
+            "DAG-CBOR root must be a map".into(),
+        ));
+    }
+    validate_petrel_value_for_dagcbor(value, 0)?;
+    Ok(petrel_core::dagcbor::encode(value))
+}
+
+fn validate_petrel_value_for_dagcbor(value: &petrel_core::Value, depth: usize) -> Result<()> {
+    if depth > 64 {
+        return Err(SpacesError::StarFormat(
+            "DAG-CBOR nesting depth exceeds 64".into(),
+        ));
+    }
+    match value {
+        petrel_core::Value::Float(_) => Err(SpacesError::StarFormat(
+            "floating-point values are forbidden in ATProto DAG-CBOR".into(),
+        )),
+        petrel_core::Value::Link(cid) => {
+            if Cid::try_from(cid.as_bytes()).is_err() {
+                return Err(SpacesError::StarFormat(
+                    "CID tag 42 payload must start with 0x00 identity multibase prefix + valid CID"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        petrel_core::Value::Array(items) => {
+            for item in items {
+                validate_petrel_value_for_dagcbor(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        petrel_core::Value::Object(entries) => {
+            for (_, v) in entries.iter() {
+                validate_petrel_value_for_dagcbor(v, depth + 1)?;
+            }
+            Ok(())
+        }
+        petrel_core::Value::Null
+        | petrel_core::Value::Bool(_)
+        | petrel_core::Value::Integer(_)
+        | petrel_core::Value::String(_)
+        | petrel_core::Value::Bytes(_) => Ok(()),
+    }
+}
+
 fn validate_no_cbor_floats_and_canonical(bytes: &[u8], require_map_root: bool) -> Result<()> {
     if bytes.is_empty() {
         return Err(SpacesError::StarFormat("empty DAG-CBOR frame".into()));
@@ -477,4 +529,61 @@ fn read_varint_frame<'a>(cursor: &mut &'a [u8], max_len: usize) -> Result<&'a [u
     let frame = &after_varint[..len];
     *cursor = &after_varint[len..];
     Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petrel_core::{Float, MapBuilder, Value};
+
+    #[test]
+    fn encode_validated_canonical_dagcbor_record_matches_validator_and_rejects_invalid_values() {
+        let mut inner = MapBuilder::new();
+        inner.insert("b".to_string(), Value::Integer(2));
+        inner.insert("a".to_string(), Value::String("ok".into()));
+        let cid = petrel_core::Cid::for_dag_cbor(b"hello");
+        let mut root = MapBuilder::new();
+        root.insert(
+            "$type".to_string(),
+            Value::String("com.example.record".into()),
+        );
+        root.insert("bytes".to_string(), Value::Bytes(vec![1, 2, 3]));
+        root.insert("link".to_string(), Value::Link(cid));
+        root.insert("nested".to_string(), Value::Object(inner.finish()));
+        root.insert(
+            "items".to_string(),
+            Value::Array(vec![Value::Bool(true), Value::Null]),
+        );
+        let valid_val = Value::Object(root.finish());
+
+        let encoded =
+            encode_validated_canonical_dagcbor_record(&valid_val).expect("valid record encodes");
+        validate_canonical_dagcbor_record(&encoded).expect("encoded bytes are canonical DAG-CBOR");
+        assert_eq!(encoded, petrel_core::to_dag_cbor(&valid_val).unwrap());
+
+        // Non-map root must fail.
+        let arr_err = encode_validated_canonical_dagcbor_record(&Value::Array(vec![]))
+            .expect_err("array root rejected");
+        assert!(matches!(arr_err, SpacesError::StarFormat(_)));
+
+        // Float value (including nested) must fail.
+        let mut float_map = MapBuilder::new();
+        float_map.insert("score".to_string(), Value::Float(Float::new(1.25).unwrap()));
+        let float_err =
+            encode_validated_canonical_dagcbor_record(&Value::Object(float_map.finish()))
+                .expect_err("float value rejected");
+        assert!(matches!(float_err, SpacesError::StarFormat(_)));
+
+        // Nesting depth > 64 must fail.
+        let mut deep = Value::Integer(1);
+        for _ in 0..65 {
+            deep = Value::Array(vec![deep]);
+        }
+        let mut deep_root = MapBuilder::new();
+        deep_root.insert("deep".to_string(), deep);
+        let deep_err =
+            encode_validated_canonical_dagcbor_record(&Value::Object(deep_root.finish()))
+                .expect_err("nesting depth > 64 rejected");
+        assert!(matches!(deep_err, SpacesError::StarFormat(_)));
+    }
 }
