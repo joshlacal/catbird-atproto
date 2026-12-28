@@ -187,11 +187,19 @@ fn load_p256_key_file(name: &str, path: &Path) -> Result<P256SecretKey, SpacesdE
     P256SecretKey::from_slice(&decoded).map_err(|_| fail("not a valid P-256 secret key".into()))
 }
 
-/// `GET /health`: 200 while the database answers, 503 otherwise.
+/// `GET /health`: 200 while stored data can be read, 503 otherwise.
+///
+/// The probe reads a table, because SQLite answers a bare `SELECT 1` without touching the file.
 pub(crate) async fn health(State(state): State<Arc<SpacesdState>>) -> Response {
     let probe = state
         .db
-        .read(|conn| Ok(conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?))
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM space_records)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?,
+            )
+        })
         .await;
     match probe {
         Ok(_) => Json(json!({ "status": "ok" })).into_response(),

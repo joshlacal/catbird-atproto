@@ -1,7 +1,7 @@
 //! The standalone binary as a service manager runs it.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 
@@ -47,8 +47,9 @@ fn public_settings(dir: &std::path::Path) -> Vec<(&'static str, String)> {
 /// Start the binary and wait for the line that names its listening address.
 fn start(settings: &[(&str, String)]) -> (Process, String) {
     let mut process = Process(spacesd(settings).spawn().unwrap());
-    let stderr = BufReader::new(process.0.stderr.take().unwrap());
+    let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
     let base_url = stderr
+        .by_ref()
         .lines()
         .map(|line| line.unwrap())
         .find_map(|line| {
@@ -56,6 +57,8 @@ fn start(settings: &[(&str, String)]) -> (Process, String) {
             Some(url.split(' ').next()?.to_string())
         })
         .expect("atproto-spacesd exited before it listened");
+    // Keep the pipe open, so the service can still write its log.
+    process.0.stderr = Some(stderr.into_inner());
     (process, base_url)
 }
 
@@ -102,4 +105,16 @@ fn refuses_a_public_did_with_temporary_keys() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("SPACESD_SIGNING_KEY_FILE"), "{message}");
+}
+
+#[tokio::test]
+async fn unhealthy_when_stored_data_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_process, base_url) = start(&public_settings(dir.path()));
+    rusqlite::Connection::open(dir.path().join("spaces.sqlite"))
+        .unwrap()
+        .execute_batch("DROP TABLE space_records")
+        .unwrap();
+    let health = reqwest::get(format!("{base_url}/health")).await.unwrap();
+    assert_eq!(health.status(), 503);
 }
