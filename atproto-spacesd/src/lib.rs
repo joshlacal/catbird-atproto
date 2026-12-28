@@ -29,7 +29,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use p256::elliptic_curve::Generate;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io;
@@ -478,7 +478,7 @@ fn try_claim_prune_slot(last_prune: &AtomicI64, now_secs: i64, interval_secs: i6
 }
 
 pub(crate) fn record_credential_binding_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     cred_jti: &str,
     space_uri: &str,
     cap_pubkey_hex: Option<&str>,
