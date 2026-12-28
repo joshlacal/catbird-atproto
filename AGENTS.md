@@ -106,8 +106,8 @@ Not every namespace directory under `src/generated/` is wired into the compiled 
 ## Positioning & Consumers
 
 - **Petrel-first Rust stack**: Catbird's primary Rust crates (`catbird-mls`, `catbird-mls-web`, `catmos`, `catmos-cli`, `BIRDaemon`, `mls-ds`, `nest`) use `Petrel` Rust (`petrel-atproto`, `petrel-core`, `petrel-api`, `petrel-spaces`) + `PetrelCatbird` (`petrel-catbird`).
-- **`atproto-spaces` & `atproto-spacesd`**: Provide the Petrel-backed Spaces runtime, CB-45 `catbird-space-read-cap+jwt` capability grants, and standalone `#atproto_spaces` sidecar host without pulling in Jacquard (enforced by `cargo tree` check in `.github/workflows/mls-contracts.yml`).
-- **Root `catbird-atproto`**: Maintained for Jacquard 0.13 consumers and contract-surface regression tests (`tests/*.rs` and `PetrelCatbird/rust/parity`).
+- **`atproto-spaces` & `atproto-spacesd`**: Provide the Petrel-backed Spaces runtime, CB-45 `catbird-space-read-cap+jwt` capability grants, and standalone `#atproto_spaces` sidecar host without pulling in Jacquard or root `catbird-atproto` (enforced by `cargo tree` checks for both crates in `.github/workflows/mls-contracts.yml`).
+- **Root `catbird-atproto`**: Maintained for Jacquard 0.13 consumers, `scripts/regenerate-atproto-types.sh` -> `Scripts/regenerate.py`, and contract-surface regression tests (`tests/*.rs` and `PetrelCatbird/rust/parity`). Do not retire the root package, `Scripts/regenerate.py`, or `tests/*.rs` until replacement chat/Space contract coverage lands in Petrel-backed crates, workspace callers are migrated, and a final Jacquard tag is published on `main`.
 
 ## Gotchas
 

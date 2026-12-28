@@ -213,24 +213,32 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
     assert_eq!(did_doc.id.as_str(), server.service_did());
     let host_signing_key = extract_signing_key(&did_doc, "#atproto").expect("serves #atproto");
     let (_kem_id, host_kem) = extract_kem_key(&did_doc).expect("spacesd serves #atproto_kem");
-    assert_eq!(
-        did_doc
-            .service("#atproto_spaces", Some("AtprotoSpaces"))
-            .unwrap()
-            .service_endpoint
-            .as_deref()
-            .unwrap()
-            .trim_end_matches('/'),
-        server.base_url()
+    let spaces_ep = did_doc
+        .service("#atproto_spaces", Some("AtprotoSpaces"))
+        .unwrap()
+        .service_endpoint
+        .as_deref()
+        .unwrap();
+    assert!(
+        atproto_spacesd::did_url::validate_service_endpoint_url(spaces_ep, false).is_err(),
+        "loopback HTTP service endpoint must be rejected without explicit opt-in"
     );
     assert_eq!(
-        did_doc
-            .service("#atproto_space_host", Some("AtprotoSpaceHost"))
-            .unwrap()
-            .service_endpoint
-            .as_deref()
-            .unwrap()
-            .trim_end_matches('/'),
+        atproto_spacesd::did_url::validate_service_endpoint_url(spaces_ep, true).unwrap(),
+        server.base_url()
+    );
+    let host_ep = did_doc
+        .service("#atproto_space_host", Some("AtprotoSpaceHost"))
+        .unwrap()
+        .service_endpoint
+        .as_deref()
+        .unwrap();
+    assert!(
+        atproto_spacesd::did_url::validate_service_endpoint_url(host_ep, false).is_err(),
+        "loopback HTTP space host endpoint must be rejected without explicit opt-in"
+    );
+    assert_eq!(
+        atproto_spacesd::did_url::validate_service_endpoint_url(host_ep, true).unwrap(),
         server.base_url()
     );
 
@@ -2859,4 +2867,892 @@ async fn spacesd_upgrades_pre_migration_db_and_serves_paginated_writers_across_r
 
         server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn spacesd_list_records_byte_budget_pagination_and_exclude_values() {
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .expect("start ephemeral spacesd");
+    let client = reqwest::Client::new();
+
+    let alice_sk = SigningKeyPair::generate_p256().unwrap();
+    server
+        .state()
+        .register_owner_space_key(ALICE, verifying_key_for(&alice_sk));
+
+    let space_uri =
+        format!("at:space/{ALICE}/blue.catbird.partridge.conversation/conv-list-budget");
+    let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x42; 32], "conv-list-budget", 1);
+
+    let reg_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&reg_jwt)
+            .json(&json!({
+                "space": space_uri,
+                "capPubkeyHex": hex::encode(cap_pk),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Put 5 large records (~950 KiB each) plus 1 record near MAX_RECORD_BYTES (~1 MiB),
+    // totaling ~5.7 MiB (> 4 MiB response byte budget).
+    let collection = "blue.catbird.partridge.batch";
+    let mut expected: Vec<(String, String, usize)> = Vec::new();
+    let payload_sizes = [
+        950 * 1024,
+        950 * 1024,
+        950 * 1024,
+        950 * 1024,
+        950 * 1024,
+        1024 * 1024 - 64,
+    ];
+    for (idx, &pad_len) in payload_sizes.iter().enumerate() {
+        let rkey = format!("3l2budget000{}", idx + 1);
+        let pad = "z".repeat(pad_len);
+        let jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            server.service_did(),
+            "com.atproto.space.putRecord",
+        );
+        let resp = client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.putRecord",
+                server.base_url()
+            ))
+            .bearer_auth(&jwt)
+            .json(&json!({
+                "space": space_uri,
+                "repo": ALICE,
+                "collection": collection,
+                "rkey": rkey,
+                "record": { "$type": collection, "seq": idx as i64, "pad": pad },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        expected.push((rkey, body["cid"].as_str().unwrap().to_string(), pad_len));
+    }
+
+    let bob_eph = SigningKeyPair::generate_p256().unwrap();
+    let bob_kid = bob_eph.did_key().unwrap();
+    let now = now_secs();
+    let cap_proof = mint_space_read_cap_jwt(
+        &cap_sk,
+        &SpaceReadCapClaims {
+            iss: BOB.to_string(),
+            aud: server.service_did().to_string(),
+            sub: space_uri.clone(),
+            jti: "budget-jti-1".to_string(),
+            iat: now,
+            exp: now + 60,
+        },
+    )
+    .unwrap();
+    let auth_resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+            server.base_url()
+        ))
+        .json(&json!({
+            "space": space_uri,
+            "credentialKey": bob_kid,
+            "capabilityProof": cap_proof,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), 200);
+    let auth_body: Value = auth_resp.json().await.unwrap();
+    let cred_jwt = auth_body["credential"].as_str().unwrap().to_string();
+
+    // Paginate with limit=1000 and values included: must split across multiple pages under 4 MiB.
+    let mut got: Vec<(String, String, usize)> = Vec::new();
+    let mut page_count = 0usize;
+    let mut cursor: Option<String> = None;
+    loop {
+        let pop = sign_pop(&bob_eph, &cred_jwt, server.service_did());
+        let mut query = vec![
+            ("space", space_uri.clone()),
+            ("repo", ALICE.to_string()),
+            ("limit", "1000".to_string()),
+        ];
+        if let Some(c) = &cursor {
+            query.push(("cursor", c.clone()));
+        }
+        let resp = client
+            .get(format!(
+                "{}/xrpc/com.atproto.space.listRecords",
+                server.base_url()
+            ))
+            .query(&query)
+            .headers(to_reqwest_headers(&pop))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_bytes = resp.bytes().await.unwrap();
+        assert!(
+            raw_bytes.len() <= 4 * 1024 * 1024 + 1024,
+            "listRecords page exceeded 4 MiB byte budget: {} bytes",
+            raw_bytes.len()
+        );
+        let body: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        let recs = body["records"].as_array().unwrap();
+        assert!(!recs.is_empty());
+        for rec in recs {
+            got.push((
+                rec["rkey"].as_str().unwrap().to_string(),
+                rec["cid"].as_str().unwrap().to_string(),
+                rec["value"]["pad"].as_str().unwrap().len(),
+            ));
+        }
+        page_count += 1;
+        cursor = body["cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        page_count, 2,
+        "6 large records should paginate into 2 pages"
+    );
+    assert_eq!(got, expected);
+
+    // With excludeValues=true, all 6 records fit in a single page with no cursor and no value.
+    let pop = sign_pop(&bob_eph, &cred_jwt, server.service_did());
+    let resp = client
+        .get(format!(
+            "{}/xrpc/com.atproto.space.listRecords",
+            server.base_url()
+        ))
+        .query(&[
+            ("space", space_uri.as_str()),
+            ("repo", ALICE),
+            ("limit", "1000"),
+            ("excludeValues", "true"),
+        ])
+        .headers(to_reqwest_headers(&pop))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert!(body.get("cursor").is_none());
+    let recs = body["records"].as_array().unwrap();
+    assert_eq!(recs.len(), expected.len());
+    for (rec, (exp_rkey, exp_cid, _)) in recs.iter().zip(expected.iter()) {
+        assert_eq!(rec["rkey"].as_str(), Some(exp_rkey.as_str()));
+        assert_eq!(rec["cid"].as_str(), Some(exp_cid.as_str()));
+        assert!(rec.get("value").is_none());
+    }
+
+    server.shutdown().await;
+}
+
+fn p256_multibase(sk: &SigningKeyPair) -> String {
+    multibase_for(sk)
+}
+
+fn valid_cap_pubkey_hex(seed: u8) -> String {
+    let sk = SigningKey::from_bytes(&[seed; 32]);
+    hex::encode(sk.verifying_key().to_bytes())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spacesd_singleflight_coalesces_50_concurrent_uncached_requests_to_one_http_fetch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let owner_sk = Arc::new(SigningKeyPair::generate_p256().unwrap());
+    let pk_multibase = p256_multibase(&owner_sk);
+
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let fetch_count_clone = Arc::clone(&fetch_count);
+    let id_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id_addr = id_listener.local_addr().unwrap();
+    let owner_did = format!("did:web:127.0.0.1%3A{}", id_addr.port());
+    let did_doc = json!({
+        "id": owner_did,
+        "verificationMethod": [{
+            "id": format!("{owner_did}#atproto"),
+            "type": "Multikey",
+            "controller": owner_did,
+            "publicKeyMultibase": pk_multibase,
+        }],
+        "service": [],
+    });
+    let id_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let count = Arc::clone(&fetch_count_clone);
+            let doc = did_doc.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                axum::Json(doc)
+            }
+        }),
+    );
+    let id_handle = tokio::spawn(async move {
+        let _ = axum::serve(id_listener, id_app).await;
+    });
+
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base_url = server.base_url().to_string();
+    let service_did = server.service_did().to_string();
+    let space_uri =
+        format!("at:space/{owner_did}/blue.catbird.partridge.conversation/{CONV_ID}-sf");
+    let barrier = Arc::new(tokio::sync::Barrier::new(50));
+
+    let mut handles = Vec::with_capacity(50);
+    for i in 0..50usize {
+        let client = client.clone();
+        let owner_sk = Arc::clone(&owner_sk);
+        let owner_did = owner_did.clone();
+        let base_url = base_url.clone();
+        let service_did = service_did.clone();
+        let space_uri = space_uri.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let jwt = mint_owner_es256_bearer(
+                &owner_sk,
+                &owner_did,
+                &service_did,
+                "com.atproto.space.registerCapability",
+            );
+            barrier.wait().await;
+            client
+                .post(format!(
+                    "{base_url}/xrpc/com.atproto.space.registerCapability"
+                ))
+                .bearer_auth(&jwt)
+                .json(&json!({
+                    "space": space_uri,
+                    "capPubkeyHex": valid_cap_pubkey_hex((i + 1) as u8),
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+
+    for h in handles {
+        assert_eq!(h.await.unwrap(), 200);
+    }
+    assert_eq!(
+        fetch_count.load(Ordering::SeqCst),
+        1,
+        "50 concurrent uncached requests for the same DID must trigger exactly one HTTP fetch"
+    );
+
+    server.shutdown().await;
+    id_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spacesd_caps_global_did_fetch_concurrency_and_fails_fast_on_acquire_timeout() {
+    use atproto_spacesd::RemoteOwnerKeyResolverConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let max_concurrency = 3usize;
+    let config = RemoteOwnerKeyResolverConfig {
+        max_concurrency,
+        acquire_timeout: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let server = SpacesdServer::start_ephemeral_with_config("", ":memory:", config, None)
+        .await
+        .unwrap();
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_observed = Arc::new(AtomicUsize::new(0));
+    let mut id_handles = Vec::new();
+    let mut targets = Vec::new();
+
+    for i in 0..8usize {
+        let sk = SigningKeyPair::generate_p256().unwrap();
+        let pk_multibase = p256_multibase(&sk);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let did = format!("did:web:127.0.0.1%3A{}", addr.port());
+        let doc = json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#atproto"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": pk_multibase,
+            }],
+            "service": [],
+        });
+        let active_clone = Arc::clone(&active);
+        let max_clone = Arc::clone(&max_observed);
+        let app = axum::Router::new().route(
+            "/.well-known/did.json",
+            axum::routing::get(move || {
+                let active = Arc::clone(&active_clone);
+                let max_observed = Arc::clone(&max_clone);
+                let doc = doc.clone();
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_observed.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    axum::Json(doc)
+                }
+            }),
+        );
+        id_handles.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+        targets.push((i, did, sk));
+    }
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base_url = server.base_url().to_string();
+    let service_did = server.service_did().to_string();
+    let barrier = Arc::new(tokio::sync::Barrier::new(targets.len()));
+
+    let mut req_handles = Vec::new();
+    for (i, did, sk) in targets {
+        let client = client.clone();
+        let base_url = base_url.clone();
+        let service_did = service_did.clone();
+        let barrier = Arc::clone(&barrier);
+        req_handles.push(tokio::spawn(async move {
+            let jwt = mint_owner_es256_bearer(
+                &sk,
+                &did,
+                &service_did,
+                "com.atproto.space.registerCapability",
+            );
+            let space_uri = format!("at:space/{did}/blue.catbird.partridge.conversation/slow-{i}");
+            barrier.wait().await;
+            let start = Instant::now();
+            let status = client
+                .post(format!(
+                    "{base_url}/xrpc/com.atproto.space.registerCapability"
+                ))
+                .bearer_auth(&jwt)
+                .json(&json!({
+                    "space": space_uri,
+                    "capPubkeyHex": valid_cap_pubkey_hex((i + 10) as u8),
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            (status, start.elapsed())
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut fast_fail_count = 0usize;
+    for h in req_handles {
+        let (status, elapsed) = h.await.unwrap();
+        if status == 200 {
+            ok_count += 1;
+        } else {
+            assert_eq!(status, 401);
+            assert!(
+                elapsed < Duration::from_millis(320),
+                "excess request should fail fast on acquire timeout, took {elapsed:?}"
+            );
+            fast_fail_count += 1;
+        }
+    }
+
+    assert_eq!(ok_count, max_concurrency);
+    assert_eq!(fast_fail_count, 5);
+    assert!(
+        max_observed.load(Ordering::SeqCst) <= max_concurrency,
+        "concurrent outbound DID fetches must never exceed configured limit"
+    );
+
+    server.shutdown().await;
+    for h in id_handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn spacesd_negatively_caches_timeout_non200_invalid_json_and_missing_key_did_fetches() {
+    use atproto_spacesd::RemoteOwnerKeyResolverConfig;
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let config = RemoteOwnerKeyResolverConfig {
+        negative_ttl: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let server = SpacesdServer::start_ephemeral_with_config(
+        "",
+        ":memory:",
+        config,
+        Some(Duration::from_millis(150)),
+    )
+    .await
+    .unwrap();
+
+    // Helper to spawn a failing did:web host and verify 3 requests issue only 1 HTTP call.
+    async fn spawn_host<F, Fut>(
+        handler: F,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn() -> Fut + Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (StatusCode, String)> + Send + 'static,
+    {
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&count);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let did = format!("did:web:127.0.0.1%3A{}", addr.port());
+        let app = axum::Router::new().route(
+            "/.well-known/did.json",
+            axum::routing::get(move || {
+                let count = Arc::clone(&count_clone);
+                let handler = handler.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    handler().await
+                }
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (did, count, handle)
+    }
+
+    let (timeout_did, timeout_count, h1) = spawn_host(|| async {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        (StatusCode::OK, "{}".to_string())
+    })
+    .await;
+    let (status_did, status_count, h2) =
+        spawn_host(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_string()) }).await;
+    let (badjson_did, badjson_count, h3) =
+        spawn_host(|| async { (StatusCode::OK, "{not-valid-json".to_string()) }).await;
+
+    let nokey_count = Arc::new(AtomicUsize::new(0));
+    let nokey_count_clone = Arc::clone(&nokey_count);
+    let nokey_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nokey_addr = nokey_listener.local_addr().unwrap();
+    let nokey_did = format!("did:web:127.0.0.1%3A{}", nokey_addr.port());
+    let nokey_doc = json!({
+        "id": nokey_did,
+        "verificationMethod": [],
+        "service": [],
+    });
+    let nokey_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let count = Arc::clone(&nokey_count_clone);
+            let doc = nokey_doc.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                axum::Json(doc)
+            }
+        }),
+    );
+    let h4 = tokio::spawn(async move {
+        let _ = axum::serve(nokey_listener, nokey_app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let sk = SigningKeyPair::generate_p256().unwrap();
+
+    for (label, did, count) in [
+        ("timeout", timeout_did, timeout_count),
+        ("non-200", status_did, status_count),
+        ("invalid-json", badjson_did, badjson_count),
+        ("missing-key", nokey_did, nokey_count),
+    ] {
+        for _ in 0..3 {
+            let jwt = mint_owner_es256_bearer(
+                &sk,
+                &did,
+                server.service_did(),
+                "com.atproto.space.registerCapability",
+            );
+            let resp = client
+                .post(format!(
+                    "{}/xrpc/com.atproto.space.registerCapability",
+                    server.base_url()
+                ))
+                .bearer_auth(&jwt)
+                .json(&json!({
+                    "space": format!("at:space/{did}/blue.catbird.partridge.conversation/neg"),
+                    "capPubkeyHex": valid_cap_pubkey_hex(0x55),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 401, "{label} must return 401");
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "{label} failure must be negatively cached so subsequent requests issue 0 HTTP calls"
+        );
+    }
+
+    server.shutdown().await;
+    h1.abort();
+    h2.abort();
+    h3.abort();
+    h4.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spacesd_probationary_flood_of_2000_unauthenticated_dids_does_not_evict_protected_owner() {
+    use atproto_spacesd::RemoteOwnerKeyResolverConfig;
+    use axum::extract::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let config = RemoteOwnerKeyResolverConfig {
+        protected_capacity: 16,
+        probationary_capacity: 64,
+        max_concurrency: 32,
+        max_inflight: 64,
+        ..Default::default()
+    };
+    let server = SpacesdServer::start_ephemeral_with_config("", ":memory:", config, None)
+        .await
+        .unwrap();
+
+    // Legitimate owner DID host.
+    let owner_sk = SigningKeyPair::generate_p256().unwrap();
+    let owner_pk_multibase = p256_multibase(&owner_sk);
+    let owner_fetch_count = Arc::new(AtomicUsize::new(0));
+    let owner_fetch_clone = Arc::clone(&owner_fetch_count);
+    let owner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let owner_addr = owner_listener.local_addr().unwrap();
+    let owner_did = format!("did:web:127.0.0.1%3A{}", owner_addr.port());
+    let owner_doc = json!({
+        "id": owner_did,
+        "verificationMethod": [{
+            "id": format!("{owner_did}#atproto"),
+            "type": "Multikey",
+            "controller": owner_did,
+            "publicKeyMultibase": owner_pk_multibase,
+        }],
+        "service": [],
+    });
+    let owner_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let count = Arc::clone(&owner_fetch_clone);
+            let doc = owner_doc.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                axum::Json(doc)
+            }
+        }),
+    );
+    let owner_handle = tokio::spawn(async move {
+        let _ = axum::serve(owner_listener, owner_app).await;
+    });
+
+    // Single attacker DID host serving 2,000 distinct path-scoped did:web documents.
+    let flood_doc_sk = SigningKeyPair::generate_p256().unwrap();
+    let flood_doc_pk = Arc::new(p256_multibase(&flood_doc_sk));
+    let flood_forged_sk = Arc::new(SigningKeyPair::generate_p256().unwrap());
+    let flood_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flood_addr = flood_listener.local_addr().unwrap();
+    let flood_port = flood_addr.port();
+    let flood_pk_clone = Arc::clone(&flood_doc_pk);
+    let flood_app = axum::Router::new().route(
+        "/{segment}/did.json",
+        axum::routing::get(move |Path(segment): Path<String>| {
+            let pk = Arc::clone(&flood_pk_clone);
+            async move {
+                let did = format!("did:web:127.0.0.1%3A{flood_port}:{segment}");
+                axum::Json(json!({
+                    "id": did,
+                    "verificationMethod": [{
+                        "id": format!("{did}#atproto"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": *pk,
+                    }],
+                    "service": [],
+                }))
+            }
+        }),
+    );
+    let flood_handle = tokio::spawn(async move {
+        let _ = axum::serve(flood_listener, flood_app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let space_uri = format!("at:space/{owner_did}/blue.catbird.partridge.conversation/protected-1");
+
+    // 1. Legitimate owner authenticates -> promoted to protected tier.
+    let owner_jwt_1 = mint_owner_es256_bearer(
+        &owner_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&owner_jwt_1)
+        .json(&json!({
+            "space": space_uri,
+            "capPubkeyHex": valid_cap_pubkey_hex(0x11),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(owner_fetch_count.load(Ordering::SeqCst), 1);
+
+    // 2. Flood 2,000 distinct unauthenticated DIDs (valid DID docs, invalid JWT signatures).
+    let base_url = server.base_url().to_string();
+    let service_did = server.service_did().to_string();
+    let sem = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut flood_tasks = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let client = client.clone();
+        let base_url = base_url.clone();
+        let service_did = service_did.clone();
+        let forged_sk = Arc::clone(&flood_forged_sk);
+        flood_tasks.push(tokio::spawn(async move {
+            let _permit = permit;
+            let did = format!("did:web:127.0.0.1%3A{flood_port}:flood-{i}");
+            let jwt = mint_owner_es256_bearer(
+                &forged_sk,
+                &did,
+                &service_did,
+                "com.atproto.space.registerCapability",
+            );
+            let resp = client
+                .post(format!(
+                    "{base_url}/xrpc/com.atproto.space.registerCapability"
+                ))
+                .bearer_auth(&jwt)
+                .json(&json!({
+                    "space": format!("at:space/{did}/blue.catbird.partridge.conversation/flood"),
+                    "capPubkeyHex": valid_cap_pubkey_hex(0x22),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 401);
+        }));
+    }
+    for t in flood_tasks {
+        t.await.unwrap();
+    }
+
+    // 3. Legitimate owner authenticates again -> must succeed from protected cache with 0 refetches.
+    let owner_jwt_2 = mint_owner_es256_bearer(
+        &owner_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    let resp2 = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.registerCapability",
+            server.base_url()
+        ))
+        .bearer_auth(&owner_jwt_2)
+        .json(&json!({
+            "space": space_uri,
+            "capPubkeyHex": valid_cap_pubkey_hex(0x12),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    assert_eq!(
+        owner_fetch_count.load(Ordering::SeqCst),
+        1,
+        "verified owner in protected tier must not be evicted by 2,000 probationary DID insertions"
+    );
+
+    server.shutdown().await;
+    owner_handle.abort();
+    flood_handle.abort();
+}
+
+#[tokio::test]
+async fn spacesd_invalid_signature_after_cooldown_triggers_one_refresh_and_resets_cooldown_on_success_and_failure(
+) {
+    use atproto_spacesd::RemoteOwnerKeyResolverConfig;
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let config = RemoteOwnerKeyResolverConfig {
+        refresh_cooldown: Duration::from_millis(120),
+        ..Default::default()
+    };
+    let server = SpacesdServer::start_ephemeral_with_config("", ":memory:", config, None)
+        .await
+        .unwrap();
+
+    let owner_sk = SigningKeyPair::generate_p256().unwrap();
+    let forged_sk = SigningKeyPair::generate_p256().unwrap();
+    let owner_pk_multibase = p256_multibase(&owner_sk);
+
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let fail_mode = Arc::new(AtomicBool::new(false));
+    let fetch_count_clone = Arc::clone(&fetch_count);
+    let fail_mode_clone = Arc::clone(&fail_mode);
+
+    let id_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id_addr = id_listener.local_addr().unwrap();
+    let owner_did = format!("did:web:127.0.0.1%3A{}", id_addr.port());
+    let did_doc = json!({
+        "id": owner_did,
+        "verificationMethod": [{
+            "id": format!("{owner_did}#atproto"),
+            "type": "Multikey",
+            "controller": owner_did,
+            "publicKeyMultibase": owner_pk_multibase,
+        }],
+        "service": [],
+    });
+    let id_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || {
+            let count = Arc::clone(&fetch_count_clone);
+            let fail = Arc::clone(&fail_mode_clone);
+            let doc = did_doc.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                if fail.load(Ordering::SeqCst) {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily down".to_string(),
+                    )
+                } else {
+                    (StatusCode::OK, doc.to_string())
+                }
+            }
+        }),
+    );
+    let id_handle = tokio::spawn(async move {
+        let _ = axum::serve(id_listener, id_app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let space_uri = format!("at:space/{owner_did}/blue.catbird.partridge.conversation/cooldown");
+
+    let send_reg = |jwt: String, cap_byte: u8| {
+        let client = client.clone();
+        let base = server.base_url().to_string();
+        let space_uri = space_uri.clone();
+        async move {
+            client
+                .post(format!("{base}/xrpc/com.atproto.space.registerCapability"))
+                .bearer_auth(&jwt)
+                .json(&json!({
+                    "space": space_uri,
+                    "capPubkeyHex": valid_cap_pubkey_hex(cap_byte),
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // 1. Valid owner request seeds protected cache (1 fetch).
+    let valid_jwt_1 = mint_owner_es256_bearer(
+        &owner_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(send_reg(valid_jwt_1, 0x01).await, 200);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+    // 2. After cooldown expires, forged request triggers 1 refresh that FAILS (503).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fail_mode.store(true, Ordering::SeqCst);
+    let forged_1 = mint_owner_es256_bearer(
+        &forged_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(send_reg(forged_1, 0x02).await, 401);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+
+    // 3. Immediate consecutive forged request must NOT refetch (cooldown reset on failure).
+    let forged_2 = mint_owner_es256_bearer(
+        &forged_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(send_reg(forged_2, 0x03).await, 401);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+
+    // 4. Legitimate owner still authenticates from protected cache with 0 fetches despite failed refresh.
+    let valid_jwt_2 = mint_owner_es256_bearer(
+        &owner_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(send_reg(valid_jwt_2, 0x04).await, 200);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+
+    // 5. After cooldown expires again, forged request triggers 1 refresh that SUCCEEDS with unchanged keys.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fail_mode.store(false, Ordering::SeqCst);
+    let forged_3 = mint_owner_es256_bearer(
+        &forged_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(send_reg(forged_3, 0x05).await, 401);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 3);
+
+    // 6. Immediate consecutive forged request must NOT refetch (cooldown reset on unchanged-key success).
+    let forged_4 = mint_owner_es256_bearer(
+        &forged_sk,
+        &owner_did,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(send_reg(forged_4, 0x06).await, 401);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 3);
+
+    server.shutdown().await;
+    id_handle.abort();
 }

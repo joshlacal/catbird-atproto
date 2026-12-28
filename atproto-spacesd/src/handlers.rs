@@ -26,7 +26,8 @@ use petrel_spaces::{
     SpaceMacHeaders,
 };
 use rusqlite::{params, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -84,6 +85,8 @@ fn apply_mac_headers(
 }
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_LIST_RECORDS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const LIST_RECORD_ROW_JSON_OVERHEAD_BYTES: usize = 64;
 const EMPTY_SPACE_SNAPSHOT_REV: &str = "2222222222222";
 
 pub(crate) async fn did_document(State(state): State<Arc<SpacesdState>>) -> Response {
@@ -1129,7 +1132,7 @@ async fn list_records_inner(
     let repo_db = repo.to_string();
     let collection_db = collection_filter.map(str::to_string);
     let cursor_db = cursor;
-    let rows = state
+    let page = state
         .db
         .read(move |db| {
             query_list_records_page(
@@ -1145,46 +1148,63 @@ async fn list_records_inner(
         })
         .await?;
 
-    let out = tokio::task::spawn_blocking(move || -> Result<Value, SpacesdError> {
-        let has_more = rows.len() > limit;
-        let take_len = rows.len().min(limit);
-        let next_cursor = if has_more {
-            rows.get(take_len.saturating_sub(1))
+    let out = tokio::task::spawn_blocking(move || -> Result<ListRecordsResponse, SpacesdError> {
+        let next_cursor = if page.has_more {
+            page.rows
+                .last()
                 .map(|r| encode_record_cursor(&r.collection, &r.rkey))
         } else {
             None
         };
 
-        let mut records = Vec::with_capacity(take_len);
-        for row in rows.into_iter().take(take_len) {
-            let cid_str = row
+        let mut records = Vec::with_capacity(page.rows.len());
+        for row in page.rows {
+            let cid = row
                 .cid
                 .ok_or_else(|| SpacesdError::Internal("stored live record missing cid".into()))?;
-            let mut obj = json!({
-                "cid": cid_str,
-                "collection": row.collection,
-                "rkey": row.rkey,
-                "rev": row.rev,
+            let value = row
+                .record_json
+                .map(|record_json| {
+                    RawValue::from_string(record_json).map_err(|e| {
+                        SpacesdError::Internal(format!("stored record JSON invalid: {e}"))
+                    })
+                })
+                .transpose()?;
+            records.push(ListedRecordResponse {
+                cid,
+                collection: row.collection,
+                rkey: row.rkey,
+                rev: row.rev,
+                value,
             });
-            if let Some(record_json) = row.record_json {
-                let val: Value = serde_json::from_str(&record_json).map_err(|e| {
-                    SpacesdError::Internal(format!("stored record JSON invalid: {e}"))
-                })?;
-                obj["value"] = val;
-            }
-            records.push(obj);
         }
 
-        let mut out = json!({ "records": records });
-        if let Some(c) = next_cursor {
-            out["cursor"] = json!(c);
-        }
-        Ok(out)
+        Ok(ListRecordsResponse {
+            records,
+            cursor: next_cursor,
+        })
     })
     .await
     .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))??;
 
     Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+#[derive(Serialize)]
+struct ListRecordsResponse {
+    records: Vec<ListedRecordResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ListedRecordResponse {
+    cid: String,
+    collection: String,
+    rkey: String,
+    rev: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Box<RawValue>>,
 }
 
 struct ListedRecordRow {
@@ -1193,6 +1213,52 @@ struct ListedRecordRow {
     cid: Option<String>,
     rev: String,
     record_json: Option<String>,
+}
+
+impl ListedRecordRow {
+    fn estimated_response_bytes(&self) -> usize {
+        LIST_RECORD_ROW_JSON_OVERHEAD_BYTES
+            .saturating_add(self.collection.len())
+            .saturating_add(self.rkey.len())
+            .saturating_add(self.cid.as_deref().map_or(0, str::len))
+            .saturating_add(self.rev.len())
+            .saturating_add(self.record_json.as_deref().map_or(0, str::len))
+    }
+}
+
+struct ListRecordsPage {
+    rows: Vec<ListedRecordRow>,
+    has_more: bool,
+}
+
+fn collect_list_records_page<I>(
+    mapped: I,
+    limit: usize,
+    max_response_bytes: usize,
+) -> Result<ListRecordsPage, SpacesdError>
+where
+    I: Iterator<Item = rusqlite::Result<ListedRecordRow>>,
+{
+    let mut rows = Vec::with_capacity(limit.min(64));
+    let mut cumulative_bytes = 0usize;
+    let mut has_more = false;
+
+    for item in mapped {
+        let row = item?;
+        if rows.len() >= limit {
+            has_more = true;
+            break;
+        }
+        let row_bytes = row.estimated_response_bytes();
+        if !rows.is_empty() && cumulative_bytes.saturating_add(row_bytes) > max_response_bytes {
+            has_more = true;
+            break;
+        }
+        cumulative_bytes = cumulative_bytes.saturating_add(row_bytes);
+        rows.push(row);
+    }
+
+    Ok(ListRecordsPage { rows, has_more })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1205,7 +1271,32 @@ fn query_list_records_page(
     reverse: bool,
     exclude_values: bool,
     limit: usize,
-) -> Result<Vec<ListedRecordRow>, SpacesdError> {
+) -> Result<ListRecordsPage, SpacesdError> {
+    query_list_records_page_with_budget(
+        db,
+        space_uri,
+        repo,
+        collection_filter,
+        cursor,
+        reverse,
+        exclude_values,
+        limit,
+        MAX_LIST_RECORDS_RESPONSE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_list_records_page_with_budget(
+    db: &rusqlite::Connection,
+    space_uri: &str,
+    repo: &str,
+    collection_filter: Option<&str>,
+    cursor: Option<(&str, &str)>,
+    reverse: bool,
+    exclude_values: bool,
+    limit: usize,
+    max_response_bytes: usize,
+) -> Result<ListRecordsPage, SpacesdError> {
     let sql_limit = (limit + 1) as i64;
     let select_cols = if exclude_values {
         "SELECT collection, rkey, cid, rev"
@@ -1242,7 +1333,10 @@ fn query_list_records_page(
                 } else if (!reverse && c_col < col) || (reverse && c_col > col) {
                     None
                 } else {
-                    return Ok(Vec::new());
+                    return Ok(ListRecordsPage {
+                        rows: Vec::new(),
+                        has_more: false,
+                    });
                 }
             }
         };
@@ -1257,11 +1351,7 @@ fn query_list_records_page(
             let mut stmt = db.prepare(&sql)?;
             let mapped =
                 stmt.query_map(params![space_uri, repo, col, c_rkey, sql_limit], map_row)?;
-            let mut out = Vec::with_capacity(limit + 1);
-            for item in mapped {
-                out.push(item?);
-            }
-            return Ok(out);
+            return collect_list_records_page(mapped, limit, max_response_bytes);
         }
         let sql = format!(
             "{select_cols}
@@ -1272,11 +1362,7 @@ fn query_list_records_page(
         );
         let mut stmt = db.prepare(&sql)?;
         let mapped = stmt.query_map(params![space_uri, repo, col, sql_limit], map_row)?;
-        let mut out = Vec::with_capacity(limit + 1);
-        for item in mapped {
-            out.push(item?);
-        }
-        return Ok(out);
+        return collect_list_records_page(mapped, limit, max_response_bytes);
     }
 
     if let Some((c_col, c_rkey)) = cursor {
@@ -1289,11 +1375,7 @@ fn query_list_records_page(
         );
         let mut stmt = db.prepare(&sql)?;
         let mapped = stmt.query_map(params![space_uri, repo, c_col, c_rkey, sql_limit], map_row)?;
-        let mut out = Vec::with_capacity(limit + 1);
-        for item in mapped {
-            out.push(item?);
-        }
-        return Ok(out);
+        return collect_list_records_page(mapped, limit, max_response_bytes);
     }
 
     let sql = format!(
@@ -1305,11 +1387,7 @@ fn query_list_records_page(
     );
     let mut stmt = db.prepare(&sql)?;
     let mapped = stmt.query_map(params![space_uri, repo, sql_limit], map_row)?;
-    let mut out = Vec::with_capacity(limit + 1);
-    for item in mapped {
-        out.push(item?);
-    }
-    Ok(out)
+    collect_list_records_page(mapped, limit, max_response_bytes)
 }
 
 fn encode_record_cursor(collection: &str, rkey: &str) -> String {
@@ -2052,5 +2130,333 @@ mod tests {
                 .unwrap();
         assert_eq!(list_body["records"][0]["cid"], expected_cid);
         assert_eq!(list_body["records"][0]["value"], json!({"floatVal": 1.5}));
+    }
+
+    #[tokio::test]
+    async fn list_records_enforces_byte_budget_and_paginates_multi_megabyte_results() {
+        let state = SpacesdState::new("did:web:test.example", SpacesdDb::Memory).unwrap();
+        let space =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-budget";
+        let alice = "did:plc:alice00000000000000000000";
+        let collection = "blue.catbird.partridge.batch";
+
+        // Insert 5 records of ~950 KiB each (~4.75 MiB total > 4 MiB byte budget).
+        let payload = "a".repeat(950 * 1024);
+        let mut expected_rkeys = Vec::new();
+        let mut expected_cids = Vec::new();
+        {
+            let mut db = state.db.writer_lock();
+            for i in 1..=5u64 {
+                let rkey = format!("3l2aaaaaaaaa{i}");
+                let (record_json, cid) =
+                    validate_and_cid_record(&json!({ "seq": i, "pad": payload })).unwrap();
+                expected_rkeys.push(rkey.clone());
+                expected_cids.push(cid.to_string());
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                apply_materialized_record_mutation(
+                    &tx,
+                    space,
+                    alice,
+                    collection,
+                    &rkey,
+                    (1_700_000_000 + i) as i64,
+                    1_700_000_000 + i,
+                    None,
+                    RecordMutation::Put { record_json, cid },
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+        }
+
+        let now = now_unix_u64();
+        let eph = SigningKeyPair::generate_p256().unwrap();
+        let kid = eph.did_key().unwrap();
+        let iss_did = Did::parse(&state.service_did).unwrap();
+        let space_ref = SpaceRef::parse(space).unwrap();
+        let cred = mint_credential_token(
+            &state.signing_key,
+            &iss_did,
+            &space_ref,
+            &kid,
+            now as i64,
+            (now + 300) as i64,
+            Some("unit-budget-cred"),
+            Some("#atproto"),
+        )
+        .unwrap();
+        state
+            .record_credential_binding("unit-budget-cred", space, None, now + 300, now)
+            .await
+            .unwrap();
+
+        // Forward pagination with limit=1000 must split across multiple pages due to byte budget.
+        let mut got_rkeys = Vec::new();
+        let mut got_cids = Vec::new();
+        let mut pages = 0usize;
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut headers = HeaderMap::new();
+            petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
+                .unwrap()
+                .apply_to_header_map(&mut headers)
+                .unwrap();
+            let mut q = BTreeMap::new();
+            q.insert("space".into(), space.into());
+            q.insert("repo".into(), alice.into());
+            q.insert("limit".into(), "1000".into());
+            if let Some(c) = &cursor {
+                q.insert("cursor".into(), c.clone());
+            }
+            let resp = list_records_inner(&state, &headers, &q).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let raw_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                raw_bytes.len() <= MAX_LIST_RECORDS_RESPONSE_BYTES + 1024,
+                "page exceeded response byte budget: {} bytes",
+                raw_bytes.len()
+            );
+            let body: Value = serde_json::from_slice(&raw_bytes).unwrap();
+            let recs = body["records"].as_array().unwrap();
+            assert!(!recs.is_empty());
+            for rec in recs {
+                got_rkeys.push(rec["rkey"].as_str().unwrap().to_string());
+                got_cids.push(rec["cid"].as_str().unwrap().to_string());
+                assert_eq!(rec["value"]["pad"].as_str().unwrap().len(), 950 * 1024);
+            }
+            pages += 1;
+            cursor = body["cursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages, 2, "5 x ~950 KiB records should split into 2 pages");
+        assert_eq!(got_rkeys, expected_rkeys);
+        assert_eq!(got_cids, expected_cids);
+
+        // Reverse pagination with limit=1000 must also split cleanly and preserve descending order.
+        let mut got_rev_rkeys = Vec::new();
+        let mut rev_pages = 0usize;
+        let mut rev_cursor: Option<String> = None;
+        loop {
+            let mut headers = HeaderMap::new();
+            petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
+                .unwrap()
+                .apply_to_header_map(&mut headers)
+                .unwrap();
+            let mut q = BTreeMap::new();
+            q.insert("space".into(), space.into());
+            q.insert("repo".into(), alice.into());
+            q.insert("limit".into(), "1000".into());
+            q.insert("reverse".into(), "true".into());
+            if let Some(c) = &rev_cursor {
+                q.insert("cursor".into(), c.clone());
+            }
+            let resp = list_records_inner(&state, &headers, &q).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            for rec in body["records"].as_array().unwrap() {
+                got_rev_rkeys.push(rec["rkey"].as_str().unwrap().to_string());
+            }
+            rev_pages += 1;
+            rev_cursor = body["cursor"].as_str().map(str::to_string);
+            if rev_cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(rev_pages, 2);
+        let mut expected_rev = expected_rkeys.clone();
+        expected_rev.reverse();
+        assert_eq!(got_rev_rkeys, expected_rev);
+
+        // excludeValues=true skips record_json so all 5 records fit in a single page with no cursor.
+        let mut headers = HeaderMap::new();
+        petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
+            .unwrap()
+            .apply_to_header_map(&mut headers)
+            .unwrap();
+        let mut q = BTreeMap::new();
+        q.insert("space".into(), space.into());
+        q.insert("repo".into(), alice.into());
+        q.insert("limit".into(), "1000".into());
+        q.insert("excludeValues".into(), "true".into());
+        let resp = list_records_inner(&state, &headers, &q).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(body.get("cursor").is_none());
+        let recs = body["records"].as_array().unwrap();
+        assert_eq!(recs.len(), 5);
+        for rec in recs {
+            assert!(rec.get("value").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn list_records_single_max_size_record_makes_forward_progress() {
+        let state = SpacesdState::new("did:web:test.example", SpacesdDb::Memory).unwrap();
+        let space =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-maxrec";
+        let alice = "did:plc:alice00000000000000000000";
+        let collection = "blue.catbird.partridge.batch";
+
+        // Build two records right at MAX_RECORD_BYTES (~1 MiB).
+        let pad_len = MAX_RECORD_BYTES - 32;
+        let pad = "b".repeat(pad_len);
+        {
+            let mut db = state.db.writer_lock();
+            for i in 1..=2u64 {
+                let rkey = format!("3l2bbbbbbbbb{i}");
+                let (record_json, cid) =
+                    validate_and_cid_record(&json!({ "seq": i, "p": pad })).unwrap();
+                assert!(record_json.len() <= MAX_RECORD_BYTES);
+                assert!(record_json.len() > MAX_RECORD_BYTES - 64);
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                apply_materialized_record_mutation(
+                    &tx,
+                    space,
+                    alice,
+                    collection,
+                    &rkey,
+                    (1_700_000_000 + i) as i64,
+                    1_700_000_000 + i,
+                    None,
+                    RecordMutation::Put { record_json, cid },
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+        }
+
+        // Even with a budget smaller than a single 1 MiB record, the first row is always returned
+        // with has_more=true so pagination makes forward progress without stalling.
+        let page1 = state
+            .db
+            .read({
+                let space = space.to_string();
+                let alice = alice.to_string();
+                move |db| {
+                    query_list_records_page_with_budget(
+                        db,
+                        &space,
+                        &alice,
+                        None,
+                        None,
+                        false,
+                        false,
+                        10,
+                        512 * 1024,
+                    )
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(page1.rows.len(), 1);
+        assert_eq!(page1.rows[0].rkey, "3l2bbbbbbbbb1");
+        assert!(page1.has_more);
+
+        let cursor_col = page1.rows[0].collection.clone();
+        let cursor_rkey = page1.rows[0].rkey.clone();
+        let page2 = state
+            .db
+            .read({
+                let space = space.to_string();
+                let alice = alice.to_string();
+                move |db| {
+                    query_list_records_page_with_budget(
+                        db,
+                        &space,
+                        &alice,
+                        None,
+                        Some((cursor_col.as_str(), cursor_rkey.as_str())),
+                        false,
+                        false,
+                        10,
+                        512 * 1024,
+                    )
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(page2.rows.len(), 1);
+        assert_eq!(page2.rows[0].rkey, "3l2bbbbbbbbb2");
+        assert!(!page2.has_more);
+    }
+
+    #[tokio::test]
+    async fn list_records_rejects_corrupt_stored_json_when_values_included() {
+        let state = SpacesdState::new("did:web:test.example", SpacesdDb::Memory).unwrap();
+        let space =
+            "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-corrupt";
+        let alice = "did:plc:alice00000000000000000000";
+
+        let (record_json, cid) = validate_and_cid_record(&json!({"msg": "ok"})).unwrap();
+        {
+            let mut db = state.db.writer_lock();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            apply_materialized_record_mutation(
+                &tx,
+                space,
+                alice,
+                "blue.catbird.partridge.batch",
+                "3l2ccccccccc1",
+                1_700_000_001,
+                1_700_000_001,
+                None,
+                RecordMutation::Put { record_json, cid },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            db.execute(
+                "UPDATE space_records SET record_json = 'NOT_VALID_JSON{{{' WHERE rkey = '3l2ccccccccc1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let now = now_unix_u64();
+        let eph = SigningKeyPair::generate_p256().unwrap();
+        let kid = eph.did_key().unwrap();
+        let iss_did = Did::parse(&state.service_did).unwrap();
+        let space_ref = SpaceRef::parse(space).unwrap();
+        let cred = mint_credential_token(
+            &state.signing_key,
+            &iss_did,
+            &space_ref,
+            &kid,
+            now as i64,
+            (now + 300) as i64,
+            Some("unit-corrupt-cred"),
+            Some("#atproto"),
+        )
+        .unwrap();
+        state
+            .record_credential_binding("unit-corrupt-cred", space, None, now + 300, now)
+            .await
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
+            .unwrap()
+            .apply_to_header_map(&mut headers)
+            .unwrap();
+        let mut q = BTreeMap::new();
+        q.insert("space".into(), space.into());
+        q.insert("repo".into(), alice.into());
+        let err = list_records_inner(&state, &headers, &q)
+            .await
+            .expect_err("corrupt stored JSON must fail when excludeValues=false");
+        assert!(
+            matches!(err, SpacesdError::Internal(ref msg) if msg.contains("stored record JSON invalid")),
+            "expected Internal stored record JSON invalid error, got {err:?}"
+        );
     }
 }

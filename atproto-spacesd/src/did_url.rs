@@ -52,6 +52,98 @@ fn is_non_global_ipv6(v6: Ipv6Addr) -> bool {
         || v6.to_ipv4().is_some()
 }
 
+fn is_explicit_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(v4) => v4.is_loopback(),
+        url::Host::Ipv6(v6) => v6.is_loopback(),
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// Validate and normalize a Space service endpoint URL with optional explicit loopback opt-in.
+pub fn validate_service_endpoint_url(
+    raw: &str,
+    allow_insecure_loopback: bool,
+) -> Result<String, String> {
+    if raw.is_empty() || raw.contains('\\') || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(format!("invalid endpoint URL: {raw}"));
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| format!("invalid endpoint URL: {raw}"))?;
+    if parsed.cannot_be_a_base() {
+        return Err(format!("endpoint URL cannot be a base: {raw}"));
+    }
+    let authority_has_at = raw
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'))
+        .unwrap_or(false);
+    if authority_has_at || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("userinfo not allowed in endpoint URL: {raw}"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "query string and fragment not allowed in endpoint URL: {raw}"
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(allow_insecure_loopback && scheme == "http") {
+        return Err(format!("endpoint URL must use https://: {raw}"));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(format!("endpoint URL missing host: {raw}"));
+    };
+    let is_loopback = is_explicit_loopback_host(&host);
+    if scheme == "http" {
+        if !allow_insecure_loopback || !is_loopback {
+            return Err(format!(
+                "insecure http:// endpoint only allowed for explicit loopback hosts: {raw}"
+            ));
+        }
+        if parsed.port_or_known_default().is_none_or(|p| p == 0) {
+            return Err(format!("endpoint URL must use a non-zero port: {raw}"));
+        }
+    } else if allow_insecure_loopback && is_loopback {
+        if parsed.port_or_known_default().is_none_or(|p| p == 0) {
+            return Err(format!("endpoint URL must use a non-zero port: {raw}"));
+        }
+    } else {
+        if parsed.port().is_some() {
+            return Err(format!(
+                "non-443 port not allowed in public endpoint URL: {raw}"
+            ));
+        }
+        match host {
+            url::Host::Ipv4(v4) => {
+                if is_non_global_ip(IpAddr::V4(v4)) {
+                    return Err(format!(
+                        "non-global IPv4 address not allowed in endpoint URL: {raw}"
+                    ));
+                }
+            }
+            url::Host::Ipv6(v6) => {
+                if is_non_global_ip(IpAddr::V6(v6)) {
+                    return Err(format!(
+                        "non-global IPv6 address not allowed in endpoint URL: {raw}"
+                    ));
+                }
+            }
+            url::Host::Domain(domain) => {
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                let labels: Vec<&str> = lower.split('.').collect();
+                if labels.len() < 2
+                    || labels.iter().any(|l| l.is_empty())
+                    || labels.first().copied() == Some("localhost")
+                    || labels.last().is_some_and(|tld| RESERVED_TLDS.contains(tld))
+                {
+                    return Err(format!(
+                        "loopback, private, single-label, or reserved host not allowed in endpoint URL: {raw}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// Validate `did` (`did:plc:` or `did:web:`) and compute its DID document resolution URL.
 pub fn did_resolution_url(
     did: &str,

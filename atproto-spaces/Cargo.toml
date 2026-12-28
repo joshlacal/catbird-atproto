@@ -2,6 +2,7 @@
 name = "atproto-spaces"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "WASM-compatible ATProto Spaces (Proposal 0016 / atproto#5187) cryptography, tokens, STAR-lite, sync engine, and SpaceHost"
 
 [features]
@@ -9,37 +10,37 @@ default = ["send"]
 send = []
 
 [dependencies]
-async-trait = "0.1"
-base64 = "0.22"
-blake3 = "1"
-bytes = { version = "1", features = ["serde"] }
-petrel-core = { path = "../../Petrel/rust/petrel-core" }
-petrel-api = { path = "../../Petrel/rust/petrel-api", default-features = false, features = ["com_atproto"] }
-ciborium = "0.2"
-cid = "0.11"
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
-hkdf = "0.12"
-hmac = "0.12"
-http = "1"
-ipld-core = "0.4"
-k256 = { version = "0.14", features = ["ecdsa"] }
-multibase = "0.9"
-multihash = "0.19.3"
-p256 = { version = "0.14", features = ["ecdsa", "pem", "ecdh"] }
-serde = { version = "1", features = ["derive"] }
-serde_bytes = "0.11"
-serde_ipld_dagcbor = "0.6"
-serde_json = "1"
-sha2 = "0.10"
-subtle = "2"
-thiserror = "1"
-url = "2"
-uuid = { version = "1", features = ["v4", "serde", "js"] }
-web-time = "1"
-zeroize = { version = "1", default-features = false }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+petrel-core = { workspace = true }
+petrel-api = { workspace = true }
+ciborium = { workspace = true }
+cid = { workspace = true }
+ed25519-dalek = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+ipld-core = { workspace = true }
+k256 = { workspace = true }
+multibase = { workspace = true }
+multihash = { workspace = true }
+p256 = { workspace = true, features = ["pem", "ecdh"] }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
+serde_ipld_dagcbor = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["serde", "js"] }
+web-time = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom = { workspace = true }
 
 [package.metadata.cargo-machete]
 # `serde_bytes` is referenced via `#[serde(with = "serde_bytes")]` in `src/star.rs`;

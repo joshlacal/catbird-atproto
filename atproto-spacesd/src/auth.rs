@@ -1,5 +1,4 @@
 use crate::capability::{MAX_COMPACT_JWT_BYTES, MAX_JTI_BYTES, SPACE_READ_CAP_TYP};
-use crate::did_url::did_resolution_url;
 use crate::{SpacesdError, SpacesdState};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
@@ -7,27 +6,24 @@ use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use petrel_core::Did;
 use petrel_crypto::{
     ATProtoJWTVerificationKey, PublicKey as PetrelPublicKey, ServiceAuthAudience, ServiceAuthError,
-    ServiceAuthKeyResolver, ServiceAuthMethodPolicy, ServiceAuthRequiredClaims,
-    ServiceAuthVerifier, ServiceAuthVerifierConfig,
+    ServiceAuthMethodPolicy, ServiceAuthRequiredClaims, ServiceAuthVerifier,
+    ServiceAuthVerifierConfig,
 };
 use petrel_spaces::{
-    check_presentation_replay, extract_signing_key, verify_http_signature_against_key,
-    CredentialClaims, SpaceDidDocument, SpaceError, CLIENT_ATTESTATION_JWT_TYP, CLOCK_SKEW_SECS,
-    CREDENTIAL_JWT_TYP, DELEGATION_JWT_TYP, MAX_CREDENTIAL_LIFETIME_SECS,
-    MAX_HTTP_SIGNATURE_AGE_SECS, MAX_HTTP_SIGNATURE_SKEW_SECS, MAX_NONCE_BYTES,
-    SPACE_AUDIENCE_HEADER,
+    check_presentation_replay, verify_http_signature_against_key, CredentialClaims, SpaceError,
+    CLIENT_ATTESTATION_JWT_TYP, CLOCK_SKEW_SECS, CREDENTIAL_JWT_TYP, DELEGATION_JWT_TYP,
+    MAX_CREDENTIAL_LIFETIME_SECS, MAX_HTTP_SIGNATURE_AGE_SECS, MAX_HTTP_SIGNATURE_SKEW_SECS,
+    MAX_NONCE_BYTES, SPACE_AUDIENCE_HEADER,
 };
 use rusqlite::{params, ErrorCode, TransactionBehavior};
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 const OWNER_JWT_MAX_LIFETIME_SECS: i64 = 60;
 const OWNER_JWT_MAX_CLOCK_SKEW_SECS: i64 = 30;
-const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
 
 fn is_valid_did(did: &str) -> bool {
     Did::parse(did).is_ok()
@@ -283,52 +279,13 @@ fn is_petrel_service_auth_typ(typ: Option<&str>) -> bool {
     }
 }
 
-/// Adapts `SpacesdState`'s pre-registered owner keys and `HttpDidResolver` to
-/// `petrel_crypto::ServiceAuthKeyResolver`.
-struct SpacesdServiceAuthKeyResolver<'a> {
-    state: &'a SpacesdState,
-    expected_alg: String,
-}
-
-impl ServiceAuthKeyResolver for SpacesdServiceAuthKeyResolver<'_> {
-    fn signing_key<'a>(
-        &'a self,
-        did: &'a str,
-        force_refresh: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<PetrelPublicKey, ServiceAuthError>> + Send + 'a>> {
-        Box::pin(async move {
-            if !force_refresh {
-                if let Some(keys) = self.state.owner_keys_for(did) {
-                    for entry in &keys {
-                        if let Some(pk) = entry.key.to_petrel_public_key() {
-                            if pk.jwt_algorithm() == self.expected_alg {
-                                return Ok(pk);
-                            }
-                        }
-                    }
-                }
-            }
-            let (keys, _) = resolve_remote_owner_keys(self.state, did, force_refresh)
-                .await
-                .map_err(|e| ServiceAuthError::KeyResolutionFailed {
-                    did: did.to_owned(),
-                    key_id: "#atproto".to_owned(),
-                    reason: e.to_string(),
-                })?;
-            for entry in &keys {
-                if let Some(pk) = entry.key.to_petrel_public_key() {
-                    if pk.jwt_algorithm() == self.expected_alg {
-                        return Ok(pk);
-                    }
-                }
-            }
-            Err(ServiceAuthError::KeyResolutionFailed {
-                did: did.to_owned(),
-                key_id: "#atproto".to_owned(),
-                reason: "DID document has no matching #atproto signing key".to_owned(),
-            })
-        })
-    }
+fn find_petrel_public_key(
+    keys: &[ResolvedOwnerKey],
+    expected_alg: &str,
+) -> Option<PetrelPublicKey> {
+    keys.iter()
+        .filter_map(|entry| entry.key.to_petrel_public_key())
+        .find(|pk| pk.jwt_algorithm() == expected_alg)
 }
 
 fn map_service_auth_error(err: ServiceAuthError) -> SpacesdError {
@@ -625,67 +582,96 @@ async fn verify_via_petrel_service_auth(
         ));
     }
 
-    let resolver = SpacesdServiceAuthKeyResolver {
-        state,
-        expected_alg: alg.to_owned(),
-    };
-    let mut candidate_keys = Vec::new();
-    if let Ok(pk) = resolver.signing_key(&issuer_did, false).await {
-        candidate_keys.push(pk);
-    }
-    let mut last_err = None;
     let now = UNIX_EPOCH + Duration::from_secs(u64::try_from(now_secs).unwrap_or(0));
     let method = ServiceAuthMethodPolicy::Exactly(expected_lxm.to_owned());
 
-    for force_refresh in [false, true] {
-        let key = if !force_refresh {
-            match candidate_keys.pop() {
-                Some(pk) => pk,
-                None => continue,
-            }
-        } else {
-            match resolver.signing_key(&issuer_did, true).await {
-                Ok(pk) => pk,
-                Err(err) => {
-                    last_err = Some(err);
-                    continue;
+    let verify_with_pk = |pk: PetrelPublicKey| {
+        let config = config.clone();
+        let issuer_did = issuer_did.clone();
+        let method = method.clone();
+        let fallback_exp = inspection.claims.exp;
+        async move {
+            let static_resolver = Arc::new(petrel_crypto::StaticServiceAuthKeyResolver::new(
+                std::iter::once((issuer_did, pk)).collect(),
+            ));
+            let verifier = ServiceAuthVerifier::from_config(config, static_resolver, None);
+            match verifier.verify_token_at(jwt, &method, now).await {
+                Ok(verified) => {
+                    let verified_jti = verified.nonce.ok_or_else(|| {
+                        SpacesdError::unauthorized("InvalidToken", "owner JWT missing jti")
+                    })?;
+                    let exp = verified
+                        .expires_at
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(fallback_exp);
+                    Ok(Ok(VerifiedOwnerProof {
+                        owner_did: verified.issuer,
+                        jti: verified_jti,
+                        exp,
+                    }))
                 }
+                Err(ServiceAuthError::InvalidSignature) => {
+                    Ok(Err(ServiceAuthError::InvalidSignature))
+                }
+                Err(err) => Err(map_service_auth_error(err)),
             }
-        };
-        let static_resolver = Arc::new(petrel_crypto::StaticServiceAuthKeyResolver::new(
-            std::iter::once((issuer_did.clone(), key)).collect(),
-        ));
-        let verifier = ServiceAuthVerifier::from_config(config.clone(), static_resolver, None);
-        match verifier.verify_token_at(jwt, &method, now).await {
-            Ok(verified) => {
-                let verified_jti = verified.nonce.ok_or_else(|| {
-                    SpacesdError::unauthorized("InvalidToken", "owner JWT missing jti")
-                })?;
-                let exp = verified
-                    .expires_at
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(inspection.claims.exp);
-                return Ok(VerifiedOwnerProof {
-                    owner_did: verified.issuer,
-                    jti: verified_jti,
-                    exp,
-                });
+        }
+    };
+
+    // 1. Check locally registered static owner keys first (unchanged behavior).
+    if let Some(keys) = state.owner_keys_for(&issuer_did) {
+        if let Some(pk) = find_petrel_public_key(&keys, alg) {
+            if let Ok(proof) = verify_with_pk(pk).await? {
+                return Ok(proof);
             }
-            Err(ServiceAuthError::InvalidSignature) if !force_refresh => {
-                last_err = Some(ServiceAuthError::InvalidSignature);
-                continue;
-            }
-            Err(err) => return Err(map_service_auth_error(err)),
         }
     }
 
-    Err(match last_err {
-        Some(err) => map_service_auth_error(err),
-        None => {
-            SpacesdError::unauthorized("InvalidToken", "owner JWT signature verification failed")
+    // 2. Resolve remote owner keys (singleflight + tiered positive/negative cache).
+    let (keys, from_cache) = resolve_remote_owner_keys(state, &issuer_did, false).await?;
+    let mut last_sig_err = false;
+    if let Some(pk) = find_petrel_public_key(&keys, alg) {
+        match verify_with_pk(pk).await? {
+            Ok(proof) => {
+                state
+                    .remote_owner_keys
+                    .promote_verified(&issuer_did, Arc::clone(&keys));
+                return Ok(proof);
+            }
+            Err(_) => {
+                last_sig_err = true;
+            }
         }
-    })
+    }
+    if !from_cache {
+        return Err(if last_sig_err {
+            map_service_auth_error(ServiceAuthError::InvalidSignature)
+        } else {
+            SpacesdError::unauthorized(
+                "InvalidToken",
+                "DID document has no matching #atproto signing key",
+            )
+        });
+    }
+
+    // 3. Cached key did not verify: attempt a cooldown-gated forced refresh.
+    let (fresh_keys, _) = resolve_remote_owner_keys(state, &issuer_did, true).await?;
+    let Some(pk) = find_petrel_public_key(&fresh_keys, alg) else {
+        return Err(SpacesdError::unauthorized(
+            "InvalidToken",
+            "DID document has no matching #atproto signing key",
+        ));
+    };
+    match verify_with_pk(pk).await? {
+        Ok(proof) => {
+            state
+                .remote_owner_keys
+                .promote_verified(&issuer_did, Arc::clone(&fresh_keys));
+            Ok(proof)
+        }
+        Err(err) => Err(map_service_auth_error(err)),
+    }
 }
 
 fn kid_matches(did: &str, jwt_kid: &str, key_kid: Option<&str>) -> bool {
@@ -738,6 +724,7 @@ async fn verify_with_owner_keys(
         return Ok(false);
     };
     if verify_against_resolved_keys(did, kid, &keys, alg, signing_input, sig_bytes) {
+        state.remote_owner_keys.promote_verified(did, keys);
         return Ok(true);
     }
     if !from_cache {
@@ -747,42 +734,18 @@ async fn verify_with_owner_keys(
     let Ok((fresh_keys, _)) = resolve_remote_owner_keys(state, did, true).await else {
         return Ok(false);
     };
-    Ok(verify_against_resolved_keys(
-        did,
-        kid,
-        &fresh_keys,
-        alg,
-        signing_input,
-        sig_bytes,
-    ))
-}
-
-async fn resolve_remote_owner_keys(
-    state: &SpacesdState,
-    did: &str,
-    force_refresh: bool,
-) -> Result<(Vec<ResolvedOwnerKey>, bool), SpacesdError> {
-    if let Some((cached_keys, refresh_eligible)) = state.cached_remote_owner_keys(did) {
-        if !force_refresh || !refresh_eligible {
-            return Ok((cached_keys, true));
-        }
+    if verify_against_resolved_keys(did, kid, &fresh_keys, alg, signing_input, sig_bytes) {
+        state.remote_owner_keys.promote_verified(did, fresh_keys);
+        return Ok(true);
     }
-    let fresh_keys = fetch_remote_owner_keys(state, did).await?;
-    Ok((fresh_keys, false))
+    Ok(false)
 }
 
-async fn fetch_remote_owner_keys(
-    state: &SpacesdState,
-    did: &str,
-) -> Result<Vec<ResolvedOwnerKey>, SpacesdError> {
-    let url = did_resolution_url(
-        did,
-        &state.plc_directory_url,
-        state.allow_insecure_http_did_web,
-    )
-    .map_err(|e| SpacesdError::unauthorized("InvalidToken", e.to_string()))?;
-    let mut resp = state
-        .http_client
+async fn fetch_did_document_bytes(
+    http_client: &reqwest::Client,
+    url: String,
+) -> Result<Vec<u8>, String> {
+    let mut resp = http_client
         .get(&url)
         .header(
             http::header::ACCEPT,
@@ -790,21 +753,15 @@ async fn fetch_remote_owner_keys(
         )
         .send()
         .await
-        .map_err(|e| SpacesdError::unauthorized("InvalidToken", format!("DID fetch: {e}")))?;
+        .map_err(|e| format!("DID fetch: {e}"))?;
     if !resp.status().is_success() {
-        return Err(SpacesdError::unauthorized(
-            "InvalidToken",
-            format!("DID resolution HTTP {}", resp.status().as_u16()),
-        ));
+        return Err(format!("DID resolution HTTP {}", resp.status().as_u16()));
     }
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_DID_DOCUMENT_BYTES as u64)
     {
-        return Err(SpacesdError::unauthorized(
-            "InvalidToken",
-            "DID document exceeds 256 KiB",
-        ));
+        return Err("DID document exceeds 256 KiB".to_string());
     }
     let initial_cap = resp
         .content_length()
@@ -812,40 +769,27 @@ async fn fetch_remote_owner_keys(
         .map(|len| len.min(MAX_DID_DOCUMENT_BYTES))
         .unwrap_or(4096);
     let mut bytes = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| SpacesdError::unauthorized("InvalidToken", format!("DID body: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("DID body: {e}"))? {
         if bytes.len().saturating_add(chunk.len()) > MAX_DID_DOCUMENT_BYTES {
-            return Err(SpacesdError::unauthorized(
-                "InvalidToken",
-                "DID document exceeds 256 KiB",
-            ));
+            return Err("DID document exceeds 256 KiB".to_string());
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
 
-    let mut keys = Vec::new();
-    if let Ok(doc) = SpaceDidDocument::from_json_bytes(&bytes) {
-        if doc.id.as_str() == did {
-            if let Ok(k) = extract_signing_key(&doc, "#atproto") {
-                keys.push(ResolvedOwnerKey {
-                    kid: Some("#atproto".to_string()),
-                    key: OwnerVerifyingKey::Space(k),
-                });
-            }
-        }
-    }
-    extract_ed25519_keys_from_did_doc(did, &bytes, &mut keys);
-    if keys.is_empty() {
-        return Err(SpacesdError::unauthorized(
-            "InvalidToken",
-            "DID document contains no supported verification key",
-        ));
-    }
-    state.cache_remote_owner_keys(did, keys.clone());
-    Ok(keys)
+async fn resolve_remote_owner_keys(
+    state: &SpacesdState,
+    did: &str,
+    force_refresh: bool,
+) -> Result<(Arc<Vec<ResolvedOwnerKey>>, bool), SpacesdError> {
+    let http_client = state.http_client.clone();
+    state
+        .remote_owner_keys
+        .resolve_with(did, force_refresh, move |url| async move {
+            fetch_did_document_bytes(&http_client, url).await
+        })
+        .await
 }
 
 fn normalize_did_fragment<'a>(expected_did: &str, id: &'a str) -> Option<&'a str> {
@@ -898,7 +842,7 @@ fn push_ed25519_vm_keys(
     }
 }
 
-fn extract_ed25519_keys_from_did_doc(
+pub(crate) fn extract_ed25519_keys_from_did_doc(
     expected_did: &str,
     bytes: &[u8],
     out: &mut Vec<ResolvedOwnerKey>,

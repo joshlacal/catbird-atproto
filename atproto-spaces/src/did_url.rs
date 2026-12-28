@@ -133,6 +133,148 @@ pub fn is_loopback_or_private_host(host_with_optional_port: &str) -> bool {
     }
 }
 
+/// Returns `true` if `host` is an explicit loopback target (`localhost`, `127.0.0.0/8`, or `::1`).
+///
+/// IPv4-mapped IPv6 addresses such as `[::ffff:127.0.0.1]` and subdomains such as `sub.localhost`
+/// return `false`.
+fn is_explicit_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(v4) => v4.is_loopback(),
+        url::Host::Ipv6(v6) => v6.is_loopback(),
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// Validate a service or notification endpoint URL using strict public HTTPS rules
+/// (`allow_insecure_loopback = false`).
+pub fn validate_public_https_endpoint_url(raw: &str) -> Result<String> {
+    validate_service_endpoint_url(raw, false)
+}
+
+/// Validate and normalize a Space service or notification endpoint URL.
+///
+/// By default (`allow_insecure_loopback == false`):
+/// - Requires the `https` scheme and default port 443 (omitted or explicit `:443`).
+/// - Rejects control characters, whitespace, backslashes, embedded userinfo, query strings,
+///   and fragments.
+/// - Rejects loopback, private, link-local (including cloud metadata `169.254.169.254`),
+///   CGNAT, unspecified, multicast, documentation, reserved, NAT64, and IPv4-mapped IPv6
+///   addresses via [`is_non_global_ip`].
+/// - Rejects reserved domains (`localhost`, `.local`, `.internal`, `.arpa`, `.home`, `.lan`,
+///   `.intranet`) via [`is_loopback_or_private_host`] and single-label domains.
+///
+/// When `allow_insecure_loopback == true`:
+/// - Permits `http://` (or `https://`) with any non-zero port ONLY for explicit loopback
+///   targets (`localhost`, `127.0.0.0/8`, `[::1]`).
+/// - All non-loopback private, link-local, CGNAT, metadata, and reserved hosts remain rejected.
+///
+/// Returns the normalized URL string with trailing `/` characters removed.
+pub fn validate_service_endpoint_url(raw: &str, allow_insecure_loopback: bool) -> Result<String> {
+    if raw.is_empty() || raw.contains('\\') || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(SpacesError::DidResolution(format!(
+            "invalid endpoint URL: {raw}"
+        )));
+    }
+
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| SpacesError::DidResolution(format!("invalid endpoint URL: {raw}")))?;
+
+    if parsed.cannot_be_a_base() {
+        return Err(SpacesError::DidResolution(format!(
+            "endpoint URL cannot be a base: {raw}"
+        )));
+    }
+
+    // Reject embedded userinfo, including empty `@` authority prefixes.
+    let authority_has_at = raw
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'))
+        .unwrap_or(false);
+    if authority_has_at || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SpacesError::DidResolution(format!(
+            "userinfo not allowed in endpoint URL: {raw}"
+        )));
+    }
+
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(SpacesError::DidResolution(format!(
+            "query string and fragment not allowed in endpoint URL: {raw}"
+        )));
+    }
+
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(allow_insecure_loopback && scheme == "http") {
+        return Err(SpacesError::DidResolution(format!(
+            "endpoint URL must use https://: {raw}"
+        )));
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err(SpacesError::DidResolution(format!(
+            "endpoint URL missing host: {raw}"
+        )));
+    };
+
+    let is_loopback = is_explicit_loopback_host(&host);
+    if scheme == "http" {
+        if !allow_insecure_loopback || !is_loopback {
+            return Err(SpacesError::DidResolution(format!(
+                "insecure http:// endpoint only allowed for explicit loopback hosts: {raw}"
+            )));
+        }
+        if parsed.port_or_known_default().is_none_or(|p| p == 0) {
+            return Err(SpacesError::DidResolution(format!(
+                "endpoint URL must use a non-zero port: {raw}"
+            )));
+        }
+    } else if allow_insecure_loopback && is_loopback {
+        if parsed.port_or_known_default().is_none_or(|p| p == 0) {
+            return Err(SpacesError::DidResolution(format!(
+                "endpoint URL must use a non-zero port: {raw}"
+            )));
+        }
+    } else {
+        // Public HTTPS endpoint: default port 443 only (`url::Url` normalizes `:443` to `None`).
+        if parsed.port().is_some() {
+            return Err(SpacesError::DidResolution(format!(
+                "non-443 port not allowed in public endpoint URL: {raw}"
+            )));
+        }
+        match host {
+            url::Host::Ipv4(v4) => {
+                if is_non_global_ip(IpAddr::V4(v4)) {
+                    return Err(SpacesError::DidResolution(format!(
+                        "non-global IPv4 address not allowed in endpoint URL: {raw}"
+                    )));
+                }
+            }
+            url::Host::Ipv6(v6) => {
+                if is_non_global_ip(IpAddr::V6(v6)) {
+                    return Err(SpacesError::DidResolution(format!(
+                        "non-global IPv6 address not allowed in endpoint URL: {raw}"
+                    )));
+                }
+            }
+            url::Host::Domain(domain) => {
+                if is_loopback_or_private_host(domain) {
+                    return Err(SpacesError::DidResolution(format!(
+                        "loopback, private, or reserved host not allowed in endpoint URL: {raw}"
+                    )));
+                }
+                let trimmed = domain.trim_end_matches('.');
+                let labels: Vec<&str> = trimmed.split('.').collect();
+                if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+                    return Err(SpacesError::DidResolution(format!(
+                        "single-label or malformed host not allowed in endpoint URL: {raw}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// Validate `did` and return its canonical HTTPS DID document URL using the default
 /// PLC directory (`https://plc.directory`) and strict public host rules.
 pub fn did_document_url(did: &str) -> Result<String> {
@@ -596,6 +738,174 @@ mod tests {
             assert!(
                 !is_loopback_or_private_host(public),
                 "{public} must be classified as public"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_service_endpoint_url_accepts_public_https_and_normalizes_slashes() {
+        assert_eq!(
+            validate_public_https_endpoint_url("https://spaces.catbird.blue").unwrap(),
+            "https://spaces.catbird.blue"
+        );
+        assert_eq!(
+            validate_public_https_endpoint_url("https://spaces.catbird.blue/").unwrap(),
+            "https://spaces.catbird.blue"
+        );
+        assert_eq!(
+            validate_public_https_endpoint_url("https://Spaces.Catbird.BLUE:443///").unwrap(),
+            "https://spaces.catbird.blue"
+        );
+        assert_eq!(
+            validate_public_https_endpoint_url("https://pds.example.com/base/").unwrap(),
+            "https://pds.example.com/base"
+        );
+        assert_eq!(
+            validate_public_https_endpoint_url("https://93.184.216.34/").unwrap(),
+            "https://93.184.216.34"
+        );
+        assert_eq!(
+            validate_public_https_endpoint_url("https://[2606:2800:220:1:248:1893:25c8:1946]:443")
+                .unwrap(),
+            "https://[2606:2800:220:1:248:1893:25c8:1946]"
+        );
+    }
+
+    #[test]
+    fn validate_service_endpoint_url_rejects_unsafe_schemes_hosts_userinfo_and_ports() {
+        for bad in [
+            "",
+            "   ",
+            "http://example.com",
+            "http://127.0.0.1:4100",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "ftp://example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            // Cloud metadata & link-local
+            "https://169.254.169.254",
+            "https://169.254.169.254/latest/meta-data",
+            "https://169.254.169.0xfe",
+            // RFC 1918 & CGNAT & unspecified & loopback
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://100.64.0.1",
+            "https://0.0.0.0",
+            "https://127.0.0.1",
+            "https://127.0.0.2",
+            "https://127.1",
+            "https://0177.0.0.1",
+            "https://2130706433",
+            // IPv6 loopback, ULA, link-local, IPv4-mapped, NAT64
+            "https://[::1]",
+            "https://[::]",
+            "https://[fc00::1]",
+            "https://[fd12:3456:789a::1]",
+            "https://[fe80::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:169.254.169.254]",
+            "https://[::ffff:10.0.0.1]",
+            "https://[64:ff9b::169.254.169.254]",
+            // Reserved TLDs & single-label hosts
+            "https://localhost",
+            "https://localhost.",
+            "https://sub.localhost",
+            "https://router.local",
+            "https://metadata.google.internal",
+            "https://db.internal",
+            "https://1.1.1.1.in-addr.arpa",
+            "https://nas.home",
+            "https://nas.lan",
+            "https://portal.intranet",
+            "https://metadata",
+            "https://intranet",
+            "https://single.",
+            // Embedded userinfo
+            "https://user@example.com",
+            "https://user:pass@example.com",
+            "https://:pass@example.com",
+            "https://@example.com",
+            // Query strings & fragments
+            "https://example.com?foo=bar",
+            "https://example.com?",
+            "https://example.com#frag",
+            "https://example.com#",
+            // Non-443 ports
+            "https://example.com:80",
+            "https://example.com:8080",
+            "https://example.com:8443",
+            "https://example.com:0",
+            // Control chars / whitespace / backslash
+            "https://example.com/path with spaces",
+            "https://example.com\n",
+            "https://example.com\\@169.254.169.254",
+        ] {
+            assert!(
+                validate_public_https_endpoint_url(bad).is_err(),
+                "{bad} must be rejected by strict public HTTPS validation"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_service_endpoint_url_loopback_opt_in_allows_only_explicit_loopback() {
+        assert_eq!(
+            validate_service_endpoint_url("http://127.0.0.1:4100/", true).unwrap(),
+            "http://127.0.0.1:4100"
+        );
+        assert_eq!(
+            validate_service_endpoint_url("http://127.0.0.2:9000", true).unwrap(),
+            "http://127.0.0.2:9000"
+        );
+        assert_eq!(
+            validate_service_endpoint_url("http://localhost:8080/", true).unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            validate_service_endpoint_url("http://[::1]:8080", true).unwrap(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            validate_service_endpoint_url("https://127.0.0.1:8443/", true).unwrap(),
+            "https://127.0.0.1:8443"
+        );
+        // Public HTTPS still works and normalizes when loopback opt-in is enabled.
+        assert_eq!(
+            validate_service_endpoint_url("https://spaces.catbird.blue/", true).unwrap(),
+            "https://spaces.catbird.blue"
+        );
+
+        // Non-loopback private, metadata, reserved, IPv4-mapped, port 0, and public HTTP remain blocked.
+        for bad in [
+            "http://example.com",
+            "http://example.com:8080",
+            "http://169.254.169.254",
+            "http://10.0.0.1:8080",
+            "http://172.16.0.1:8080",
+            "http://192.168.1.1:8080",
+            "http://100.64.0.1:8080",
+            "http://[fc00::1]:8080",
+            "http://[fe80::1]:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://[::ffff:169.254.169.254]:8080",
+            "http://sub.localhost:8080",
+            "http://db.internal:8080",
+            "http://127.0.0.1:0",
+            "http://localhost:0",
+            "http://user:pass@127.0.0.1:4100",
+            "http://127.0.0.1:4100?x=1",
+            "http://127.0.0.1:4100#frag",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://[::ffff:127.0.0.1]",
+            "https://db.internal",
+            "https://example.com:8443",
+        ] {
+            assert!(
+                validate_service_endpoint_url(bad, true).is_err(),
+                "{bad} must remain rejected even with allow_insecure_loopback=true"
             );
         }
     }

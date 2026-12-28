@@ -8,6 +8,8 @@ export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 rm -rf _site target/doc
 cargo doc --no-deps --locked --workspace --all-features
 test -f "target/doc/catbird_atproto/index.html"
+test -f "target/doc/atproto_spaces/index.html"
+test -f "target/doc/atproto_spacesd/index.html"
 mkdir -p _site
 cp -R target/doc/. _site/
 touch _site/.nojekyll
