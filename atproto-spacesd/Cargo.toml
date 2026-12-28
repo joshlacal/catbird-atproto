@@ -5,7 +5,6 @@ edition = "2021"
 description = "Standalone content-blind Proposal 0016 ATProto Space sidecar (#atproto_spaces)"
 
 [dependencies]
-async-trait = "0.1"
 atproto-spaces = { path = "../atproto-spaces" }
 axum = "0.8"
 base64 = "0.22"
