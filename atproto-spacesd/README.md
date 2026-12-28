@@ -10,6 +10,7 @@ Extracted during the December 13, 2026 5-plane `mls-ds` decoupling (`CB-44`–`C
 - **Memory safety**: Enforces `#![forbid(unsafe_code)]` across both library (`src/lib.rs`) and binary (`src/main.rs`) targets.
 - **CB-45 capability authorization**: Authenticates owner writes and administrative calls against the space owner's registered or DID-resolved keys (`OwnerVerifyingKey`: P-256/K-256 Space keys or Ed25519 keys), and authorizes peer sync credentials (`authorizeSpaceSync`) against registered domain-separated Ed25519 read capabilities (`catbird-space-read-cap+jwt` via `atproto_spacesd::capability`).
 - **Immediate capability revocation**: Binds issued `atproto-space-credential+jwt` `jti` identifiers to their granting capability public key (`cred_cap_bindings`), so calling `com.atproto.space.revokeCapability` immediately rejects subsequent reads presented under credentials minted from that capability with `401 CredentialRevoked`.
+- **Storage limits**: Charges everything an account stores to that account and refuses writes past a limit per account and a limit for the whole host. See [Storage limits and account deletion](#storage-limits-and-account-deletion).
 - **Replay protection**: Enforces RFC 9421 HTTP message signature freshness and replay rejection via `InMemorySignatureReplayCache`.
 
 ## HTTP & XRPC Surface
@@ -25,6 +26,7 @@ Extracted during the December 13, 2026 5-plane `mls-ds` decoupling (`CB-44`–`C
 | `POST` | `/xrpc/com.atproto.space.authorizeSpaceSync` | Exchanges a valid delegation token or CB-45 capability grant + `credentialKey` for a short-lived `atproto-space-credential+jwt` |
 | `POST` | `/xrpc/com.atproto.space.putRecord` | Writes or updates a record in a hosted Space |
 | `POST` | `/xrpc/com.atproto.space.deleteRecord` | Deletes a record from a hosted Space |
+| `POST` | `/xrpc/com.atproto.space.deleteAccountData` | Deletes everything the signing account stores here |
 | `GET` | `/xrpc/com.atproto.space.getRecord` | Reads a single Space record (owner-authenticated or `Atproto-Space-Credential` + RFC 9421 signed, with HPKE response MAC when `Accept-Signature` is supplied) |
 | `GET` | `/xrpc/com.atproto.space.listRecords` | Paginates records in a Space collection |
 | `GET` | `/xrpc/com.atproto.space.listWriters` | Lists writer repositories and revisions in a Space |
@@ -42,6 +44,8 @@ Extracted during the December 13, 2026 5-plane `mls-ds` decoupling (`CB-44`–`C
 | `SPACESD_SIGNING_KEY_FILE` | temporary key | P-256 key that signs credentials (`#atproto`) |
 | `SPACESD_KEM_KEY_FILE` | temporary key | P-256 key for response encryption (`#atproto_kem`) |
 | `SPACESD_ENDPOINT` | from the DID | Address to publish in the DID document |
+| `SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES` | `1073741824` (1 GiB) | What one account may store |
+| `SPACESD_TOTAL_STORAGE_LIMIT_BYTES` | `21474836480` (20 GiB) | What all accounts may store together |
 | `SPACESD_ALLOW_HTTP_DID_WEB` | off | `1` or `true` also resolves `did:web` over plain HTTP, for tests |
 
 A key file holds 32 raw bytes or 64 hex characters, and only its owner may read it. Set both key files or neither.
@@ -49,6 +53,19 @@ A key file holds 32 raw bytes or 64 hex characters, and only its owner may read 
 With a public DID, the service refuses to start without both key files and a database file. Otherwise a restart would give it a new identity and lose the records it hosts. With no DID or a local one, it can run on temporary keys and an in-memory database.
 
 Run one instance only: used request signatures are remembered in memory. The service finishes open requests and exits cleanly on `SIGTERM` and Ctrl-C.
+
+## Storage limits and account deletion
+
+An account is charged for the disk space its data takes: the JSON of each record, plus an allowance for the record's key, its Space and its read capabilities. A deleted record and a revoked capability keep a small row, so they keep a small charge.
+
+| A write that | Is refused with |
+| --- | --- |
+| takes the account past its limit | `400 StorageLimitExceeded` |
+| takes all accounts together past the host's limit | `507 HostStorageFull` |
+
+A write that needs no more room than before always goes through, so a full account can still delete records or replace them with smaller ones.
+
+`com.atproto.space.deleteAccountData` takes no body. The account signs it like any other owner request, with a token issued for that method. In one transaction it deletes the account's Spaces, records, read capabilities and credentials, and it frees the account's whole charge, including what deleted records left. It answers `200 {}`, also when nothing was stored, so a caller that lost the answer can ask again. Requests the account signed in the same second or earlier are refused from then on, so a delayed write cannot bring data back. The account can store data again with a newer request.
 
 ## Embedding in Tests
 

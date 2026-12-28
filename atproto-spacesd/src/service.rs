@@ -5,7 +5,7 @@
 //! records exist nowhere else. [`ServiceConfig::from_env_with`] therefore refuses to start such a
 //! process without key files and a database file.
 
-use crate::{is_atproto_did, SpacesdDb, SpacesdError, SpacesdState};
+use crate::{is_atproto_did, SpacesdDb, SpacesdError, SpacesdState, StorageLimits};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -30,6 +30,7 @@ pub struct ServiceConfig {
     endpoint: Option<String>,
     allow_http_did_web: bool,
     keys: Option<(P256SecretKey, P256SecretKey)>,
+    storage_limits: StorageLimits,
 }
 
 impl ServiceConfig {
@@ -90,6 +91,26 @@ impl ServiceConfig {
             }
         }
 
+        let limit = |name: &str, default: u64| match setting(name) {
+            None => Ok(default),
+            Some(raw) => raw.parse().ok().filter(|bytes| *bytes > 0).ok_or_else(|| {
+                config_error(format!("{name} is not a number of bytes above 0: {raw}"))
+            }),
+        };
+        let defaults = StorageLimits::default();
+        let storage_limits = StorageLimits {
+            account_bytes: limit(
+                "SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES",
+                defaults.account_bytes,
+            )?,
+            total_bytes: limit("SPACESD_TOTAL_STORAGE_LIMIT_BYTES", defaults.total_bytes)?,
+        };
+        if storage_limits.account_bytes > storage_limits.total_bytes {
+            return Err(config_error(
+                "SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES is above SPACESD_TOTAL_STORAGE_LIMIT_BYTES",
+            ));
+        }
+
         Ok(Self {
             bind,
             db,
@@ -100,6 +121,7 @@ impl ServiceConfig {
                 Some("1" | "true")
             ),
             keys,
+            storage_limits,
         })
     }
 
@@ -121,6 +143,7 @@ impl ServiceConfig {
             }
             None => SpacesdState::new(service_did, self.db)?,
         };
+        state.set_storage_limits(self.storage_limits);
         if self.allow_http_did_web {
             state.set_allow_insecure_http_did_web(true);
         }
@@ -300,6 +323,31 @@ mod tests {
 
     fn set(settings: &mut [(&'static str, String)], name: &str, value: &str) {
         settings.iter_mut().find(|(key, _)| *key == name).unwrap().1 = value.into();
+    }
+
+    #[test]
+    fn storage_limits_are_byte_counts_with_defaults() {
+        const ACCOUNT: &str = "SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES";
+        const TOTAL: &str = "SPACESD_TOTAL_STORAGE_LIMIT_BYTES";
+        let addr: SocketAddr = "127.0.0.1:4100".parse().unwrap();
+        let limits = |settings: &[(&'static str, String)]| {
+            let state = load(settings).unwrap().into_state(addr).unwrap();
+            (
+                state.storage_limits.account_bytes,
+                state.storage_limits.total_bytes,
+            )
+        };
+        assert_eq!(limits(&[]), (1 << 30, 20 << 30));
+        assert_eq!(
+            limits(&[(ACCOUNT, "5000".into()), (TOTAL, "9000".into())]),
+            (5000, 9000)
+        );
+        for wrong in ["0", "-1", "1GB", "1.5"] {
+            assert!(refusal(&[(ACCOUNT, wrong.into())]).contains(ACCOUNT));
+            assert!(refusal(&[(TOTAL, wrong.into())]).contains(TOTAL));
+        }
+        // One account's limit above everyone's would never be reached.
+        assert!(refusal(&[(TOTAL, "9000".into())]).contains(TOTAL));
     }
 
     #[test]

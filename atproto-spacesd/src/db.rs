@@ -1,7 +1,7 @@
 use crate::lthash::{
     compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
 };
-use crate::SpacesdError;
+use crate::{storage, SpacesdError};
 use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 1;
+const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
@@ -303,6 +305,10 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
     };
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    // Overwrite deleted rows, so that a deleted record does not stay readable in the file or in
+    // later backups of it. Give the disk space of a large deletion's WAL back afterwards.
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)?;
     migrate_if_needed(&mut conn)?;
     Ok(conn)
 }
@@ -320,6 +326,18 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
         return Ok(());
     }
 
+    if tx_version < 1 {
+        create_space_tables(&tx)?;
+    }
+    storage::create_storage_accounting(&tx)?;
+
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Schema version 1: records, their materialized commitments, capabilities and replay state.
+fn create_space_tables(tx: &Transaction<'_>) -> Result<(), SpacesdError> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS space_records (
              space_uri TEXT NOT NULL,
@@ -366,7 +384,7 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
          );",
     )?;
 
-    if !table_has_column(&tx, "space_records", "cid")? {
+    if !table_has_column(tx, "space_records", "cid")? {
         tx.execute("ALTER TABLE space_records ADD COLUMN cid TEXT", [])?;
     }
 
@@ -393,11 +411,7 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
              ON space_credential_bindings (expires_at);",
     )?;
 
-    backfill_cids_and_commitments(&tx)?;
-
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
-    tx.commit()?;
-    Ok(())
+    backfill_cids_and_commitments(tx)
 }
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, SpacesdError> {

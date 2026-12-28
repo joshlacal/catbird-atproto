@@ -13,6 +13,7 @@ pub mod did_url;
 pub mod handlers;
 pub mod lthash;
 pub mod service;
+mod storage;
 
 pub use auth::OwnerVerifyingKey;
 use auth::ResolvedOwnerKey;
@@ -50,6 +51,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub use storage::StorageLimits;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -231,6 +233,7 @@ pub struct SpacesdState {
     pub signing_key: SigningKeyPair,
     pub kem_key: P256SecretKey,
     pub(crate) db: db::DbPool,
+    pub(crate) storage_limits: StorageLimits,
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
     pub(crate) remote_owner_keys: did_cache::RemoteOwnerKeyResolver,
@@ -289,6 +292,7 @@ impl SpacesdState {
             signing_key,
             kem_key,
             db,
+            storage_limits: StorageLimits::default(),
             endpoint_url: RwLock::new(default_endpoint),
             owner_keys: RwLock::new(HashMap::new()),
             remote_owner_keys,
@@ -299,6 +303,10 @@ impl SpacesdState {
             allow_insecure_http_did_web: false,
             allow_loopback_dns,
         })
+    }
+
+    pub fn set_storage_limits(&mut self, limits: StorageLimits) {
+        self.storage_limits = limits;
     }
 
     pub fn set_endpoint_url(&self, endpoint: impl Into<String>) {
@@ -545,6 +553,10 @@ pub fn router(state: Arc<SpacesdState>) -> Router {
         .route(
             "/xrpc/com.atproto.space.deleteRecord",
             post(handlers::delete_record),
+        )
+        .route(
+            "/xrpc/com.atproto.space.deleteAccountData",
+            post(handlers::delete_account_data),
         )
         .route(
             "/xrpc/com.atproto.space.getRecord",

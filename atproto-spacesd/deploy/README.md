@@ -78,6 +78,22 @@ Run as root from a checkout of this repository.
 database, and `503` when it can't. Check it on the host, and through the public
 name so that a broken proxy or certificate shows up too.
 
+## Storage
+
+Every account with a DID can store data here, so two limits in the unit protect
+the disk: `SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES` for one account and
+`SPACESD_TOTAL_STORAGE_LIMIT_BYTES` for all of them. Change them in `host.conf`.
+
+- Keep more disk free than the total. The database can be about 10% larger than
+  what is charged, and deleting an account needs room for its data a second time
+  until the deletion is written back.
+- Deleting an account that is full takes several seconds, and other writes wait
+  for it.
+- The database file does not shrink after a deletion. SQLite overwrites the
+  deleted data and uses the space for later writes.
+- When the total is reached, every account's writes are refused with
+  `507 HostStorageFull`, and `journalctl -u atproto-spacesd` says so.
+
 ## Backups
 
 Back up `/var/lib/atproto-spacesd/spaces.sqlite` every night with SQLite's online
@@ -88,7 +104,8 @@ steps.
 
 A restored copy does not hold what changed after it was made. Records written
 since are gone, and a read capability revoked since works again until its owner
-revokes it again.
+revokes it again. An account that deleted its data since then has it back, and
+has to delete it again. Backups also hold that data until they expire.
 
 ## Updating and rolling back
 
@@ -98,4 +115,6 @@ Take a backup, change `IMAGE` in `host.conf` to the new digest, then:
 systemctl daemon-reload && systemctl restart atproto-spacesd
 ```
 
-To roll back, put the previous digest back and do the same.
+To roll back, put the previous digest back and do the same. A version from before
+the storage limits runs on the newer database and keeps the charges right, but it
+enforces no limits.

@@ -100,6 +100,7 @@ struct OwnerJwtClaims {
 pub(crate) struct VerifiedOwnerProof {
     pub owner_did: String,
     pub jti: String,
+    pub iat: i64,
     pub exp: i64,
 }
 
@@ -118,6 +119,11 @@ pub(crate) fn consume_used_jti_in_tx(
         tx.execute(
             "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
             params![now_secs],
+        )?;
+        // Every request signed before one of these deletions has expired by now.
+        tx.execute(
+            "DELETE FROM space_account_deletions WHERE request_iat <= ?1",
+            params![now_secs.saturating_sub(OWNER_JWT_MAX_LIFETIME_SECS)],
         )?;
     }
     match tx.execute(
@@ -509,6 +515,7 @@ async fn verify_owner_jwt(
     Ok(VerifiedOwnerProof {
         owner_did: claims.iss,
         jti,
+        iat,
         exp: claims.exp,
     })
 }
@@ -568,6 +575,11 @@ async fn verify_via_petrel_service_auth(
         ));
     }
 
+    let iat = inspection
+        .claims
+        .iat
+        .ok_or_else(|| SpacesdError::unauthorized("InvalidToken", "owner JWT missing iat"))?;
+
     let now = UNIX_EPOCH + Duration::from_secs(u64::try_from(now_secs).unwrap_or(0));
     let method = ServiceAuthMethodPolicy::Exactly(expected_lxm.to_owned());
 
@@ -594,6 +606,7 @@ async fn verify_via_petrel_service_auth(
                     Ok(Ok(VerifiedOwnerProof {
                         owner_did: verified.issuer,
                         jti: verified_jti,
+                        iat,
                         exp,
                     }))
                 }
