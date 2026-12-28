@@ -128,7 +128,7 @@ async fn spacesd_capability_grant_credential_mint_and_verified_record_read_witho
         .bytes()
         .await
         .unwrap();
-    let did_doc = DidDocument::parse_json(server.service_did(), &did_doc_bytes)
+    let did_doc = DidDocument::parse_json_with_options(server.service_did(), &did_doc_bytes, true)
         .expect("parse spacesd DID document");
     assert!(did_doc.atproto_key.is_some());
     let host_kem = did_doc

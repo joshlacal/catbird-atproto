@@ -73,8 +73,17 @@ pub fn decode_p256_did_key(did_key: &str) -> Result<PublicKey> {
 
 /// RFC 9180 HPKE Base-mode Export-only `SetupBaseS` + `Export("", 32)` using a fresh random P-256 keypair.
 pub fn encapsulate_p256(author_kem_did_key: &str) -> Result<KemEncapsulation> {
+    let pk_r = decode_p256_did_key(author_kem_did_key)?;
+    encapsulate_p256_public_key(&pk_r)
+}
+
+/// RFC 9180 HPKE Base-mode Export-only `SetupBaseS` + `Export("", 32)` against an already-decoded
+/// P-256 recipient public key, generating a fresh random ephemeral P-256 keypair.
+pub fn encapsulate_p256_public_key(
+    author_kem_public_key: &P256PublicKey,
+) -> Result<KemEncapsulation> {
     let sk_e = SecretKey::generate();
-    encapsulate_p256_deterministic(author_kem_did_key, &sk_e)
+    encapsulate_p256_public_key_deterministic(author_kem_public_key, &sk_e)
 }
 
 /// Deterministic RFC 9180 HPKE Base-mode Export-only `SetupBaseS(pkR, "atproto-mac")` + `Export("", 32)`.
@@ -83,11 +92,23 @@ pub fn encapsulate_p256_deterministic(
     ephemeral_secret: &SecretKey,
 ) -> Result<KemEncapsulation> {
     let pk_r = decode_p256_did_key(author_kem_did_key)?;
+    encapsulate_p256_public_key_deterministic(&pk_r, ephemeral_secret)
+}
+
+/// Deterministic RFC 9180 HPKE Base-mode Export-only `SetupBaseS(pkR, "atproto-mac")` + `Export("", 32)`
+/// against an already-decoded P-256 recipient public key.
+pub fn encapsulate_p256_public_key_deterministic(
+    author_kem_public_key: &P256PublicKey,
+    ephemeral_secret: &SecretKey,
+) -> Result<KemEncapsulation> {
     let pk_e = ephemeral_secret.public_key();
 
-    let dh = diffie_hellman(ephemeral_secret.to_nonzero_scalar(), pk_r.as_affine());
+    let dh = diffie_hellman(
+        ephemeral_secret.to_nonzero_scalar(),
+        author_kem_public_key.as_affine(),
+    );
     let enc_uncompressed = pk_e.to_sec1_point(false);
-    let pk_rm_uncompressed = pk_r.to_sec1_point(false);
+    let pk_rm_uncompressed = author_kem_public_key.to_sec1_point(false);
 
     let mut kem_context = Vec::with_capacity(65 + 65);
     kem_context.extend_from_slice(enc_uncompressed.as_bytes());
@@ -177,4 +198,38 @@ fn labeled_expand(
     prk.expand(&labeled_info, &mut out)
         .map_err(|e| SpacesError::Kem(format!("HKDF-Expand failed: {e}")))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encapsulate_p256_public_key_matches_did_key_and_uses_fresh_ephemeral_keys() {
+        let recipient_sk = SecretKey::generate();
+        let recipient_did_key = encode_p256_did_key(&recipient_sk.public_key());
+        let decoded_pk = decode_p256_did_key(&recipient_did_key).expect("decode did:key");
+
+        let fixed_ephemeral = SecretKey::generate();
+        let via_did = encapsulate_p256_deterministic(&recipient_did_key, &fixed_ephemeral)
+            .expect("did:key encap");
+        let via_pk = encapsulate_p256_public_key_deterministic(&decoded_pk, &fixed_ephemeral)
+            .expect("pk encap");
+        assert_eq!(via_did, via_pk);
+
+        let first = encapsulate_p256_public_key(&decoded_pk).expect("first encap");
+        let second = encapsulate_p256_public_key(&decoded_pk).expect("second encap");
+        assert_ne!(
+            first.key_share_did_key, second.key_share_did_key,
+            "each encapsulation must generate a fresh ephemeral P-256 key share"
+        );
+        assert_eq!(
+            decapsulate_p256(&recipient_sk, &first.key_share_did_key).unwrap(),
+            first.shared_secret
+        );
+        assert_eq!(
+            decapsulate_p256(&recipient_sk, &second.key_share_did_key).unwrap(),
+            second.shared_secret
+        );
+    }
 }
