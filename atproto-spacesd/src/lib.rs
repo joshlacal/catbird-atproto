@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod db;
 pub mod handlers;
+pub mod service;
 
 pub use auth::OwnerVerifyingKey;
 pub use db::SpacesdDb;
@@ -59,6 +60,8 @@ pub enum SpacesdError {
     },
     #[error("internal server error: {0}")]
     Internal(String),
+    #[error("configuration error: {0}")]
+    Config(String),
 }
 
 impl SpacesdError {
@@ -129,7 +132,7 @@ impl IntoResponse for SpacesdError {
                 )
                     .into_response()
             }
-            Self::Internal(msg) => (
+            Self::Internal(msg) | Self::Config(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "error": "InternalServerError",
@@ -446,6 +449,7 @@ fn derive_default_endpoint(service_did: &str) -> String {
 
 pub fn router(state: Arc<SpacesdState>) -> Router {
     Router::new()
+        .route("/health", get(service::health))
         .route("/.well-known/did.json", get(handlers::did_document))
         .route(
             "/xrpc/com.atproto.space.registerCapability",
