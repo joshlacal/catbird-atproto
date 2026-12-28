@@ -31,12 +31,9 @@ jobs:
         with:
           path: catbird-atproto
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-          path: Petrel
-          persist-credentials: false
+      - name: Check out pinned Petrel sibling repository
+        working-directory: catbird-atproto
+        run: ./.github/scripts/checkout-siblings.sh Petrel
       - name: Install Rust toolchain
         shell: bash
         working-directory: catbird-atproto

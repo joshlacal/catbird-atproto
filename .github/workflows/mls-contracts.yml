@@ -13,6 +13,8 @@ on:
       - 'rust-toolchain.toml'
       - 'rustfmt.toml'
       - 'clippy.toml'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/**'
       - '.github/workflows/mls-contracts.yml'
 
 permissions:
@@ -41,32 +43,12 @@ jobs:
         with:
           path: catbird-atproto
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-mls
-          # This native revision consumes this checkout's Spaces bridge via a path dependency.
-          ref: b2b5d99293fac162dcd9f712c312ee9abc2e8595
-          path: catbird-mls
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          # Match the generated union used by the pinned native revision.
-          ref: 619743d72809d85a1a95cb99f984430582d9da20
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
-          path: labyrinth
-          persist-credentials: false
+      - name: Check sibling pin consistency
+        working-directory: catbird-atproto
+        run: python3 .github/scripts/check-sibling-pins.py
+      - name: Check out pinned sibling repositories
+        working-directory: catbird-atproto
+        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-mls PetrelCatbird labyrinth
       - name: Fetch jacquard from its GitHub mirror
         # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
         # 45 min and was cancelled). Cargo.lock now takes jacquard from the
