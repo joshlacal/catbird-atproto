@@ -9,10 +9,12 @@ use crate::sync_engine::SpaceTransport;
 use crate::tokens::{SpaceKeyResolver, SpaceVerifyingKey};
 use crate::{Result, SpacesError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
+use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use http::{HeaderMap, Method};
 use multibase::Base;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::sync::RwLock;
 use web_time::{Duration, Instant};
 
@@ -189,6 +191,7 @@ struct CachedDidDocument {
     inserted_at: Instant,
     expires_at: Instant,
     doc: DidDocument,
+    ed25519_auth_keys: Vec<(String, EdVerifyingKey)>,
 }
 
 /// HTTP-backed `did:plc` + `did:web` resolver over any `SpaceTransport` (WASM `fetch` or `reqwest`).
@@ -197,6 +200,7 @@ pub struct HttpDidResolver<T: SpaceTransport> {
     plc_directory_url: String,
     allow_insecure_http_did_web: bool,
     ttl: Duration,
+    refresh_cooldown: Duration,
     max_cache_entries: usize,
     cache: RwLock<BTreeMap<String, CachedDidDocument>>,
 }
@@ -208,6 +212,7 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
             plc_directory_url: DEFAULT_PLC_DIRECTORY_URL.to_string(),
             allow_insecure_http_did_web: false,
             ttl: Duration::from_secs(DEFAULT_DID_CACHE_TTL_SECS),
+            refresh_cooldown: Duration::ZERO,
             max_cache_entries: DEFAULT_DID_CACHE_MAX_ENTRIES,
             cache: RwLock::new(BTreeMap::new()),
         }
@@ -223,8 +228,21 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         self
     }
 
+    pub fn set_allow_insecure_http_did_web(&mut self, allow: bool) {
+        self.allow_insecure_http_did_web = allow;
+    }
+
+    pub fn set_plc_directory_url(&mut self, url: impl Into<String>) {
+        self.plc_directory_url = url.into().trim_end_matches('/').to_string();
+    }
+
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
+        self
+    }
+
+    pub fn with_refresh_cooldown(mut self, cooldown: Duration) -> Self {
+        self.refresh_cooldown = cooldown;
         self
     }
 
@@ -233,7 +251,7 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         self
     }
 
-    fn resolution_url(&self, did: &str) -> Result<String> {
+    pub fn resolution_url(&self, did: &str) -> Result<String> {
         did_resolution_url(
             did,
             &self.plc_directory_url,
@@ -241,7 +259,13 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         )
     }
 
-    fn insert_cache_entry(&self, did: &str, doc: DidDocument, now: Instant) {
+    fn insert_cache_entry_with_ed25519(
+        &self,
+        did: &str,
+        doc: DidDocument,
+        ed25519_auth_keys: Vec<(String, EdVerifyingKey)>,
+        now: Instant,
+    ) {
         if self.max_cache_entries == 0 {
             return;
         }
@@ -265,8 +289,65 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
                 inserted_at: now,
                 expires_at: now + self.ttl,
                 doc,
+                ed25519_auth_keys,
             },
         );
+    }
+
+    #[cfg(test)]
+    fn insert_cache_entry(&self, did: &str, doc: DidDocument, now: Instant) {
+        self.insert_cache_entry_with_ed25519(did, doc, Vec::new(), now);
+    }
+
+    /// Resolve a DID document along with any Ed25519 verification keys authorized for
+    /// `#atproto` or `authentication`, using a caller-supplied async byte fetcher.
+    ///
+    /// Preserves cache TTL, bounded eviction, and forced-refresh cooldown while remaining
+    /// `Send` when `Fut: Send` (e.g. inside Axum handlers).
+    pub async fn resolve_did_with_ed25519_using<F, Fut>(
+        &self,
+        did: &str,
+        force_refresh: bool,
+        fetch: F,
+    ) -> Result<(DidDocument, Vec<(String, EdVerifyingKey)>, bool)>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>>>,
+    {
+        let now = Instant::now();
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(did) {
+                if now < entry.expires_at {
+                    let within_cooldown = force_refresh
+                        && !self.refresh_cooldown.is_zero()
+                        && now.saturating_duration_since(entry.inserted_at) < self.refresh_cooldown;
+                    if !force_refresh || within_cooldown {
+                        return Ok((entry.doc.clone(), entry.ed25519_auth_keys.clone(), true));
+                    }
+                }
+            }
+        }
+        let url = self.resolution_url(did)?;
+        let bytes = fetch(url).await?;
+        let ed25519_auth_keys = parse_ed25519_auth_keys(did, &bytes);
+        let doc = match DidDocument::parse_json(did, &bytes) {
+            Ok(doc) => doc,
+            Err(_) if !ed25519_auth_keys.is_empty() => DidDocument {
+                id: did.to_string(),
+                atproto_key: None,
+                atproto_kem_did_key: None,
+                services: BTreeMap::new(),
+            },
+            Err(err) => return Err(err),
+        };
+        self.insert_cache_entry_with_ed25519(
+            did,
+            doc.clone(),
+            ed25519_auth_keys.clone(),
+            Instant::now(),
+        );
+        Ok((doc, ed25519_auth_keys, false))
     }
 }
 
@@ -313,7 +394,8 @@ impl<T: SpaceTransport> SpaceDidResolver for HttpDidResolver<T> {
             )));
         }
         let doc = DidDocument::parse_json(did, &resp.body)?;
-        self.insert_cache_entry(did, doc.clone(), Instant::now());
+        let ed25519_auth_keys = parse_ed25519_auth_keys(did, &resp.body);
+        self.insert_cache_entry_with_ed25519(did, doc.clone(), ed25519_auth_keys, Instant::now());
         Ok(doc)
     }
 }
@@ -371,7 +453,10 @@ fn jwk_point(jwk: &serde_json::Value, curve: &str) -> Result<[u8; 65]> {
     }
     let mut point = [0u8; 65];
     point[0] = 0x04;
-    for (name, coord) in ["x", "y"].into_iter().zip(point[1..].chunks_exact_mut(32)) {
+    for (name, coord) in ["x", "y"]
+        .into_iter()
+        .zip(point[1..].as_chunks_mut::<32>().0)
+    {
         let encoded = jwk[name].as_str().unwrap_or_default();
         if BASE64URL.decode_slice(encoded, coord) != Ok(32) {
             return Err(SpacesError::DidResolution(format!(
@@ -464,6 +549,117 @@ fn parse_kem_did_key(vm: &WireVerificationMethod) -> Result<String> {
 }
 
 pub use crate::did_url::is_loopback_or_private_host;
+
+fn push_ed25519_vm_keys(
+    frag: &str,
+    public_key_multibase: Option<&str>,
+    public_key_jwk: Option<&serde_json::Value>,
+    out: &mut Vec<(String, EdVerifyingKey)>,
+) {
+    if let Some(mb) = public_key_multibase {
+        if let Ok((_, raw)) = multibase::decode(mb) {
+            if raw.len() == 34 && raw[..2] == [0xed, 0x01] {
+                if let Ok(arr) = <[u8; 32]>::try_from(&raw[2..]) {
+                    if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
+                        out.push((frag.to_string(), vk));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(jwk) = public_key_jwk {
+        if jwk.get("crv").and_then(|v| v.as_str()) == Some("Ed25519") {
+            if let Some(x) = jwk.get("x").and_then(|v| v.as_str()) {
+                if let Ok(raw) = BASE64URL.decode(x) {
+                    if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                        if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
+                            out.push((frag.to_string(), vk));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract Ed25519 verification keys authorized for `#atproto` or listed in `authentication`
+/// (either by reference or embedded) from a DID document JSON payload.
+pub fn parse_ed25519_auth_keys(expected_did: &str, bytes: &[u8]) -> Vec<(String, EdVerifyingKey)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WireEdDoc {
+        id: String,
+        #[serde(default)]
+        verification_method: Vec<WireEdVm>,
+        #[serde(default)]
+        authentication: Vec<WireEdAuthEntry>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireEdAuthEntry {
+        Ref(String),
+        Embedded(WireEdVm),
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WireEdVm {
+        id: String,
+        #[serde(default)]
+        public_key_multibase: Option<String>,
+        #[serde(default)]
+        public_key_jwk: Option<serde_json::Value>,
+    }
+
+    let mut out = Vec::new();
+    let Ok(doc) = serde_json::from_slice::<WireEdDoc>(bytes) else {
+        return out;
+    };
+    if doc.id != expected_did {
+        return out;
+    }
+
+    let mut auth_fragments = HashSet::new();
+    for entry in &doc.authentication {
+        match entry {
+            WireEdAuthEntry::Ref(reference) => {
+                if let Some(frag) = extract_fragment(expected_did, reference) {
+                    if frag.len() > 1 {
+                        auth_fragments.insert(frag.to_string());
+                    }
+                }
+            }
+            WireEdAuthEntry::Embedded(vm) => {
+                if let Some(frag) = extract_fragment(expected_did, &vm.id) {
+                    if frag.len() > 1 {
+                        push_ed25519_vm_keys(
+                            frag,
+                            vm.public_key_multibase.as_deref(),
+                            vm.public_key_jwk.as_ref(),
+                            &mut out,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for vm in &doc.verification_method {
+        let Some(frag) = extract_fragment(expected_did, &vm.id).filter(|f| f.len() > 1) else {
+            continue;
+        };
+        if frag != "#atproto" && !auth_fragments.contains(frag) {
+            continue;
+        }
+        push_ed25519_vm_keys(
+            frag,
+            vm.public_key_multibase.as_deref(),
+            vm.public_key_jwk.as_ref(),
+            &mut out,
+        );
+    }
+
+    out
+}
 
 #[cfg(test)]
 mod tests {

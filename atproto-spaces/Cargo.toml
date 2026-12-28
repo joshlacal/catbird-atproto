@@ -2,6 +2,7 @@
 name = "atproto-spaces"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "WASM-compatible ATProto Spaces (Proposal 0016 / atproto#5187) cryptography, tokens, STAR-lite, sync engine, and SpaceHost"
 
 [features]
@@ -40,3 +41,8 @@ zeroize = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true }
+
+[package.metadata.cargo-machete]
+# `serde_bytes` is referenced via `#[serde(with = "serde_bytes")]` in `src/star.rs`;
+# `bytes` is retained for `bytes/serde` feature unification.
+ignored = ["bytes", "serde_bytes"]
