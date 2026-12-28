@@ -1,9 +1,11 @@
 use crate::auth::{
-    authenticate_owner, authenticate_read_credential, consume_used_jti,
-    verify_owner_auth_or_delegation,
+    authenticate_read_credential, consume_used_jti_in_tx, verify_owner_auth_or_delegation,
+    verify_owner_request,
 };
 use crate::db::{decode_tid_raw, next_monotonic_tid};
-use crate::{now_unix_i64, now_unix_u64, SpacesdError, SpacesdState};
+use crate::{
+    now_unix_i64, now_unix_u64, record_credential_binding_in_tx, SpacesdError, SpacesdState,
+};
 use atproto_spaces::kem::{decapsulate_p256, encode_p256_did_key};
 use atproto_spaces::lthash::{
     compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
@@ -15,7 +17,7 @@ use atproto_spaces::tokens::{
     mint_delegated_space_credential, SpaceTokenClaims, CREDENTIAL_DEFAULT_LIFETIME_SECS,
 };
 use atproto_spaces::{
-    is_atproto_did, is_valid_nsid, is_valid_rkey, verify_space_read_cap_jwt, SpaceUri,
+    is_atproto_did, is_valid_nsid, is_valid_rkey, parse_space_read_cap_jwt, SpaceUri,
 };
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -27,7 +29,7 @@ use base64::{
     Engine as _,
 };
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
-use rusqlite::{params, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -137,13 +139,72 @@ pub(crate) async fn register_capability(
     }
 }
 
+/// Consume a single-use `jti` inside an already-open `BEGIN IMMEDIATE` transaction and
+/// run `mutation` inside a nested `SAVEPOINT`, preserving `main`'s JTI consumption
+/// contract across validation errors and mutation rollbacks:
+///
+/// 1. If `jti` was already consumed, returns `401` (`replay_code`) before inspecting
+///    `validated_input` or executing `mutation`.
+/// 2. If `validated_input` is `Err(e)`, commits the consumed `jti` and returns `Err(e)`.
+/// 3. If `mutation` returns `Err(e)`, rolls back only the nested `SAVEPOINT` (undoing
+///    any partial mutation writes), commits the consumed `jti`, and returns `Err(e)`.
+/// 4. If `mutation` returns `Ok(val)`, commits both the `SAVEPOINT` and the outer
+///    transaction in a single SQLite `COMMIT`.
+#[allow(clippy::too_many_arguments)]
+fn commit_with_consumed_jti<I, T, F>(
+    mut tx: Transaction<'_>,
+    jti: &str,
+    exp: i64,
+    now_secs: i64,
+    prune_expired: bool,
+    replay_code: &'static str,
+    replay_message: &'static str,
+    validated_input: Result<I, SpacesdError>,
+    mutation: F,
+) -> Result<T, SpacesdError>
+where
+    F: FnOnce(&Connection, I) -> Result<T, SpacesdError>,
+{
+    consume_used_jti_in_tx(
+        &tx,
+        jti,
+        exp,
+        now_secs,
+        prune_expired,
+        replay_code,
+        replay_message,
+    )?;
+    let input = match validated_input {
+        Ok(input) => input,
+        Err(err) => {
+            tx.commit()?;
+            return Err(err);
+        }
+    };
+    let res = {
+        let mut sp = tx.savepoint()?;
+        match mutation(&sp, input) {
+            Ok(val) => {
+                sp.commit()?;
+                Ok(val)
+            }
+            Err(err) => {
+                sp.rollback()?;
+                Err(err)
+            }
+        }
+    };
+    tx.commit()?;
+    res
+}
+
 async fn register_capability_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, SpacesdError> {
     let now_i64 = now_unix_i64();
-    let owner_did = authenticate_owner(
+    let proof = verify_owner_request(
         state,
         headers,
         "com.atproto.space.registerCapability",
@@ -151,41 +212,59 @@ async fn register_capability_inner(
     )
     .await?;
 
-    let input: CapabilityInput = serde_json::from_slice(body)
-        .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-    let space = SpaceUri::parse(&input.space)
-        .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-    if space.authority != owner_did {
-        return Err(SpacesdError::forbidden(
-            "AccountNotAuthorized",
-            "only the Space authority owner may register capabilities",
-        ));
-    }
-    let cap_pubkey_hex = parse_cap_pubkey_hex(&input.cap_pubkey_hex)?;
+    let validated: Result<(String, String), SpacesdError> = (|| {
+        let input: CapabilityInput = serde_json::from_slice(body)
+            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+        let space = SpaceUri::parse(&input.space)
+            .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
+        if space.authority != proof.owner_did {
+            return Err(SpacesdError::forbidden(
+                "AccountNotAuthorized",
+                "only the Space authority owner may register capabilities",
+            ));
+        }
+        let cap_pubkey_hex = parse_cap_pubkey_hex(&input.cap_pubkey_hex)?;
+        Ok((space.as_str().to_string(), cap_pubkey_hex))
+    })();
 
-    let space_str = space.as_str().to_string();
+    let owner_did = proof.owner_did;
     let owner_did_db = owner_did.clone();
-    let cap_pubkey_hex_db = cap_pubkey_hex.clone();
-    state
+    let jti = proof.jti;
+    let exp = proof.exp;
+    let prune_jtis = state.should_prune_used_jtis(now_i64);
+    let (space_str, cap_pubkey_hex) = state
         .db
         .write(move |db| {
-            db.execute(
-                "INSERT INTO space_capabilities (space_uri, owner_did, cap_pubkey_hex, revoked, created_at)
-                 VALUES (?1, ?2, ?3, 0, ?4)
-                 ON CONFLICT (space_uri, cap_pubkey_hex) DO UPDATE SET
-                     owner_did = excluded.owner_did,
-                     revoked = 0,
-                     created_at = excluded.created_at",
-                params![space_str, owner_did_db, cap_pubkey_hex_db, now_i64],
-            )?;
-            Ok(())
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            commit_with_consumed_jti(
+                tx,
+                &jti,
+                exp,
+                now_i64,
+                prune_jtis,
+                "InvalidToken",
+                "replayed owner JWT jti",
+                validated,
+                |conn, (space_str, cap_pubkey_hex)| {
+                    conn.execute(
+                        "INSERT INTO space_capabilities (space_uri, owner_did, cap_pubkey_hex, revoked, created_at)
+                         VALUES (?1, ?2, ?3, 0, ?4)
+                         ON CONFLICT (space_uri, cap_pubkey_hex) DO UPDATE SET
+                             owner_did = excluded.owner_did,
+                             revoked = 0,
+                             created_at = excluded.created_at",
+                        params![space_str, owner_did_db, cap_pubkey_hex, now_i64],
+                    )?;
+                    Ok((space_str, cap_pubkey_hex))
+                },
+            )
         })
         .await?;
 
     Ok((
         StatusCode::OK,
         Json(json!({
-            "space": space.as_str(),
+            "space": space_str,
             "ownerDid": owner_did,
             "capPubkeyHex": cap_pubkey_hex,
             "revoked": false,
@@ -211,7 +290,7 @@ async fn revoke_capability_inner(
     body: &[u8],
 ) -> Result<Response, SpacesdError> {
     let now_i64 = now_unix_i64();
-    let owner_did = authenticate_owner(
+    let proof = verify_owner_request(
         state,
         headers,
         "com.atproto.space.revokeCapability",
@@ -219,30 +298,48 @@ async fn revoke_capability_inner(
     )
     .await?;
 
-    let input: CapabilityInput = serde_json::from_slice(body)
-        .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-    let space = SpaceUri::parse(&input.space)
-        .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-    if space.authority != owner_did {
-        return Err(SpacesdError::forbidden(
-            "AccountNotAuthorized",
-            "only the Space authority owner may revoke capabilities",
-        ));
-    }
-    let cap_pubkey_hex = parse_cap_pubkey_hex(&input.cap_pubkey_hex)?;
+    let validated: Result<(String, String), SpacesdError> = (|| {
+        let input: CapabilityInput = serde_json::from_slice(body)
+            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+        let space = SpaceUri::parse(&input.space)
+            .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
+        if space.authority != proof.owner_did {
+            return Err(SpacesdError::forbidden(
+                "AccountNotAuthorized",
+                "only the Space authority owner may revoke capabilities",
+            ));
+        }
+        let cap_pubkey_hex = parse_cap_pubkey_hex(&input.cap_pubkey_hex)?;
+        Ok((space.as_str().to_string(), cap_pubkey_hex))
+    })();
 
-    let space_str = space.as_str().to_string();
-    let cap_pubkey_hex_db = cap_pubkey_hex.clone();
-    let updated = state
+    let owner_did = proof.owner_did;
+    let jti = proof.jti;
+    let exp = proof.exp;
+    let prune_jtis = state.should_prune_used_jtis(now_i64);
+    let (space_str, cap_pubkey_hex, updated) = state
         .db
         .write(move |db| {
-            let n = db.execute(
-                "UPDATE space_capabilities
-                    SET revoked = 1
-                  WHERE space_uri = ?1 AND owner_did = ?2 AND cap_pubkey_hex = ?3",
-                params![space_str, owner_did, cap_pubkey_hex_db],
-            )?;
-            Ok(n)
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            commit_with_consumed_jti(
+                tx,
+                &jti,
+                exp,
+                now_i64,
+                prune_jtis,
+                "InvalidToken",
+                "replayed owner JWT jti",
+                validated,
+                |conn, (space_str, cap_pubkey_hex)| {
+                    let n = conn.execute(
+                        "UPDATE space_capabilities
+                            SET revoked = 1
+                          WHERE space_uri = ?1 AND owner_did = ?2 AND cap_pubkey_hex = ?3",
+                        params![space_str, owner_did, cap_pubkey_hex],
+                    )?;
+                    Ok((space_str, cap_pubkey_hex, n))
+                },
+            )
         })
         .await?;
     if updated == 0 {
@@ -255,7 +352,7 @@ async fn revoke_capability_inner(
     Ok((
         StatusCode::OK,
         Json(json!({
-            "space": space.as_str(),
+            "space": space_str,
             "capPubkeyHex": cap_pubkey_hex,
             "revoked": true,
         })),
@@ -301,74 +398,155 @@ async fn authorize_space_sync_inner(
     let now_u64 = now_i64.max(0) as u64;
     let space_uri = space.as_str();
 
-    let cap_binding: Option<String> = if let Some(cap_jwt) = input.capability_proof.as_deref() {
-        let space_uri_db = space_uri.to_string();
-        let caps: Vec<(String, i64)> = state
-            .db
-            .read(move |db| {
-                let mut stmt = db.prepare(
-                    "SELECT cap_pubkey_hex, revoked
-                       FROM space_capabilities
-                      WHERE space_uri = ?1",
-                )?;
-                let rows =
-                    stmt.query_map(params![space_uri_db], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row?);
-                }
-                Ok(out)
-            })
-            .await?;
-        if caps.is_empty() {
-            return Err(SpacesdError::forbidden(
-                "AccountNotAuthorized",
-                "no read capability registered for this Space",
-            ));
-        }
+    let (cap_binding, auth_jti, auth_exp, replay_message): (
+        Option<String>,
+        String,
+        i64,
+        &'static str,
+    ) = if let Some(cap_jwt) = input.capability_proof.as_deref() {
+        let parsed = parse_space_read_cap_jwt(cap_jwt)
+            .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
 
-        let mut matched: Option<(String, i64, atproto_spaces::SpaceReadCapClaims)> = None;
-        let mut last_err: Option<atproto_spaces::SpacesError> = None;
-        for (pk_hex, revoked) in &caps {
-            let Ok(raw) = hex::decode(pk_hex) else {
-                continue;
-            };
-            let Ok(pk_arr) = <[u8; 32]>::try_from(raw.as_slice()) else {
-                continue;
-            };
-            match verify_space_read_cap_jwt(
-                cap_jwt,
-                &pk_arr,
-                &state.service_did,
-                space_uri,
-                now_i64,
-            ) {
-                Ok(claims) => {
-                    matched = Some((pk_hex.clone(), *revoked, claims));
-                    break;
+        let (pk_hex, revoked, claims) = if let Some(raw_kid) = parsed.kid() {
+            let normalized_kid = raw_kid
+                .trim()
+                .len()
+                .eq(&64)
+                .then(|| raw_kid.trim().to_ascii_lowercase());
+            let space_uri_db = space_uri.to_string();
+            enum KidLookup {
+                Found(String, i64),
+                Missing { total: i64, active: i64 },
+            }
+            let lookup = state
+                .db
+                .read(move |db| {
+                    if let Some(kid_hex) = normalized_kid {
+                        if let Some((pk_hex, revoked)) = db
+                            .query_row(
+                                "SELECT cap_pubkey_hex, revoked
+                                   FROM space_capabilities
+                                  WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
+                                params![space_uri_db, kid_hex],
+                                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                            )
+                            .optional()?
+                        {
+                            return Ok(KidLookup::Found(pk_hex, revoked));
+                        }
+                    }
+                    let (total, active): (i64, i64) = db.query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN revoked = 0 THEN 1 ELSE 0 END), 0)
+                           FROM space_capabilities
+                          WHERE space_uri = ?1",
+                        params![space_uri_db],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    Ok(KidLookup::Missing { total, active })
+                })
+                .await?;
+
+            match lookup {
+                KidLookup::Found(pk_hex, revoked) => {
+                    let raw = hex::decode(&pk_hex).map_err(|_| {
+                        SpacesdError::Internal("stored capability key is not valid hex".into())
+                    })?;
+                    let pk_arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+                        SpacesdError::Internal("stored capability key is not 32 bytes".into())
+                    })?;
+                    let claims = parsed
+                        .verify_with_key(&pk_arr, &state.service_did, space_uri, now_i64)
+                        .map_err(|e| {
+                            SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e)
+                        })?;
+                    (pk_hex, revoked, claims)
                 }
-                Err(e) => {
-                    last_err = Some(e);
+                KidLookup::Missing { total: 0, .. } => {
+                    return Err(SpacesdError::forbidden(
+                        "AccountNotAuthorized",
+                        "no read capability registered for this Space",
+                    ));
+                }
+                KidLookup::Missing { active: 0, .. } => {
+                    return Err(SpacesdError::forbidden(
+                        "AccountNotAuthorized",
+                        "all registered read capabilities for this Space have been revoked",
+                    ));
+                }
+                KidLookup::Missing { .. } => {
+                    return Err(SpacesdError::from_spaces_error(
+                        StatusCode::UNAUTHORIZED,
+                        atproto_spaces::SpacesError::BadSpaceSignature(
+                            "capability proof verification failed".into(),
+                        ),
+                    ));
                 }
             }
-        }
-
-        let Some((pk_hex, revoked, claims)) = matched else {
-            if caps.iter().all(|(_, rev)| *rev != 0) {
+        } else {
+            let space_uri_db = space_uri.to_string();
+            let caps: Vec<(String, i64)> = state
+                .db
+                .read(move |db| {
+                    let mut stmt = db.prepare(
+                        "SELECT cap_pubkey_hex, revoked
+                           FROM space_capabilities
+                          WHERE space_uri = ?1
+                          ORDER BY revoked ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![space_uri_db], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(row?);
+                    }
+                    Ok(out)
+                })
+                .await?;
+            if caps.is_empty() {
                 return Err(SpacesdError::forbidden(
                     "AccountNotAuthorized",
-                    "all registered read capabilities for this Space have been revoked",
+                    "no read capability registered for this Space",
                 ));
             }
-            let err = last_err.unwrap_or_else(|| {
-                atproto_spaces::SpacesError::BadSpaceSignature(
-                    "capability proof verification failed".into(),
-                )
-            });
-            return Err(SpacesdError::from_spaces_error(
-                StatusCode::UNAUTHORIZED,
-                err,
-            ));
+
+            let mut matched: Option<(String, i64, atproto_spaces::SpaceReadCapClaims)> = None;
+            let mut last_err: Option<atproto_spaces::SpacesError> = None;
+            for (pk_hex, revoked) in &caps {
+                let Ok(raw) = hex::decode(pk_hex) else {
+                    continue;
+                };
+                let Ok(pk_arr) = <[u8; 32]>::try_from(raw.as_slice()) else {
+                    continue;
+                };
+                match parsed.verify_with_key(&pk_arr, &state.service_did, space_uri, now_i64) {
+                    Ok(claims) => {
+                        matched = Some((pk_hex.clone(), *revoked, claims));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            let Some(m) = matched else {
+                if caps.iter().all(|(_, rev)| *rev != 0) {
+                    return Err(SpacesdError::forbidden(
+                        "AccountNotAuthorized",
+                        "all registered read capabilities for this Space have been revoked",
+                    ));
+                }
+                let err = last_err.unwrap_or_else(|| {
+                    atproto_spaces::SpacesError::BadSpaceSignature(
+                        "capability proof verification failed".into(),
+                    )
+                });
+                return Err(SpacesdError::from_spaces_error(
+                    StatusCode::UNAUTHORIZED,
+                    err,
+                ));
+            };
+            m
         };
 
         if revoked != 0 {
@@ -378,51 +556,12 @@ async fn authorize_space_sync_inner(
             ));
         }
 
-        let space_uri_db = space_uri.to_string();
-        let pk_hex_db = pk_hex.clone();
-        let claims_jti = claims.jti;
-        let claims_exp = claims.exp;
-        state
-            .db
-            .write(move |db| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let current_revoked: Option<i64> = tx
-                    .query_row(
-                        "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
-                        params![space_uri_db, pk_hex_db],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if current_revoked != Some(0) {
-                    return Err(SpacesdError::forbidden(
-                        "AccountNotAuthorized",
-                        "capability key has been revoked",
-                    ));
-                }
-                tx.execute(
-                    "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
-                    params![now_i64],
-                )?;
-                match tx.execute(
-                    "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
-                    params![claims_jti, claims_exp],
-                ) {
-                    Ok(_) => {}
-                    Err(rusqlite::Error::SqliteFailure(err, _))
-                        if err.code == ErrorCode::ConstraintViolation =>
-                    {
-                        return Err(SpacesdError::unauthorized(
-                            "InvalidDelegationToken",
-                            "replayed capability jti",
-                        ));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await?;
-        Some(pk_hex)
+        (
+            Some(pk_hex),
+            claims.jti,
+            claims.exp,
+            "replayed capability jti",
+        )
     } else {
         let proof = verify_owner_auth_or_delegation(
             state,
@@ -439,19 +578,11 @@ async fn authorize_space_sync_inner(
                 "owner proof does not match Space authority",
             ));
         }
-        consume_used_jti(
-            state,
-            &proof.jti,
-            proof.exp,
-            now_i64,
-            "InvalidDelegationToken",
-            "replayed delegation jti",
-        )
-        .await?;
-        None
+        (None, proof.jti, proof.exp, "replayed delegation jti")
     };
 
     let exp_u64 = now_u64 + CREDENTIAL_DEFAULT_LIFETIME_SECS;
+    let exp_i64 = i64::try_from(exp_u64).unwrap_or(i64::MAX);
     let cred_jti = Uuid::new_v4().to_string();
     let cred_claims = SpaceTokenClaims {
         iss: state.service_did.clone(),
@@ -462,31 +593,61 @@ async fn authorize_space_sync_inner(
         jti: cred_jti.clone(),
         cnf_kid: Some(input.credential_key),
     };
-    let cred_jwt =
+    let mint_result =
         mint_delegated_space_credential(&state.signing_key, &cred_claims, &state.service_did)
-            .map_err(|e| SpacesdError::Internal(e.to_string()))?;
-
-    state
-        .record_credential_binding(
-            &cred_jti,
-            space_uri,
-            cap_binding.as_deref(),
-            exp_u64,
-            now_u64,
-        )
-        .await?;
+            .map_err(|e| SpacesdError::Internal(e.to_string()));
 
     let space_uri_db = space_uri.to_string();
-    let latest_rev: Option<String> = state
+    let prune_jtis = state.should_prune_used_jtis(now_i64);
+    let prune_bindings = state.should_prune_credential_bindings(now_i64);
+    let (cred_jwt, latest_rev): (String, Option<String>) = state
         .db
-        .read(move |db| {
-            db.query_row(
-                "SELECT latest_rev FROM space_inventory_state WHERE space_uri = ?1",
-                params![space_uri_db],
-                |row| row.get(0),
+        .write(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(ref pk_hex) = cap_binding {
+                let current_revoked: Option<i64> = tx
+                    .query_row(
+                        "SELECT revoked FROM space_capabilities WHERE space_uri = ?1 AND cap_pubkey_hex = ?2",
+                        params![space_uri_db, pk_hex],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if current_revoked != Some(0) {
+                    return Err(SpacesdError::forbidden(
+                        "AccountNotAuthorized",
+                        "capability key has been revoked",
+                    ));
+                }
+            }
+            commit_with_consumed_jti(
+                tx,
+                &auth_jti,
+                auth_exp,
+                now_i64,
+                prune_jtis,
+                "InvalidDelegationToken",
+                replay_message,
+                mint_result,
+                |conn, cred_jwt| {
+                    record_credential_binding_in_tx(
+                        conn,
+                        &cred_jti,
+                        &space_uri_db,
+                        cap_binding.as_deref(),
+                        exp_i64,
+                        now_i64,
+                        prune_bindings,
+                    )?;
+                    let latest_rev: Option<String> = conn
+                        .query_row(
+                            "SELECT latest_rev FROM space_inventory_state WHERE space_uri = ?1",
+                            params![space_uri_db],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    Ok((cred_jwt, latest_rev))
+                },
             )
-            .optional()
-            .map_err(SpacesdError::from)
         })
         .await?;
 
@@ -552,7 +713,7 @@ fn parse_commitment_bytes(bytes: Vec<u8>) -> Result<[u8; LTHASH_COMMITMENT_BYTES
 
 #[allow(clippy::too_many_arguments)]
 fn apply_materialized_record_mutation(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     space_uri: &str,
     writer_did: &str,
     collection: &str,
@@ -731,6 +892,17 @@ pub(crate) async fn put_record(
     }
 }
 
+struct ValidatedPutRecord {
+    space_str: String,
+    collection: String,
+    rkey: String,
+    explicit_rev: Option<String>,
+    record_uri: String,
+    record_json: String,
+    cid: cid::Cid,
+    cid_str: String,
+}
+
 async fn put_record_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
@@ -738,55 +910,81 @@ async fn put_record_inner(
 ) -> Result<Response, SpacesdError> {
     let now_i64 = now_unix_i64();
     let now_u64 = now_i64.max(0) as u64;
-    let owner_did =
-        authenticate_owner(state, headers, "com.atproto.space.putRecord", now_i64).await?;
+    let proof =
+        verify_owner_request(state, headers, "com.atproto.space.putRecord", now_i64).await?;
 
-    let input: PutRecordInput = serde_json::from_slice(body)
-        .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-    let space = SpaceUri::parse(&input.space)
-        .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-    if space.authority != owner_did || input.repo != owner_did {
-        return Err(SpacesdError::forbidden(
-            "AccountNotAuthorized",
-            "only the Space authority owner may write records",
-        ));
-    }
-    if !is_valid_nsid(&input.collection)
-        || input.collection.starts_with("com.atproto.space.")
-        || !is_valid_rkey(&input.rkey)
-    {
-        return Err(SpacesdError::bad_request(
-            "InvalidRequest",
-            "invalid collection NSID or rkey",
-        ));
-    }
-    let record_uri = space
-        .record_uri(&owner_did, &input.collection, &input.rkey)
-        .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-    let (record_json, cid) = validate_and_cid_record(&input.record)?;
+    let validated: Result<ValidatedPutRecord, SpacesdError> = (|| {
+        let input: PutRecordInput = serde_json::from_slice(body)
+            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+        let space = SpaceUri::parse(&input.space)
+            .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
+        if space.authority != proof.owner_did || input.repo != proof.owner_did {
+            return Err(SpacesdError::forbidden(
+                "AccountNotAuthorized",
+                "only the Space authority owner may write records",
+            ));
+        }
+        if !is_valid_nsid(&input.collection)
+            || input.collection.starts_with("com.atproto.space.")
+            || !is_valid_rkey(&input.rkey)
+        {
+            return Err(SpacesdError::bad_request(
+                "InvalidRequest",
+                "invalid collection NSID or rkey",
+            ));
+        }
+        let record_uri = space
+            .record_uri(&proof.owner_did, &input.collection, &input.rkey)
+            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+        let (record_json, cid) = validate_and_cid_record(&input.record)?;
+        let cid_str = cid.to_string();
+        Ok(ValidatedPutRecord {
+            space_str: space.as_str().to_string(),
+            collection: input.collection,
+            rkey: input.rkey,
+            explicit_rev: input.rev,
+            record_uri,
+            record_json,
+            cid,
+            cid_str,
+        })
+    })();
 
-    let cid_str = cid.to_string();
-    let space_str = space.as_str().to_string();
-    let collection = input.collection;
-    let rkey = input.rkey;
-    let explicit_rev = input.rev;
-    let rev = state
+    let owner_did = proof.owner_did;
+    let jti = proof.jti;
+    let exp = proof.exp;
+    let prune_jtis = state.should_prune_used_jtis(now_i64);
+    let (record_uri, cid_str, rev) = state
         .db
         .write(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let rev = apply_materialized_record_mutation(
-                &tx,
-                &space_str,
-                &owner_did,
-                &collection,
-                &rkey,
+            commit_with_consumed_jti(
+                tx,
+                &jti,
+                exp,
                 now_i64,
-                now_u64,
-                explicit_rev.as_deref(),
-                RecordMutation::Put { record_json, cid },
-            )?;
-            tx.commit()?;
-            Ok(rev)
+                prune_jtis,
+                "InvalidToken",
+                "replayed owner JWT jti",
+                validated,
+                |conn, v| {
+                    let rev = apply_materialized_record_mutation(
+                        conn,
+                        &v.space_str,
+                        &owner_did,
+                        &v.collection,
+                        &v.rkey,
+                        now_i64,
+                        now_u64,
+                        v.explicit_rev.as_deref(),
+                        RecordMutation::Put {
+                            record_json: v.record_json,
+                            cid: v.cid,
+                        },
+                    )?;
+                    Ok((v.record_uri, v.cid_str, rev))
+                },
+            )
         })
         .await?;
 
@@ -824,6 +1022,13 @@ pub(crate) async fn delete_record(
     }
 }
 
+struct ValidatedDeleteRecord {
+    space_str: String,
+    collection: String,
+    rkey: String,
+    explicit_rev: Option<String>,
+}
+
 async fn delete_record_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
@@ -831,47 +1036,66 @@ async fn delete_record_inner(
 ) -> Result<Response, SpacesdError> {
     let now_i64 = now_unix_i64();
     let now_u64 = now_i64.max(0) as u64;
-    let owner_did =
-        authenticate_owner(state, headers, "com.atproto.space.deleteRecord", now_i64).await?;
+    let proof =
+        verify_owner_request(state, headers, "com.atproto.space.deleteRecord", now_i64).await?;
 
-    let input: DeleteRecordInput = serde_json::from_slice(body)
-        .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-    let space = SpaceUri::parse(&input.space)
-        .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-    if space.authority != owner_did || input.repo != owner_did {
-        return Err(SpacesdError::forbidden(
-            "AccountNotAuthorized",
-            "only the Space authority owner may delete records",
-        ));
-    }
-    if !is_valid_nsid(&input.collection) || !is_valid_rkey(&input.rkey) {
-        return Err(SpacesdError::bad_request(
-            "InvalidRequest",
-            "invalid collection NSID or rkey",
-        ));
-    }
+    let validated: Result<ValidatedDeleteRecord, SpacesdError> = (|| {
+        let input: DeleteRecordInput = serde_json::from_slice(body)
+            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+        let space = SpaceUri::parse(&input.space)
+            .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
+        if space.authority != proof.owner_did || input.repo != proof.owner_did {
+            return Err(SpacesdError::forbidden(
+                "AccountNotAuthorized",
+                "only the Space authority owner may delete records",
+            ));
+        }
+        if !is_valid_nsid(&input.collection) || !is_valid_rkey(&input.rkey) {
+            return Err(SpacesdError::bad_request(
+                "InvalidRequest",
+                "invalid collection NSID or rkey",
+            ));
+        }
+        Ok(ValidatedDeleteRecord {
+            space_str: space.as_str().to_string(),
+            collection: input.collection,
+            rkey: input.rkey,
+            explicit_rev: input.rev,
+        })
+    })();
 
-    let space_str = space.as_str().to_string();
-    let collection = input.collection;
-    let rkey = input.rkey;
-    let explicit_rev = input.rev;
+    let owner_did = proof.owner_did;
+    let jti = proof.jti;
+    let exp = proof.exp;
+    let prune_jtis = state.should_prune_used_jtis(now_i64);
     state
         .db
         .write(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            apply_materialized_record_mutation(
-                &tx,
-                &space_str,
-                &owner_did,
-                &collection,
-                &rkey,
+            commit_with_consumed_jti(
+                tx,
+                &jti,
+                exp,
                 now_i64,
-                now_u64,
-                explicit_rev.as_deref(),
-                RecordMutation::Delete,
-            )?;
-            tx.commit()?;
-            Ok(())
+                prune_jtis,
+                "InvalidToken",
+                "replayed owner JWT jti",
+                validated,
+                |conn, v| {
+                    apply_materialized_record_mutation(
+                        conn,
+                        &v.space_str,
+                        &owner_did,
+                        &v.collection,
+                        &v.rkey,
+                        now_i64,
+                        now_u64,
+                        v.explicit_rev.as_deref(),
+                        RecordMutation::Delete,
+                    )?;
+                    Ok(())
+                },
+            )
         })
         .await?;
 
@@ -2099,6 +2323,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mutating_handlers_and_authorize_space_sync_use_single_db_write_and_reject_replays() {
+        use atproto_spaces::{
+            derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let state = SpacesdState::new("did:web:single-write.example", SpacesdDb::Memory).unwrap();
+        let alice = "did:plc:alice00000000000000000000";
+        let owner_sk = SigningKey::from_bytes(&[0x55; 32]);
+        state.register_owner_ed25519_key(alice, owner_sk.verifying_key());
+        let space = format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-sw");
+
+        let mint_owner_headers = |lxm: &str, jti: &str| {
+            let now = now_unix_i64();
+            let hdr = BASE64URL
+                .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "at+jwt" })).unwrap());
+            let claims = BASE64URL.encode(
+                serde_json::to_vec(&json!({
+                    "iss": alice,
+                    "aud": &state.service_did,
+                    "lxm": lxm,
+                    "iat": now,
+                    "exp": now + 60,
+                    "jti": jti,
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{hdr}.{claims}");
+            let sig = owner_sk.sign(signing_input.as_bytes()).to_bytes();
+            let jwt = format!("{signing_input}.{}", BASE64URL.encode(sig));
+            let mut h = HeaderMap::new();
+            h.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+            );
+            h
+        };
+
+        let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x77; 32], "conv-sw", 1);
+        let cap_hex = hex::encode(cap_pk);
+
+        // 1. registerCapability -> exactly 1 DbPool::write, replay rejected.
+        state.db.reset_write_count();
+        let reg_headers = mint_owner_headers("com.atproto.space.registerCapability", "jti-reg-1");
+        let reg_body = serde_json::to_vec(&json!({
+            "space": space,
+            "capPubkeyHex": cap_hex,
+        }))
+        .unwrap();
+        let resp = register_capability_inner(&state, &reg_headers, &reg_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.db.write_count(), 1);
+        let replay = register_capability_inner(&state, &reg_headers, &reg_body).await;
+        assert!(matches!(
+            replay,
+            Err(SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            })
+        ));
+
+        // 2. putRecord -> exactly 1 DbPool::write, replay rejected.
+        state.db.reset_write_count();
+        let put_headers = mint_owner_headers("com.atproto.space.putRecord", "jti-put-1");
+        let put_body = serde_json::to_vec(&json!({
+            "space": space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+            "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+        }))
+        .unwrap();
+        let resp = put_record_inner(&state, &put_headers, &put_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.db.write_count(), 1);
+        let replay = put_record_inner(&state, &put_headers, &put_body).await;
+        assert!(matches!(
+            replay,
+            Err(SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            })
+        ));
+
+        // 3. authorizeSpaceSync (capability proof) -> exactly 1 DbPool::write, returns spaceRev.
+        state.db.reset_write_count();
+        let eph = P256SecretKey::generate();
+        let cred_key = encode_p256_did_key(&eph.public_key());
+        let now = now_unix_i64();
+        let cap_jwt = mint_space_read_cap_jwt(
+            &cap_sk,
+            &SpaceReadCapClaims {
+                iss: "did:plc:bob0000000000000000000000".into(),
+                aud: state.service_did.clone(),
+                sub: space.clone(),
+                jti: "jti-cap-1".into(),
+                iat: now,
+                exp: now + 60,
+            },
+        )
+        .unwrap();
+        let auth_body = serde_json::to_vec(&json!({
+            "space": space,
+            "credentialKey": cred_key,
+            "capabilityProof": cap_jwt,
+        }))
+        .unwrap();
+        let resp = authorize_space_sync_inner(&state, &HeaderMap::new(), &auth_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.db.write_count(), 1);
+        let auth_json: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(auth_json["credential"].as_str().is_some());
+        assert!(auth_json["spaceRev"].as_str().is_some());
+
+        // 4. deleteRecord -> exactly 1 DbPool::write, replay rejected.
+        state.db.reset_write_count();
+        let del_headers = mint_owner_headers("com.atproto.space.deleteRecord", "jti-del-1");
+        let del_body = serde_json::to_vec(&json!({
+            "space": space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+        }))
+        .unwrap();
+        let resp = delete_record_inner(&state, &del_headers, &del_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.db.write_count(), 1);
+        let replay = delete_record_inner(&state, &del_headers, &del_body).await;
+        assert!(matches!(
+            replay,
+            Err(SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            })
+        ));
+
+        // 5. revokeCapability -> exactly 1 DbPool::write, replay rejected.
+        state.db.reset_write_count();
+        let rev_headers = mint_owner_headers("com.atproto.space.revokeCapability", "jti-rev-1");
+        let rev_body = serde_json::to_vec(&json!({
+            "space": space,
+            "capPubkeyHex": cap_hex,
+        }))
+        .unwrap();
+        let resp = revoke_capability_inner(&state, &rev_headers, &rev_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.db.write_count(), 1);
+        let replay = revoke_capability_inner(&state, &rev_headers, &rev_body).await;
+        assert!(matches!(
+            replay,
+            Err(SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn list_records_enforces_byte_budget_and_paginates_multi_megabyte_results() {
         let state = SpacesdState::new("did:web:test.example", SpacesdDb::Memory).unwrap();
         let space =
@@ -2422,5 +2819,563 @@ mod tests {
             matches!(err, SpacesdError::Internal(ref msg) if msg.contains("stored record JSON invalid")),
             "expected Internal stored record JSON invalid error, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn jti_consumption_contract_matches_main_across_validation_errors_and_replay_precedence()
+    {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let state = SpacesdState::new("did:web:jti-compat.example", SpacesdDb::Memory).unwrap();
+        let alice = "did:plc:alice00000000000000000000";
+        let bob = "did:plc:bob0000000000000000000000";
+        let owner_sk = SigningKey::from_bytes(&[0x61; 32]);
+        state.register_owner_ed25519_key(alice, owner_sk.verifying_key());
+        let alice_space = format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-jti");
+        let bob_space = format!("at:space/{bob}/blue.catbird.partridge.conversation/conv-jti");
+        let (_, cap_pk) =
+            atproto_spaces::derive_space_read_capability_keypair(&[0x63; 32], "conv-jti", 1);
+        let valid_cap_hex = hex::encode(cap_pk);
+
+        let mint_owner_headers = |lxm: &str, jti: &str| {
+            let now = now_unix_i64();
+            let hdr = BASE64URL
+                .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "at+jwt" })).unwrap());
+            let claims = BASE64URL.encode(
+                serde_json::to_vec(&json!({
+                    "iss": alice,
+                    "aud": &state.service_did,
+                    "lxm": lxm,
+                    "iat": now,
+                    "exp": now + 60,
+                    "jti": jti,
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{hdr}.{claims}");
+            let sig = owner_sk.sign(signing_input.as_bytes()).to_bytes();
+            let jwt = format!("{signing_input}.{}", BASE64URL.encode(sig));
+            let mut h = HeaderMap::new();
+            h.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+            );
+            h
+        };
+
+        let assert_replayed_owner_jti = |err: SpacesdError, ctx: &str| {
+            assert!(
+                matches!(
+                    err,
+                    SpacesdError::Http {
+                        status: StatusCode::UNAUTHORIZED,
+                        code: "InvalidToken",
+                        ..
+                    }
+                ),
+                "{ctx}: expected 401 InvalidToken on replay, got {err:?}"
+            );
+        };
+
+        // 1. registerCapability: invalid JSON consumes JTI; replay with valid body gets 401,
+        //    and replay with invalid body ALSO gets 401 before body validation.
+        let reg_bad_json_hdrs =
+            mint_owner_headers("com.atproto.space.registerCapability", "jti-reg-bad-json");
+        let err = register_capability_inner(&state, &reg_bad_json_hdrs, b"{not-json")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::BAD_REQUEST,
+                code: "InvalidRequest",
+                ..
+            }
+        ));
+        let valid_reg_body = serde_json::to_vec(&json!({
+            "space": alice_space,
+            "capPubkeyHex": valid_cap_hex,
+        }))
+        .unwrap();
+        assert_replayed_owner_jti(
+            register_capability_inner(&state, &reg_bad_json_hdrs, &valid_reg_body)
+                .await
+                .unwrap_err(),
+            "registerCapability replay with valid body after bad JSON",
+        );
+        assert_replayed_owner_jti(
+            register_capability_inner(&state, &reg_bad_json_hdrs, b"{not-json")
+                .await
+                .unwrap_err(),
+            "registerCapability replay with invalid body must fail with 401 before 400",
+        );
+
+        // 2. registerCapability: wrong Space authority (403) consumes JTI.
+        let reg_wrong_auth_hdrs =
+            mint_owner_headers("com.atproto.space.registerCapability", "jti-reg-wrong-auth");
+        let wrong_auth_body = serde_json::to_vec(&json!({
+            "space": bob_space,
+            "capPubkeyHex": valid_cap_hex,
+        }))
+        .unwrap();
+        let err = register_capability_inner(&state, &reg_wrong_auth_hdrs, &wrong_auth_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::FORBIDDEN,
+                code: "AccountNotAuthorized",
+                ..
+            }
+        ));
+        assert_replayed_owner_jti(
+            register_capability_inner(&state, &reg_wrong_auth_hdrs, &valid_reg_body)
+                .await
+                .unwrap_err(),
+            "registerCapability replay after 403 wrong authority",
+        );
+
+        // 3. revokeCapability: invalid capPubkeyHex (400) and missing capability (404) both consume JTI.
+        let rev_bad_hex_hdrs =
+            mint_owner_headers("com.atproto.space.revokeCapability", "jti-rev-bad-hex");
+        let bad_hex_body = serde_json::to_vec(&json!({
+            "space": alice_space,
+            "capPubkeyHex": "not-hex",
+        }))
+        .unwrap();
+        let err = revoke_capability_inner(&state, &rev_bad_hex_hdrs, &bad_hex_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::BAD_REQUEST,
+                code: "InvalidRequest",
+                ..
+            }
+        ));
+        assert_replayed_owner_jti(
+            revoke_capability_inner(&state, &rev_bad_hex_hdrs, &valid_reg_body)
+                .await
+                .unwrap_err(),
+            "revokeCapability replay after 400 bad hex",
+        );
+
+        let rev_missing_hdrs =
+            mint_owner_headers("com.atproto.space.revokeCapability", "jti-rev-missing");
+        let err = revoke_capability_inner(&state, &rev_missing_hdrs, &valid_reg_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::NOT_FOUND,
+                code: "CapabilityNotFound",
+                ..
+            }
+        ));
+        assert_replayed_owner_jti(
+            revoke_capability_inner(&state, &rev_missing_hdrs, &valid_reg_body)
+                .await
+                .unwrap_err(),
+            "revokeCapability replay after 404 CapabilityNotFound",
+        );
+
+        // 4. putRecord: invalid NSID (400) and wrong repo (403) both consume JTI;
+        //    replayed JTI with invalid body returns 401 before 400.
+        let put_bad_nsid_hdrs =
+            mint_owner_headers("com.atproto.space.putRecord", "jti-put-bad-nsid");
+        let bad_nsid_body = serde_json::to_vec(&json!({
+            "space": alice_space,
+            "repo": alice,
+            "collection": "com.atproto.space.reserved",
+            "rkey": "rec-1",
+            "record": { "hello": "world" },
+        }))
+        .unwrap();
+        let err = put_record_inner(&state, &put_bad_nsid_hdrs, &bad_nsid_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::BAD_REQUEST,
+                code: "InvalidRequest",
+                ..
+            }
+        ));
+        let valid_put_body = serde_json::to_vec(&json!({
+            "space": alice_space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+            "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+        }))
+        .unwrap();
+        assert_replayed_owner_jti(
+            put_record_inner(&state, &put_bad_nsid_hdrs, &valid_put_body)
+                .await
+                .unwrap_err(),
+            "putRecord replay with valid body after 400 bad NSID",
+        );
+        assert_replayed_owner_jti(
+            put_record_inner(&state, &put_bad_nsid_hdrs, &bad_nsid_body)
+                .await
+                .unwrap_err(),
+            "putRecord replay with invalid body must fail with 401 before 400",
+        );
+
+        // 5. deleteRecord: wrong authority (403) consumes JTI; replay returns 401 before 403.
+        let del_wrong_auth_hdrs =
+            mint_owner_headers("com.atproto.space.deleteRecord", "jti-del-wrong-auth");
+        let del_wrong_auth_body = serde_json::to_vec(&json!({
+            "space": bob_space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+        }))
+        .unwrap();
+        let err = delete_record_inner(&state, &del_wrong_auth_hdrs, &del_wrong_auth_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::FORBIDDEN,
+                code: "AccountNotAuthorized",
+                ..
+            }
+        ));
+        assert_replayed_owner_jti(
+            delete_record_inner(&state, &del_wrong_auth_hdrs, &del_wrong_auth_body)
+                .await
+                .unwrap_err(),
+            "deleteRecord replay with wrong authority must fail with 401 before 403",
+        );
+    }
+
+    #[tokio::test]
+    async fn jti_consumption_contract_matches_main_on_transaction_rollback_paths() {
+        use atproto_spaces::{
+            derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let state = SpacesdState::new("did:web:jti-rollback.example", SpacesdDb::Memory).unwrap();
+        let alice = "did:plc:alice00000000000000000000";
+        let owner_sk = SigningKey::from_bytes(&[0x62; 32]);
+        state.register_owner_ed25519_key(alice, owner_sk.verifying_key());
+        let space = format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-rb");
+
+        let mint_owner_headers = |lxm: &str, jti: &str| {
+            let now = now_unix_i64();
+            let hdr = BASE64URL
+                .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "at+jwt" })).unwrap());
+            let claims = BASE64URL.encode(
+                serde_json::to_vec(&json!({
+                    "iss": alice,
+                    "aud": &state.service_did,
+                    "lxm": lxm,
+                    "iat": now,
+                    "exp": now + 60,
+                    "jti": jti,
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{hdr}.{claims}");
+            let sig = owner_sk.sign(signing_input.as_bytes()).to_bytes();
+            let jwt = format!("{signing_input}.{}", BASE64URL.encode(sig));
+            let mut h = HeaderMap::new();
+            h.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+            );
+            h
+        };
+
+        // Seed an initial record at explicit rev `3l2aaaaaaaaa5`.
+        let seed_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-rb-seed");
+        let seed_body = serde_json::to_vec(&json!({
+            "space": space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+            "rev": "3l2aaaaaaaaa5",
+            "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+        }))
+        .unwrap();
+        let resp = put_record_inner(&state, &seed_hdrs, &seed_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 1. putRecord FutureRev (non-monotonic explicit rev): mutation rejected, record unchanged,
+        //    and JTI MUST remain consumed.
+        let future_rev_put_hdrs =
+            mint_owner_headers("com.atproto.space.putRecord", "jti-rb-put-future-rev");
+        let future_rev_put_body = serde_json::to_vec(&json!({
+            "space": space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+            "rev": "3l2aaaaaaaaa4",
+            "record": { "$type": "blue.catbird.partridge.batch", "seq": 999 },
+        }))
+        .unwrap();
+        let err = put_record_inner(&state, &future_rev_put_hdrs, &future_rev_put_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::BAD_REQUEST,
+                code: "FutureRev",
+                ..
+            }
+        ));
+        let valid_put_body = serde_json::to_vec(&json!({
+            "space": space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+            "rev": "3l2aaaaaaaaa6",
+            "record": { "$type": "blue.catbird.partridge.batch", "seq": 2 },
+        }))
+        .unwrap();
+        let replay = put_record_inner(&state, &future_rev_put_hdrs, &valid_put_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            }
+        ));
+
+        // 2. deleteRecord FutureRev: record stays live (deleted = 0), JTI stays consumed.
+        let future_rev_del_hdrs =
+            mint_owner_headers("com.atproto.space.deleteRecord", "jti-rb-del-future-rev");
+        let future_rev_del_body = serde_json::to_vec(&json!({
+            "space": space,
+            "repo": alice,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+            "rev": "3l2aaaaaaaaa5",
+        }))
+        .unwrap();
+        let err = delete_record_inner(&state, &future_rev_del_hdrs, &future_rev_del_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::BAD_REQUEST,
+                code: "FutureRev",
+                ..
+            }
+        ));
+        {
+            let db = state.db.writer_lock();
+            let (deleted, rev): (i64, String) = db
+                .query_row(
+                    "SELECT deleted, rev FROM space_records
+                      WHERE space_uri = ?1 AND writer_did = ?2 AND rkey = 'rec-1'",
+                    params![space, alice],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(deleted, 0, "failed deleteRecord must not delete the record");
+            assert_eq!(rev, "3l2aaaaaaaaa5");
+        }
+        let replay = delete_record_inner(&state, &future_rev_del_hdrs, &future_rev_del_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            }
+        ));
+
+        // 3. Mid-transaction mutation error AFTER partial writes to space_records & space_writers:
+        //    corrupt space_inventory_state.lthash_state so apply_materialized_record_mutation fails
+        //    after updating space_records and space_writers. The nested SAVEPOINT must roll back
+        //    both table mutations while the outer transaction commits the consumed JTI.
+        let saved_inv_state: Vec<u8> = {
+            let db = state.db.writer_lock();
+            let orig: Vec<u8> = db
+                .query_row(
+                    "SELECT lthash_state FROM space_inventory_state WHERE space_uri = ?1",
+                    params![space],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "UPDATE space_inventory_state SET lthash_state = X'deadbeef' WHERE space_uri = ?1",
+                params![space],
+            )
+            .unwrap();
+            orig
+        };
+        let mid_tx_fail_hdrs =
+            mint_owner_headers("com.atproto.space.putRecord", "jti-rb-mid-tx-fail");
+        let err = put_record_inner(&state, &mid_tx_fail_hdrs, &valid_put_body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SpacesdError::Internal(ref msg) if msg.contains("invalid inventory LtHash state")),
+            "expected internal inventory LtHash error, got {err:?}"
+        );
+        {
+            let db = state.db.writer_lock();
+            let rec_rev: String = db
+                .query_row(
+                    "SELECT rev FROM space_records
+                      WHERE space_uri = ?1 AND writer_did = ?2 AND rkey = 'rec-1'",
+                    params![space, alice],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                rec_rev, "3l2aaaaaaaaa5",
+                "SAVEPOINT rollback must undo space_records update"
+            );
+            let writer_rev: String = db
+                .query_row(
+                    "SELECT latest_rev FROM space_writers
+                      WHERE space_uri = ?1 AND writer_did = ?2",
+                    params![space, alice],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                writer_rev, "3l2aaaaaaaaa5",
+                "SAVEPOINT rollback must undo space_writers update"
+            );
+            let jti_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM space_used_jtis WHERE jti = 'jti-rb-mid-tx-fail'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                jti_count, 1,
+                "outer transaction must still commit consumed JTI after SAVEPOINT rollback"
+            );
+            // Restore valid inventory state and verify replay is rejected as 401.
+            db.execute(
+                "UPDATE space_inventory_state SET lthash_state = ?1 WHERE space_uri = ?2",
+                params![saved_inv_state, space],
+            )
+            .unwrap();
+        }
+        let replay = put_record_inner(&state, &mid_tx_fail_hdrs, &valid_put_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            }
+        ));
+
+        // 4. authorizeSpaceSync rollback path:
+        //    register a capability, then force record_credential_binding_in_tx to abort via a
+        //    SQLite trigger. The binding must not persist, while the capability JTI MUST remain
+        //    consumed so replaying the capability JWT after clearing the trigger returns 401.
+        let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x79; 32], "conv-rb", 1);
+        let cap_hex = hex::encode(cap_pk);
+        let reg_hdrs = mint_owner_headers("com.atproto.space.registerCapability", "jti-rb-cap-reg");
+        let reg_body = serde_json::to_vec(&json!({
+            "space": space,
+            "capPubkeyHex": cap_hex,
+        }))
+        .unwrap();
+        register_capability_inner(&state, &reg_hdrs, &reg_body)
+            .await
+            .unwrap();
+
+        {
+            let db = state.db.writer_lock();
+            db.execute_batch(
+                "CREATE TRIGGER fail_binding_insert
+                 BEFORE INSERT ON space_credential_bindings
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated binding failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let eph = P256SecretKey::generate();
+        let cred_key = encode_p256_did_key(&eph.public_key());
+        let now = now_unix_i64();
+        let cap_jwt = mint_space_read_cap_jwt(
+            &cap_sk,
+            &SpaceReadCapClaims {
+                iss: "did:plc:bob0000000000000000000000".into(),
+                aud: state.service_did.clone(),
+                sub: space.clone(),
+                jti: "jti-rb-cap-auth".into(),
+                iat: now,
+                exp: now + 60,
+            },
+        )
+        .unwrap();
+        let auth_body = serde_json::to_vec(&json!({
+            "space": space,
+            "credentialKey": cred_key,
+            "capabilityProof": cap_jwt,
+        }))
+        .unwrap();
+        let err = authorize_space_sync_inner(&state, &HeaderMap::new(), &auth_body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SpacesdError::Sqlite(_)),
+            "expected SQLite error from simulated binding failure, got {err:?}"
+        );
+        {
+            let db = state.db.writer_lock();
+            db.execute_batch("DROP TRIGGER fail_binding_insert;")
+                .unwrap();
+            let binding_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM space_credential_bindings WHERE space_uri = ?1",
+                    params![space],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(binding_count, 0, "aborted binding must not be persisted");
+            let jti_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM space_used_jtis WHERE jti = 'jti-rb-cap-auth'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                jti_count, 1,
+                "capability JTI must remain consumed when binding insert rolls back"
+            );
+        }
+        let replay = authorize_space_sync_inner(&state, &HeaderMap::new(), &auth_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidDelegationToken",
+                ..
+            }
+        ));
     }
 }
