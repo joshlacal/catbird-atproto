@@ -22,7 +22,6 @@ use std::pin::{pin, Pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::sync::watch;
 
 const OWNER_JWT_MAX_LIFETIME_SECS: i64 = 60;
 const OWNER_JWT_MAX_CLOCK_SKEW_SECS: i64 = 30;
@@ -302,7 +301,7 @@ impl ServiceAuthKeyResolver for SpacesdServiceAuthKeyResolver<'_> {
                     key_id: "#atproto".to_owned(),
                     reason: e.to_string(),
                 })?;
-            for entry in keys.iter() {
+            for entry in &keys {
                 if let Some(pk) = entry.key.to_petrel_public_key() {
                     if pk.jwt_algorithm() == self.expected_alg {
                         return Ok(pk);
@@ -792,12 +791,22 @@ async fn fetch_did_document_bytes(
     Ok(bytes)
 }
 
-fn resolved_owner_keys_from_doc(
-    doc: &atproto_spaces::did_resolver::DidDocument,
-    ed25519_keys: &[(String, EdVerifyingKey)],
-) -> Result<Arc<[ResolvedOwnerKey]>, String> {
-    let mut keys = Vec::with_capacity(ed25519_keys.len() + usize::from(doc.atproto_key.is_some()));
-    if let Some(k) = doc.atproto_key.clone() {
+async fn resolve_remote_owner_keys(
+    state: &SpacesdState,
+    did: &str,
+    force_refresh: bool,
+) -> Result<(Vec<ResolvedOwnerKey>, bool), SpacesdError> {
+    let http_client = state.http_client.clone();
+    let (doc, ed25519_keys, from_cache) = state
+        .did_resolver
+        .resolve_did_with_ed25519_using(did, force_refresh, move |url| async move {
+            fetch_did_document_bytes(&http_client, url).await
+        })
+        .await
+        .map_err(|e| SpacesdError::unauthorized("InvalidToken", e.to_string()))?;
+
+    let mut keys = Vec::new();
+    if let Some(k) = doc.atproto_key {
         keys.push(ResolvedOwnerKey {
             kid: Some("#atproto".to_string()),
             key: OwnerVerifyingKey::Space(k),
@@ -805,131 +814,17 @@ fn resolved_owner_keys_from_doc(
     }
     for (frag, vk) in ed25519_keys {
         keys.push(ResolvedOwnerKey {
-            kid: Some(frag.clone()),
-            key: OwnerVerifyingKey::Ed25519(*vk),
+            kid: Some(frag),
+            key: OwnerVerifyingKey::Ed25519(vk),
         });
     }
     if keys.is_empty() {
-        return Err("DID document contains no supported verification key".to_string());
+        return Err(SpacesdError::unauthorized(
+            "InvalidToken",
+            "DID document contains no supported verification key",
+        ));
     }
-    Ok(Arc::from(keys))
-}
-
-struct DidSingleflightGuard<'a> {
-    map: &'a crate::DidSingleflightMap,
-    did: String,
-    tx: Option<watch::Sender<Option<crate::DidSingleflightResult>>>,
-}
-
-impl<'a> DidSingleflightGuard<'a> {
-    fn complete(mut self, result: crate::DidSingleflightResult) {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.did);
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send_replace(Some(result));
-        }
-    }
-}
-
-impl Drop for DidSingleflightGuard<'_> {
-    fn drop(&mut self) {
-        if self.tx.take().is_some() {
-            // Leader was cancelled or panicked before completing; remove entry so followers retry.
-            self.map
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.did);
-        }
-    }
-}
-
-async fn resolve_remote_owner_keys(
-    state: &SpacesdState,
-    did: &str,
-    force_refresh: bool,
-) -> Result<(Arc<[ResolvedOwnerKey]>, bool), SpacesdError> {
-    loop {
-        if let Some((doc, ed25519_keys)) = state
-            .did_resolver
-            .get_cached_did_with_ed25519(did, force_refresh)
-        {
-            let keys = resolved_owner_keys_from_doc(&doc, &ed25519_keys)
-                .map_err(|msg| SpacesdError::unauthorized("InvalidToken", msg))?;
-            return Ok((keys, true));
-        }
-
-        enum FlightRole<'a> {
-            Leader(DidSingleflightGuard<'a>),
-            Follower(watch::Receiver<Option<crate::DidSingleflightResult>>),
-            CacheHit(Arc<[ResolvedOwnerKey]>),
-        }
-
-        let role = {
-            let mut in_flight = state
-                .in_flight_did_fetches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(rx) = in_flight.get(did) {
-                FlightRole::Follower(rx.clone())
-            } else if let Some((doc, ed25519_keys)) = state
-                .did_resolver
-                .get_cached_did_with_ed25519(did, force_refresh)
-            {
-                let keys = resolved_owner_keys_from_doc(&doc, &ed25519_keys)
-                    .map_err(|msg| SpacesdError::unauthorized("InvalidToken", msg))?;
-                FlightRole::CacheHit(keys)
-            } else {
-                let (tx, rx) = watch::channel(None);
-                in_flight.insert(did.to_string(), rx);
-                FlightRole::Leader(DidSingleflightGuard {
-                    map: &state.in_flight_did_fetches,
-                    did: did.to_string(),
-                    tx: Some(tx),
-                })
-            }
-        };
-
-        match role {
-            FlightRole::CacheHit(keys) => return Ok((keys, true)),
-            FlightRole::Follower(mut rx) => {
-                match rx.wait_for(|v| v.is_some()).await {
-                    Ok(guard) => {
-                        let result = guard.as_ref().expect("wait_for ensured Some").clone();
-                        return result
-                            .map(|keys| (keys, false))
-                            .map_err(|msg| SpacesdError::unauthorized("InvalidToken", msg));
-                    }
-                    Err(_) => {
-                        // Leader was dropped before completing; retry loop.
-                        continue;
-                    }
-                }
-            }
-            FlightRole::Leader(guard) => {
-                let result: crate::DidSingleflightResult = async {
-                    let url = state
-                        .did_resolver
-                        .resolution_url(did)
-                        .map_err(|e| e.to_string())?;
-                    let bytes = fetch_did_document_bytes(&state.http_client, url)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let (doc, ed25519_keys) = state
-                        .did_resolver
-                        .cache_did_bytes_with_ed25519(did, &bytes)
-                        .map_err(|e| e.to_string())?;
-                    resolved_owner_keys_from_doc(&doc, &ed25519_keys)
-                }
-                .await;
-                guard.complete(result.clone());
-                return result
-                    .map(|keys| (keys, false))
-                    .map_err(|msg| SpacesdError::unauthorized("InvalidToken", msg));
-            }
-        }
-    }
+    Ok((keys, from_cache))
 }
 
 /// Authenticate a read request (`getRecord`, `listRecords`, `listWriters`, `getSpace`) using

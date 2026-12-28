@@ -34,11 +34,11 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 pub const DEFAULT_REMOTE_OWNER_KEY_CACHE_CAPACITY: usize = 1024;
@@ -47,10 +47,6 @@ pub const DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_DB_PRUNE_INTERVAL_SECS: i64 = 30;
 const DID_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DID_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-pub(crate) type DidSingleflightResult = Result<Arc<[ResolvedOwnerKey]>, String>;
-pub(crate) type DidSingleflightMap =
-    Mutex<HashMap<String, watch::Receiver<Option<DidSingleflightResult>>>>;
 
 #[derive(Debug, Error)]
 pub enum SpacesdError {
@@ -228,7 +224,6 @@ pub struct SpacesdState {
     pub(crate) self_key_resolver: StaticDidResolver,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
     pub(crate) did_resolver: HttpDidResolver<DeferredDidTransport>,
-    pub(crate) in_flight_did_fetches: DidSingleflightMap,
     pub(crate) last_jti_prune_secs: AtomicI64,
     pub(crate) last_binding_prune_secs: AtomicI64,
     pub(crate) signature_replay_cache: InMemorySignatureReplayCache,
@@ -300,7 +295,6 @@ impl SpacesdState {
             self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
             did_resolver,
-            in_flight_did_fetches: Mutex::new(HashMap::new()),
             last_jti_prune_secs: AtomicI64::new(i64::MIN),
             last_binding_prune_secs: AtomicI64::new(i64::MIN),
             signature_replay_cache: InMemorySignatureReplayCache::new(),
