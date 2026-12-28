@@ -1509,6 +1509,421 @@ fn authorize_space_sync_rejects_unsafe_notify_endpoints_before_registering() {
     });
 }
 
+struct YieldPolls {
+    remaining: usize,
+}
+
+impl std::future::Future for YieldPolls {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.remaining == 0 {
+            std::task::Poll::Ready(())
+        } else {
+            self.remaining -= 1;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
+struct ParallelObservingTransport {
+    inner: Rc<MockNetwork>,
+    in_flight: Rc<RefCell<usize>>,
+    max_in_flight: Rc<RefCell<usize>>,
+    get_record_signatures: Rc<RefCell<Vec<String>>>,
+    get_record_accept_signatures: Rc<RefCell<Vec<String>>>,
+    tamper_rkey: Rc<RefCell<Option<String>>>,
+    revoked_authorization: Rc<RefCell<Option<String>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl SpaceTransport for ParallelObservingTransport {
+    async fn send_http(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &HeaderMap,
+        body: Option<&[u8]>,
+    ) -> atproto_spaces::Result<HttpResponse> {
+        let parsed = url::Url::parse(url).unwrap();
+        if method == Method::GET && parsed.path() == "/xrpc/com.atproto.space.getRecord" {
+            let rkey = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "rkey")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+
+            let auth = headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let sig = headers
+                .get("signature")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let accept_sig = headers
+                .get(ACCEPT_SIGNATURE_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            self.get_record_signatures.borrow_mut().push(sig);
+            self.get_record_accept_signatures
+                .borrow_mut()
+                .push(accept_sig);
+
+            let cur = {
+                let mut g = self.in_flight.borrow_mut();
+                *g += 1;
+                let mut m = self.max_in_flight.borrow_mut();
+                if *g > *m {
+                    *m = *g;
+                }
+                *g
+            };
+            // Ensure completions happen out of order: higher numeric rkey suffixes yield longer
+            // so earlier-listed (newest) records finish AFTER later-listed records.
+            let suffix: usize = rkey
+                .chars()
+                .rev()
+                .take(2)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(cur);
+            YieldPolls {
+                remaining: suffix.saturating_add(1),
+            }
+            .await;
+
+            let is_revoked = self
+                .revoked_authorization
+                .borrow()
+                .as_ref()
+                .is_some_and(|revoked| revoked == &auth);
+            if is_revoked {
+                *self.in_flight.borrow_mut() -= 1;
+                return Ok(HttpResponse {
+                    status: 401,
+                    headers: HeaderMap::new(),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "error": "CredentialRevoked",
+                        "message": "credential was revoked during fan-out",
+                    }))
+                    .unwrap(),
+                });
+            }
+
+            if self
+                .tamper_rkey
+                .borrow()
+                .as_deref()
+                .is_some_and(|target| target == rkey)
+            {
+                let mut resp = self.inner.send_http(method, url, headers, body).await?;
+                resp.headers.insert(
+                    http::header::HeaderName::from_static("signature"),
+                    HeaderValue::from_static(
+                        "atproto-space-record=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:",
+                    ),
+                );
+                *self.in_flight.borrow_mut() -= 1;
+                return Ok(resp);
+            }
+
+            let resp = self.inner.send_http(method, url, headers, body).await;
+            *self.in_flight.borrow_mut() -= 1;
+            return resp;
+        }
+
+        // Yield once on authorizeSpaceSync too so concurrent waiters exercise single-flight coalescing.
+        if method == Method::POST && parsed.path() == "/xrpc/com.atproto.space.authorizeSpaceSync" {
+            YieldPolls { remaining: 2 }.await;
+        }
+
+        self.inner.send_http(method, url, headers, body).await
+    }
+}
+
+#[test]
+fn parallel_get_record_fanout_respects_concurrency_cap_preserves_order_and_reuses_headers() {
+    pollster_block_on(async {
+        let now_sec = 1_762_000_000u64;
+        let authority_did = "did:web:mls.catbird.blue";
+        let alice_did = "did:plc:alice00000000000000000000";
+        let bob_did = "did:plc:bob0000000000000000000000";
+        let space_uri =
+            "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a55";
+        let collection = "blue.catbird.partridge.batch";
+
+        let authority_sk = SpaceSigningKey::random_p256();
+        let alice_sk = SpaceSigningKey::random_p256();
+        let bob_sk = SpaceSigningKey::random_p256();
+        let alice_kem = P256SecretKey::generate();
+
+        let did_resolver = StaticDidResolver::new();
+        did_resolver.insert(DidDocument::with_keys(
+            authority_did,
+            authority_sk.verifying_key(),
+            None,
+            "https://mls.catbird.blue",
+        ));
+        did_resolver.insert(DidDocument::with_keys(
+            alice_did,
+            alice_sk.verifying_key(),
+            Some(encode_p256_did_key(&alice_kem.public_key())),
+            "https://pds-alice.example",
+        ));
+        did_resolver.insert(DidDocument::with_keys(
+            bob_did,
+            bob_sk.verifying_key(),
+            None,
+            "https://pds-bob.example",
+        ));
+        let did_resolver = Rc::new(did_resolver);
+
+        let backend = InMemorySpaceHostBackend::new();
+        backend.create_space(
+            space_uri,
+            authority_did,
+            SpaceRecordPolicy::Members(vec![alice_did.to_string(), bob_did.to_string()]),
+        );
+        let space_host = Rc::new(SpaceHost::new(
+            authority_did.to_string(),
+            authority_sk,
+            did_resolver.clone(),
+            backend,
+        ));
+
+        let mut alice_repo = MockRepoHost::new(alice_did, alice_kem);
+        let mut expected_rkeys = Vec::new();
+        for i in 1..=20u32 {
+            let rkey = format!("3l2aaaaaaaa{i:02}");
+            alice_repo.put_record(
+                collection,
+                &rkey,
+                &rkey,
+                serde_json::json!({ "$type": collection, "seq": i }),
+            );
+            expected_rkeys.push(rkey);
+        }
+        expected_rkeys.reverse(); // listRecords(reverse=true) returns newest-first
+
+        let mut repo_map = BTreeMap::new();
+        repo_map.insert(alice_did.to_string(), alice_repo);
+        let repos = Rc::new(RefCell::new(repo_map));
+
+        let inner_network = Rc::new(MockNetwork {
+            space_host,
+            repos,
+            now_sec,
+            authorize_calls: Rc::new(RefCell::new(0)),
+            next_list_writers_error: Rc::new(RefCell::new(None)),
+        });
+
+        let transport = Rc::new(ParallelObservingTransport {
+            inner: inner_network.clone(),
+            in_flight: Rc::new(RefCell::new(0)),
+            max_in_flight: Rc::new(RefCell::new(0)),
+            get_record_signatures: Rc::new(RefCell::new(Vec::new())),
+            get_record_accept_signatures: Rc::new(RefCell::new(Vec::new())),
+            tamper_rkey: Rc::new(RefCell::new(None)),
+            revoked_authorization: Rc::new(RefCell::new(None)),
+        });
+
+        let bob_minter = Rc::new(StaticDelegationMinter {
+            user_did: bob_did.to_string(),
+            user_signing_key: bob_sk,
+            fixed_jti: None,
+            now_sec,
+        });
+        let cred_cache = Rc::new(CredentialCache::new(
+            transport.clone(),
+            did_resolver.clone(),
+            bob_minter,
+        ));
+        let sync_engine = SpaceSyncEngine::new(transport.clone(), did_resolver, cred_cache)
+            .with_get_record_concurrency(6);
+
+        let records = sync_engine
+            .fetch_newest_records_verified(space_uri, alice_did, collection, 20, now_sec)
+            .await
+            .expect("parallel cold-open succeeds");
+
+        assert_eq!(
+            *transport.max_in_flight.borrow(),
+            6,
+            "fan-out must reach and never exceed configured concurrency cap of 6"
+        );
+        let actual_rkeys: Vec<String> = records.iter().map(|r| r.rkey.clone()).collect();
+        assert_eq!(
+            actual_rkeys, expected_rkeys,
+            "returned records must preserve exact listRecords order despite out-of-order HTTP completion"
+        );
+        assert_eq!(*inner_network.authorize_calls.borrow(), 1);
+
+        let sigs = transport.get_record_signatures.borrow();
+        assert_eq!(sigs.len(), 20);
+        assert!(
+            sigs.iter().all(|s| s == &sigs[0]),
+            "all getRecord requests in the batch must reuse the cached RFC 9421 signature header"
+        );
+
+        let accept_sigs: std::collections::BTreeSet<String> = transport
+            .get_record_accept_signatures
+            .borrow()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            accept_sigs.len(),
+            20,
+            "each getRecord request must still use a fresh ephemeral P-256 key share"
+        );
+    });
+}
+
+#[test]
+fn parallel_get_record_fanout_tampered_mac_fails_closed_and_credential_revoked_refreshes_once() {
+    pollster_block_on(async {
+        let now_sec = 1_762_000_000u64;
+        let authority_did = "did:web:mls.catbird.blue";
+        let alice_did = "did:plc:alice00000000000000000000";
+        let bob_did = "did:plc:bob0000000000000000000000";
+        let space_uri =
+            "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a56";
+        let collection = "blue.catbird.partridge.batch";
+
+        let authority_sk = SpaceSigningKey::random_p256();
+        let alice_sk = SpaceSigningKey::random_p256();
+        let bob_sk = SpaceSigningKey::random_p256();
+        let alice_kem = P256SecretKey::generate();
+
+        let did_resolver = StaticDidResolver::new();
+        did_resolver.insert(DidDocument::with_keys(
+            authority_did,
+            authority_sk.verifying_key(),
+            None,
+            "https://mls.catbird.blue",
+        ));
+        did_resolver.insert(DidDocument::with_keys(
+            alice_did,
+            alice_sk.verifying_key(),
+            Some(encode_p256_did_key(&alice_kem.public_key())),
+            "https://pds-alice.example",
+        ));
+        did_resolver.insert(DidDocument::with_keys(
+            bob_did,
+            bob_sk.verifying_key(),
+            None,
+            "https://pds-bob.example",
+        ));
+        let did_resolver = Rc::new(did_resolver);
+
+        let backend = InMemorySpaceHostBackend::new();
+        backend.create_space(
+            space_uri,
+            authority_did,
+            SpaceRecordPolicy::Members(vec![alice_did.to_string(), bob_did.to_string()]),
+        );
+        let space_host = Rc::new(SpaceHost::new(
+            authority_did.to_string(),
+            authority_sk,
+            did_resolver.clone(),
+            backend,
+        ));
+
+        let mut alice_repo = MockRepoHost::new(alice_did, alice_kem);
+        let mut expected_rkeys = Vec::new();
+        for i in 1..=12u32 {
+            let rkey = format!("3l2aaaaaaaa{i:02}");
+            alice_repo.put_record(
+                collection,
+                &rkey,
+                &rkey,
+                serde_json::json!({ "$type": collection, "seq": i }),
+            );
+            expected_rkeys.push(rkey);
+        }
+        expected_rkeys.reverse();
+
+        let mut repo_map = BTreeMap::new();
+        repo_map.insert(alice_did.to_string(), alice_repo);
+        let repos = Rc::new(RefCell::new(repo_map));
+
+        let inner_network = Rc::new(MockNetwork {
+            space_host,
+            repos,
+            now_sec,
+            authorize_calls: Rc::new(RefCell::new(0)),
+            next_list_writers_error: Rc::new(RefCell::new(None)),
+        });
+
+        let transport = Rc::new(ParallelObservingTransport {
+            inner: inner_network.clone(),
+            in_flight: Rc::new(RefCell::new(0)),
+            max_in_flight: Rc::new(RefCell::new(0)),
+            get_record_signatures: Rc::new(RefCell::new(Vec::new())),
+            get_record_accept_signatures: Rc::new(RefCell::new(Vec::new())),
+            tamper_rkey: Rc::new(RefCell::new(None)),
+            revoked_authorization: Rc::new(RefCell::new(None)),
+        });
+
+        let bob_minter = Rc::new(StaticDelegationMinter {
+            user_did: bob_did.to_string(),
+            user_signing_key: bob_sk,
+            fixed_jti: None,
+            now_sec,
+        });
+        let cred_cache = Rc::new(CredentialCache::new(
+            transport.clone(),
+            did_resolver.clone(),
+            bob_minter,
+        ));
+        let sync_engine = SpaceSyncEngine::new(transport.clone(), did_resolver, cred_cache.clone())
+            .with_get_record_concurrency(6);
+
+        // 1. Warm credential cache and verify tampered MAC during parallel fan-out fails closed.
+        let initial_headers = cred_cache
+            .signed_headers_for_request(space_uri, alice_did, now_sec)
+            .await
+            .unwrap();
+        assert_eq!(*inner_network.authorize_calls.borrow(), 1);
+
+        *transport.tamper_rkey.borrow_mut() = Some("3l2aaaaaaaa05".to_string());
+        let mac_err = sync_engine
+            .fetch_newest_records_verified(space_uri, alice_did, collection, 12, now_sec)
+            .await
+            .expect_err("tampered MAC during parallel fan-out must fail closed");
+        assert!(matches!(mac_err, SpacesError::MacMismatch(_)));
+        *transport.tamper_rkey.borrow_mut() = None;
+
+        // 2. Revoking the cached credential causes parallel getRecord calls to receive
+        // CredentialRevoked; single-flight refresh must trigger exactly ONE authorizeSpaceSync
+        // retry and return all 12 records in exact order.
+        *transport.revoked_authorization.borrow_mut() = Some(initial_headers.authorization);
+        let recovered = sync_engine
+            .fetch_newest_records_verified(space_uri, alice_did, collection, 12, now_sec)
+            .await
+            .expect("CredentialRevoked during parallel fan-out must refresh once and succeed");
+
+        assert_eq!(
+            *inner_network.authorize_calls.borrow(),
+            2,
+            "concurrent CredentialRevoked retries must coalesce into a single authorizeSpaceSync refresh"
+        );
+        let actual_rkeys: Vec<String> = recovered.iter().map(|r| r.rkey.clone()).collect();
+        assert_eq!(actual_rkeys, expected_rkeys);
+    });
+}
+
 fn pollster_block_on<F: std::future::Future>(mut fut: F) -> F::Output {
     use std::pin::Pin;
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
