@@ -2841,3 +2841,207 @@ async fn spacesd_upgrades_pre_migration_db_and_serves_paginated_writers_across_r
         server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn spacesd_list_records_byte_budget_pagination_and_exclude_values() {
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .expect("start ephemeral spacesd");
+    let client = reqwest::Client::new();
+
+    let alice_sk = SpaceSigningKey::random_p256();
+    server
+        .state()
+        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+
+    let space_uri =
+        format!("at:space/{ALICE}/blue.catbird.partridge.conversation/conv-list-budget");
+    let (cap_sk, cap_pk) = derive_space_read_capability_keypair(&[0x42; 32], "conv-list-budget", 1);
+
+    let reg_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.registerCapability",
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&reg_jwt)
+            .json(&json!({
+                "space": space_uri,
+                "capPubkeyHex": hex::encode(cap_pk),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Put 5 large records (~950 KiB each) plus 1 record near MAX_RECORD_BYTES (~1 MiB),
+    // totaling ~5.7 MiB (> 4 MiB response byte budget).
+    let collection = "blue.catbird.partridge.batch";
+    let mut expected: Vec<(String, String, usize)> = Vec::new();
+    let payload_sizes = [
+        950 * 1024,
+        950 * 1024,
+        950 * 1024,
+        950 * 1024,
+        950 * 1024,
+        1024 * 1024 - 64,
+    ];
+    for (idx, &pad_len) in payload_sizes.iter().enumerate() {
+        let rkey = format!("3l2budget000{}", idx + 1);
+        let pad = "z".repeat(pad_len);
+        let jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            server.service_did(),
+            "com.atproto.space.putRecord",
+        );
+        let resp = client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.putRecord",
+                server.base_url()
+            ))
+            .bearer_auth(&jwt)
+            .json(&json!({
+                "space": space_uri,
+                "repo": ALICE,
+                "collection": collection,
+                "rkey": rkey,
+                "record": { "$type": collection, "seq": idx as i64, "pad": pad },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        expected.push((rkey, body["cid"].as_str().unwrap().to_string(), pad_len));
+    }
+
+    let bob_eph = P256SecretKey::generate();
+    let bob_kid = encode_p256_did_key(&bob_eph.public_key());
+    let now = now_secs();
+    let cap_proof = mint_space_read_cap_jwt(
+        &cap_sk,
+        &SpaceReadCapClaims {
+            iss: BOB.to_string(),
+            aud: server.service_did().to_string(),
+            sub: space_uri.clone(),
+            jti: "budget-jti-1".to_string(),
+            iat: now,
+            exp: now + 60,
+        },
+    )
+    .unwrap();
+    let auth_resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+            server.base_url()
+        ))
+        .json(&json!({
+            "space": space_uri,
+            "credentialKey": bob_kid,
+            "capabilityProof": cap_proof,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), 200);
+    let auth_body: Value = auth_resp.json().await.unwrap();
+    let cred_jwt = auth_body["credential"].as_str().unwrap().to_string();
+
+    // Paginate with limit=1000 and values included: must split across multiple pages under 4 MiB.
+    let mut got: Vec<(String, String, usize)> = Vec::new();
+    let mut page_count = 0usize;
+    let mut cursor: Option<String> = None;
+    loop {
+        let pop = sign_credential_request_minimal(&bob_eph, &cred_jwt, server.service_did())
+            .unwrap()
+            .to_header_map()
+            .unwrap();
+        let mut query = vec![
+            ("space", space_uri.clone()),
+            ("repo", ALICE.to_string()),
+            ("limit", "1000".to_string()),
+        ];
+        if let Some(c) = &cursor {
+            query.push(("cursor", c.clone()));
+        }
+        let resp = client
+            .get(format!(
+                "{}/xrpc/com.atproto.space.listRecords",
+                server.base_url()
+            ))
+            .query(&query)
+            .headers(to_reqwest_headers(&pop))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_bytes = resp.bytes().await.unwrap();
+        assert!(
+            raw_bytes.len() <= 4 * 1024 * 1024 + 1024,
+            "listRecords page exceeded 4 MiB byte budget: {} bytes",
+            raw_bytes.len()
+        );
+        let body: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        let recs = body["records"].as_array().unwrap();
+        assert!(!recs.is_empty());
+        for rec in recs {
+            got.push((
+                rec["rkey"].as_str().unwrap().to_string(),
+                rec["cid"].as_str().unwrap().to_string(),
+                rec["value"]["pad"].as_str().unwrap().len(),
+            ));
+        }
+        page_count += 1;
+        cursor = body["cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        page_count, 2,
+        "6 large records should paginate into 2 pages"
+    );
+    assert_eq!(got, expected);
+
+    // With excludeValues=true, all 6 records fit in a single page with no cursor and no value.
+    let pop = sign_credential_request_minimal(&bob_eph, &cred_jwt, server.service_did())
+        .unwrap()
+        .to_header_map()
+        .unwrap();
+    let resp = client
+        .get(format!(
+            "{}/xrpc/com.atproto.space.listRecords",
+            server.base_url()
+        ))
+        .query(&[
+            ("space", space_uri.as_str()),
+            ("repo", ALICE),
+            ("limit", "1000"),
+            ("excludeValues", "true"),
+        ])
+        .headers(to_reqwest_headers(&pop))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert!(body.get("cursor").is_none());
+    let recs = body["records"].as_array().unwrap();
+    assert_eq!(recs.len(), expected.len());
+    for (rec, (exp_rkey, exp_cid, _)) in recs.iter().zip(expected.iter()) {
+        assert_eq!(rec["rkey"].as_str(), Some(exp_rkey.as_str()));
+        assert_eq!(rec["cid"].as_str(), Some(exp_cid.as_str()));
+        assert!(rec.get("value").is_none());
+    }
+
+    server.shutdown().await;
+}
