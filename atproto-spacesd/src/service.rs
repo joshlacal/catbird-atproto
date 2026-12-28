@@ -252,6 +252,10 @@ mod tests {
 
         fn write(&self, name: &str, contents: impl AsRef<[u8]>, mode: u32) -> String {
             let path = self.path(name);
+            // An earlier write may have left the file read-only.
+            if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
             std::fs::write(&path, contents).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             path.display().to_string()
