@@ -20,10 +20,11 @@ use petrel_api::generated::com::atproto::space::authorize_space_sync::{
 use petrel_core::SpaceRef;
 use petrel_core::Uri;
 use std::collections::BTreeMap;
-use std::future::poll_fn;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 
 pub const CREDENTIAL_CACHE_MAX_TTL_SECS: u64 = 600;
 pub const CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECS: u64 = 30;
@@ -67,22 +68,110 @@ struct CachedCredential {
     signed_headers: BTreeMap<String, SpaceRequestHeaders>,
 }
 
+#[derive(Default)]
+struct InFlightMintState {
+    completed: bool,
+    next_waiter_id: u64,
+    waiters: BTreeMap<u64, Waker>,
+}
+
+#[derive(Default)]
+struct InFlightMint {
+    state: Mutex<InFlightMintState>,
+}
+
+impl InFlightMint {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn complete_and_wake_all(&self) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.completed = true;
+            std::mem::take(&mut state.waiters)
+        };
+        for waker in waiters.into_values() {
+            waker.wake();
+        }
+    }
+}
+
 struct MintGuard<'a> {
-    in_flight: &'a Mutex<BTreeMap<String, Vec<Waker>>>,
+    in_flight: &'a Mutex<BTreeMap<String, Arc<InFlightMint>>>,
     key: String,
+    mint: Arc<InFlightMint>,
 }
 
 impl Drop for MintGuard<'_> {
     fn drop(&mut self) {
-        let waiters = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-        if let Some(waiters) = waiters {
-            for waker in waiters {
-                waker.wake();
+        {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.mint))
+            {
+                map.remove(&self.key);
             }
+        }
+        self.mint.complete_and_wake_all();
+    }
+}
+
+struct WaitForMint {
+    mint: Arc<InFlightMint>,
+    waiter_id: Option<u64>,
+}
+
+impl WaitForMint {
+    fn new(mint: Arc<InFlightMint>) -> Self {
+        Self {
+            mint,
+            waiter_id: None,
+        }
+    }
+}
+
+impl Future for WaitForMint {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let mut state = this.mint.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.completed {
+            if let Some(id) = this.waiter_id.take() {
+                state.waiters.remove(&id);
+            }
+            return Poll::Ready(());
+        }
+
+        if let Some(id) = this.waiter_id {
+            match state.waiters.get_mut(&id) {
+                Some(existing) => {
+                    if !existing.will_wake(cx.waker()) {
+                        *existing = cx.waker().clone();
+                    }
+                }
+                None => {
+                    state.waiters.insert(id, cx.waker().clone());
+                }
+            }
+        } else {
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+            state.waiters.insert(id, cx.waker().clone());
+            this.waiter_id = Some(id);
+        }
+
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitForMint {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut state = self.mint.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.waiters.remove(&id);
         }
     }
 }
@@ -94,7 +183,7 @@ pub struct CredentialCache<T, R, M> {
     client_attestation: Option<String>,
     notify: Option<NotifyRegistration>,
     entries: RwLock<BTreeMap<String, CachedCredential>>,
-    in_flight_mints: Mutex<BTreeMap<String, Vec<Waker>>>,
+    in_flight_mints: Mutex<BTreeMap<String, Arc<InFlightMint>>>,
     #[cfg(test)]
     sign_count: std::sync::atomic::AtomicUsize,
 }
@@ -175,6 +264,27 @@ where
         self.sign_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight_waiter_count(&self, space_uri: &str) -> usize {
+        let key = SpaceUri::parse(space_uri)
+            .map(|s| s.raw)
+            .unwrap_or_else(|_| space_uri.to_string());
+        let mint = {
+            let guard = self
+                .in_flight_mints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(&key).cloned()
+        };
+        mint.map_or(0, |m| {
+            m.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiters
+                .len()
+        })
+    }
+
     /// Obtain signed RFC 9421 request headers for `space_uri` bound to `audience_did`,
     /// minting and Gate-7-verifying a fresh Space credential via `authorizeSpaceSync` if missing or expiring.
     ///
@@ -235,48 +345,46 @@ where
                 }
             }
 
-            let is_leader = {
+            enum MintRole {
+                Leader(Arc<InFlightMint>),
+                Waiter(Arc<InFlightMint>),
+            }
+
+            let role = {
                 let mut in_flight = self
                     .in_flight_mints
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if in_flight.contains_key(canonical_space) {
-                    false
+                if let Some(existing) = in_flight.get(canonical_space) {
+                    MintRole::Waiter(Arc::clone(existing))
                 } else {
-                    in_flight.insert(canonical_space.to_string(), Vec::new());
-                    true
+                    let mint = Arc::new(InFlightMint::new());
+                    in_flight.insert(canonical_space.to_string(), Arc::clone(&mint));
+                    MintRole::Leader(mint)
                 }
             };
 
-            if is_leader {
-                let guard = MintGuard {
-                    in_flight: &self.in_flight_mints,
-                    key: canonical_space.to_string(),
-                };
-                // Re-check cache after becoming leader to close any race with a finishing mint.
-                let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = entries.get(canonical_space) {
-                    if now_sec < entry.expires_at_sec {
-                        return Ok(entry.clone());
+            match role {
+                MintRole::Leader(mint) => {
+                    let guard = MintGuard {
+                        in_flight: &self.in_flight_mints,
+                        key: canonical_space.to_string(),
+                        mint,
+                    };
+                    // Re-check cache after becoming leader to close any race with a finishing mint.
+                    let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = entries.get(canonical_space) {
+                        if now_sec < entry.expires_at_sec {
+                            return Ok(entry.clone());
+                        }
                     }
+                    drop(entries);
+                    break guard;
                 }
-                drop(entries);
-                break guard;
+                MintRole::Waiter(mint) => {
+                    WaitForMint::new(mint).await;
+                }
             }
-
-            poll_fn(|cx| {
-                let mut in_flight = self
-                    .in_flight_mints
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(waiters) = in_flight.get_mut(canonical_space) {
-                    waiters.push(cx.waker().clone());
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            })
-            .await;
         };
 
         let authority_doc = self
@@ -697,5 +805,712 @@ mod tests {
             assert_ne!(h_after_evict.authorization, h1.authorization);
             assert_ne!(h_after_evict.signature, h1.signature);
         });
+    }
+
+    mod waiter_bookkeeping {
+        use super::super::{CredentialCache, DelegationMinter};
+        use crate::did_resolver::{DidDocument, StaticDidResolver};
+        use crate::host::{InMemorySpaceHostBackend, SpaceHost, SpaceRecordPolicy};
+        use crate::sync_engine::{HttpResponse, SpaceTransport};
+        use crate::tokens::{mint_space_token, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind};
+        use petrel_api::generated::com::atproto::space::authorize_space_sync::Input as AuthorizeSpaceSync;
+        use std::cell::RefCell;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        const NOW_SEC: u64 = 1_762_000_000;
+        const AUTHORITY_DID: &str = "did:web:mls.catbird.blue";
+        const USER_DID: &str = "did:plc:user000000000000000000000";
+        const WRITER_DID: &str = "did:plc:writera000000000000000000";
+        const SPACE_URI: &str =
+            "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a99";
+
+        struct CountingWake {
+            wakes: AtomicUsize,
+        }
+
+        impl CountingWake {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    wakes: AtomicUsize::new(0),
+                })
+            }
+
+            fn count(&self) -> usize {
+                self.wakes.load(Ordering::SeqCst)
+            }
+        }
+
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn counting_waker() -> (Arc<CountingWake>, Waker) {
+            let counter = CountingWake::new();
+            let waker = Waker::from(Arc::clone(&counter));
+            (counter, waker)
+        }
+
+        type TestSpaceHost = SpaceHost<InMemorySpaceHostBackend, Arc<StaticDidResolver>>;
+
+        fn build_host_and_keys() -> (Arc<StaticDidResolver>, Arc<TestSpaceHost>, SpaceSigningKey) {
+            let authority_sk = SpaceSigningKey::random_p256();
+            let user_sk = SpaceSigningKey::random_p256();
+            let resolver = Arc::new(StaticDidResolver::new());
+            resolver.insert(DidDocument::with_keys(
+                AUTHORITY_DID,
+                authority_sk.verifying_key(),
+                None,
+                "https://mls.catbird.blue",
+            ));
+            resolver.insert(DidDocument::with_keys(
+                USER_DID,
+                user_sk.verifying_key(),
+                None,
+                "https://pds-user.example",
+            ));
+            let backend = InMemorySpaceHostBackend::new();
+            backend.create_space(
+                SPACE_URI,
+                AUTHORITY_DID,
+                SpaceRecordPolicy::Members(vec![USER_DID.to_string()]),
+            );
+            let host = Arc::new(SpaceHost::new(
+                AUTHORITY_DID.to_string(),
+                authority_sk,
+                Arc::clone(&resolver),
+                backend,
+            ));
+            (resolver, host, user_sk)
+        }
+
+        struct NativeMinter {
+            user_key: SpaceSigningKey,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl DelegationMinter for NativeMinter {
+            async fn mint_delegation_token(
+                &self,
+                space_uri: &str,
+                authority_did: &str,
+            ) -> crate::Result<String> {
+                let claims = SpaceTokenClaims {
+                    iss: USER_DID.to_string(),
+                    sub: space_uri.to_string(),
+                    aud: Some(format!("{authority_did}#atproto_pds")),
+                    iat: NOW_SEC,
+                    exp: NOW_SEC + 60,
+                    jti: uuid::Uuid::new_v4().to_string(),
+                    cnf_kid: None,
+                };
+                mint_space_token(SpaceTokenKind::Delegation, &self.user_key, &claims)
+            }
+        }
+
+        #[derive(Default)]
+        struct NativeGateState {
+            released: bool,
+            waker: Option<Waker>,
+        }
+
+        struct NativeGate {
+            state: Arc<Mutex<NativeGateState>>,
+        }
+
+        impl NativeGate {
+            fn new() -> (Self, Arc<Mutex<NativeGateState>>) {
+                let state = Arc::new(Mutex::new(NativeGateState::default()));
+                (
+                    Self {
+                        state: Arc::clone(&state),
+                    },
+                    state,
+                )
+            }
+        }
+
+        impl Future for NativeGate {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                let mut state = self.state.lock().unwrap();
+                if state.released {
+                    Poll::Ready(())
+                } else {
+                    state.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+
+        fn release_native_gate(state: &Arc<Mutex<NativeGateState>>) {
+            let waker = {
+                let mut guard = state.lock().unwrap();
+                guard.released = true;
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        struct NativeGatedTransport {
+            host: Arc<TestSpaceHost>,
+            authorize_calls: AtomicUsize,
+            gates: Mutex<Vec<Arc<Mutex<NativeGateState>>>>,
+        }
+
+        impl NativeGatedTransport {
+            fn new(host: Arc<TestSpaceHost>) -> Self {
+                Self {
+                    host,
+                    authorize_calls: AtomicUsize::new(0),
+                    gates: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn gate(&self, call_idx: usize) -> Arc<Mutex<NativeGateState>> {
+                Arc::clone(&self.gates.lock().unwrap()[call_idx])
+            }
+
+            fn calls(&self) -> usize {
+                self.authorize_calls.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl SpaceTransport for NativeGatedTransport {
+            async fn send_http(
+                &self,
+                method: http::Method,
+                url: &str,
+                _headers: &http::HeaderMap,
+                body: Option<&[u8]>,
+            ) -> crate::Result<HttpResponse> {
+                assert_eq!(method, http::Method::POST);
+                assert!(url.ends_with("/xrpc/com.atproto.space.authorizeSpaceSync"));
+                self.authorize_calls.fetch_add(1, Ordering::SeqCst);
+                let (gate, state) = NativeGate::new();
+                self.gates.lock().unwrap().push(state);
+                gate.await;
+
+                let req: AuthorizeSpaceSync =
+                    serde_json::from_slice(body.unwrap_or_default()).unwrap();
+                let out = self
+                    .host
+                    .handle_authorize_space_sync(req, NOW_SEC)
+                    .await
+                    .unwrap();
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: serde_json::to_vec(&out).unwrap(),
+                })
+            }
+        }
+
+        fn assert_send_sync<T: Send + Sync>(_: &T) {}
+
+        #[test]
+        fn native_waiter_repeated_polling_and_cancellation_are_bounded() {
+            let (resolver, host, user_key) = build_host_and_keys();
+            let transport = Arc::new(NativeGatedTransport::new(host));
+            let minter = Arc::new(NativeMinter { user_key });
+            let cache = Arc::new(CredentialCache::new(
+                Arc::clone(&transport),
+                resolver,
+                minter,
+            ));
+            assert_send_sync(&cache);
+
+            let (leader_wakes, leader_waker) = counting_waker();
+            let (a1_wakes, a1_waker) = counting_waker();
+            let (a2_wakes, a2_waker) = counting_waker();
+            let (b_wakes, b_waker) = counting_waker();
+
+            let mut leader =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            assert!(matches!(
+                leader
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&leader_waker)),
+                Poll::Pending
+            ));
+            assert_eq!(transport.calls(), 1);
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 0);
+
+            let mut waiter_a =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            let mut waiter_b =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+
+            // Repeatedly polling waiter_a (like run_bounded_ordered repolling siblings) must keep
+            // exactly one registration per waiter.
+            for _ in 0..25 {
+                assert!(matches!(
+                    waiter_a.as_mut().poll(&mut Context::from_waker(&a1_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            // Repolling with a different waker replaces the registration in-place.
+            for _ in 0..5 {
+                assert!(matches!(
+                    waiter_a.as_mut().poll(&mut Context::from_waker(&a2_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            for _ in 0..10 {
+                assert!(matches!(
+                    waiter_b.as_mut().poll(&mut Context::from_waker(&b_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 2);
+
+            // Dropping waiter_b immediately releases its waiter registration.
+            drop(waiter_b);
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            // Completing the leader wakes only waiter_a's latest waker once.
+            release_native_gate(&transport.gate(0));
+            assert_eq!(leader_wakes.count(), 1);
+            let h_leader = match leader
+                .as_mut()
+                .poll(&mut Context::from_waker(&leader_waker))
+            {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("leader should complete after gate release"),
+            };
+
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 0);
+            assert_eq!(a1_wakes.count(), 0, "replaced waker must not be woken");
+            assert_eq!(
+                a2_wakes.count(),
+                1,
+                "active waiter must be woken exactly once despite repeated polling"
+            );
+            assert_eq!(b_wakes.count(), 0, "cancelled waiter must not be woken");
+
+            let h_waiter_a = match waiter_a.as_mut().poll(&mut Context::from_waker(&a2_waker)) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("waiter_a should complete from cache"),
+            };
+            assert_eq!(h_waiter_a, h_leader);
+            assert_eq!(transport.calls(), 1);
+        }
+
+        #[test]
+        fn native_leader_cancellation_wakes_waiters_for_successful_retry() {
+            let (resolver, host, user_key) = build_host_and_keys();
+            let transport = Arc::new(NativeGatedTransport::new(host));
+            let minter = Arc::new(NativeMinter { user_key });
+            let cache = Arc::new(CredentialCache::new(
+                Arc::clone(&transport),
+                resolver,
+                minter,
+            ));
+            assert_send_sync(&cache);
+
+            let (_leader_wakes, leader_waker) = counting_waker();
+            let (w1_wakes, w1_waker) = counting_waker();
+            let (w2_wakes, w2_waker) = counting_waker();
+
+            let mut leader =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            assert!(matches!(
+                leader
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&leader_waker)),
+                Poll::Pending
+            ));
+            assert_eq!(transport.calls(), 1);
+
+            let mut waiter_1 =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            let mut waiter_2 =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            for _ in 0..8 {
+                assert!(matches!(
+                    waiter_1.as_mut().poll(&mut Context::from_waker(&w1_waker)),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    waiter_2.as_mut().poll(&mut Context::from_waker(&w2_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 2);
+
+            // Cancel the leader mid-flight.
+            drop(leader);
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 0);
+            assert_eq!(w1_wakes.count(), 1);
+            assert_eq!(w2_wakes.count(), 1);
+
+            // waiter_1 promotes to the new leader and retries authorizeSpaceSync.
+            assert!(matches!(
+                waiter_1.as_mut().poll(&mut Context::from_waker(&w1_waker)),
+                Poll::Pending
+            ));
+            assert_eq!(transport.calls(), 2);
+
+            // waiter_2 coalesces onto waiter_1's retry with a single bounded registration.
+            for _ in 0..6 {
+                assert!(matches!(
+                    waiter_2.as_mut().poll(&mut Context::from_waker(&w2_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            // Complete the retry mint.
+            release_native_gate(&transport.gate(1));
+            let h1 = match waiter_1.as_mut().poll(&mut Context::from_waker(&w1_waker)) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("retried leader should complete after gate release"),
+            };
+            assert_eq!(
+                w2_wakes.count(),
+                2,
+                "waiter_2 should be woken once for cancelled leader and once for successful retry"
+            );
+
+            let h2 = match waiter_2.as_mut().poll(&mut Context::from_waker(&w2_waker)) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("waiter_2 should complete from retried cache entry"),
+            };
+            assert_eq!(h1, h2);
+            assert_eq!(transport.calls(), 2);
+        }
+
+        // WASM-compatible (?Send / Rc + RefCell) fixtures.
+        #[derive(Default)]
+        struct LocalGateState {
+            released: bool,
+            waker: Option<Waker>,
+        }
+
+        struct LocalGate {
+            state: Rc<RefCell<LocalGateState>>,
+        }
+
+        impl LocalGate {
+            fn new() -> (Self, Rc<RefCell<LocalGateState>>) {
+                let state = Rc::new(RefCell::new(LocalGateState::default()));
+                (
+                    Self {
+                        state: Rc::clone(&state),
+                    },
+                    state,
+                )
+            }
+        }
+
+        impl Future for LocalGate {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                let mut state = self.state.borrow_mut();
+                if state.released {
+                    Poll::Ready(())
+                } else {
+                    state.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+
+        fn release_local_gate(state: &Rc<RefCell<LocalGateState>>) {
+            let waker = {
+                let mut guard = state.borrow_mut();
+                guard.released = true;
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        struct LocalMinter {
+            user_key: Rc<RefCell<SpaceSigningKey>>,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl DelegationMinter for LocalMinter {
+            async fn mint_delegation_token(
+                &self,
+                space_uri: &str,
+                authority_did: &str,
+            ) -> crate::Result<String> {
+                let claims = SpaceTokenClaims {
+                    iss: USER_DID.to_string(),
+                    sub: space_uri.to_string(),
+                    aud: Some(format!("{authority_did}#atproto_pds")),
+                    iat: NOW_SEC,
+                    exp: NOW_SEC + 60,
+                    jti: uuid::Uuid::new_v4().to_string(),
+                    cnf_kid: None,
+                };
+                mint_space_token(SpaceTokenKind::Delegation, &self.user_key.borrow(), &claims)
+            }
+        }
+
+        struct LocalGatedTransport {
+            host: Rc<TestSpaceHost>,
+            authorize_calls: Rc<RefCell<usize>>,
+            gates: Rc<RefCell<Vec<Rc<RefCell<LocalGateState>>>>>,
+        }
+
+        impl LocalGatedTransport {
+            fn new(host: TestSpaceHost) -> Self {
+                Self {
+                    host: Rc::new(host),
+                    authorize_calls: Rc::new(RefCell::new(0)),
+                    gates: Rc::new(RefCell::new(Vec::new())),
+                }
+            }
+
+            fn gate(&self, call_idx: usize) -> Rc<RefCell<LocalGateState>> {
+                Rc::clone(&self.gates.borrow()[call_idx])
+            }
+
+            fn calls(&self) -> usize {
+                *self.authorize_calls.borrow()
+            }
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl SpaceTransport for LocalGatedTransport {
+            async fn send_http(
+                &self,
+                method: http::Method,
+                url: &str,
+                _headers: &http::HeaderMap,
+                body: Option<&[u8]>,
+            ) -> crate::Result<HttpResponse> {
+                assert_eq!(method, http::Method::POST);
+                assert!(url.ends_with("/xrpc/com.atproto.space.authorizeSpaceSync"));
+                *self.authorize_calls.borrow_mut() += 1;
+                let (gate, state) = LocalGate::new();
+                self.gates.borrow_mut().push(state);
+                gate.await;
+
+                let req: AuthorizeSpaceSync =
+                    serde_json::from_slice(body.unwrap_or_default()).unwrap();
+                let out = self
+                    .host
+                    .handle_authorize_space_sync(req, NOW_SEC)
+                    .await
+                    .unwrap();
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: serde_json::to_vec(&out).unwrap(),
+                })
+            }
+        }
+
+        type LocalTestCache =
+            CredentialCache<Rc<LocalGatedTransport>, Arc<StaticDidResolver>, Rc<LocalMinter>>;
+
+        fn build_local_cache() -> (Rc<LocalGatedTransport>, Rc<LocalTestCache>) {
+            let authority_sk = SpaceSigningKey::random_p256();
+            let user_sk = SpaceSigningKey::random_p256();
+            let resolver = Arc::new(StaticDidResolver::new());
+            resolver.insert(DidDocument::with_keys(
+                AUTHORITY_DID,
+                authority_sk.verifying_key(),
+                None,
+                "https://mls.catbird.blue",
+            ));
+            resolver.insert(DidDocument::with_keys(
+                USER_DID,
+                user_sk.verifying_key(),
+                None,
+                "https://pds-user.example",
+            ));
+            let backend = InMemorySpaceHostBackend::new();
+            backend.create_space(
+                SPACE_URI,
+                AUTHORITY_DID,
+                SpaceRecordPolicy::Members(vec![USER_DID.to_string()]),
+            );
+            let host = SpaceHost::new(
+                AUTHORITY_DID.to_string(),
+                authority_sk,
+                Arc::clone(&resolver),
+                backend,
+            );
+            let transport = Rc::new(LocalGatedTransport::new(host));
+            let minter = Rc::new(LocalMinter {
+                user_key: Rc::new(RefCell::new(user_sk)),
+            });
+            let cache = Rc::new(CredentialCache::new(
+                Rc::clone(&transport),
+                resolver,
+                minter,
+            ));
+            (transport, cache)
+        }
+
+        #[test]
+        fn wasm_compatible_waiter_repeated_polling_and_cancellation_are_bounded() {
+            let (transport, cache) = build_local_cache();
+
+            let (leader_wakes, leader_waker) = counting_waker();
+            let (a1_wakes, a1_waker) = counting_waker();
+            let (a2_wakes, a2_waker) = counting_waker();
+            let (b_wakes, b_waker) = counting_waker();
+
+            let mut leader =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            assert!(matches!(
+                leader
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&leader_waker)),
+                Poll::Pending
+            ));
+            assert_eq!(transport.calls(), 1);
+
+            let mut waiter_a =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            let mut waiter_b =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+
+            for _ in 0..25 {
+                assert!(matches!(
+                    waiter_a.as_mut().poll(&mut Context::from_waker(&a1_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            for _ in 0..5 {
+                assert!(matches!(
+                    waiter_a.as_mut().poll(&mut Context::from_waker(&a2_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            for _ in 0..10 {
+                assert!(matches!(
+                    waiter_b.as_mut().poll(&mut Context::from_waker(&b_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 2);
+
+            drop(waiter_b);
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            release_local_gate(&transport.gate(0));
+            assert_eq!(leader_wakes.count(), 1);
+            let h_leader = match leader
+                .as_mut()
+                .poll(&mut Context::from_waker(&leader_waker))
+            {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("leader should complete after local gate release"),
+            };
+
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 0);
+            assert_eq!(a1_wakes.count(), 0);
+            assert_eq!(a2_wakes.count(), 1);
+            assert_eq!(b_wakes.count(), 0);
+
+            let h_waiter_a = match waiter_a.as_mut().poll(&mut Context::from_waker(&a2_waker)) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("waiter_a should complete from cache"),
+            };
+            assert_eq!(h_waiter_a, h_leader);
+            assert_eq!(transport.calls(), 1);
+        }
+
+        #[test]
+        fn wasm_compatible_leader_cancellation_wakes_waiters_for_successful_retry() {
+            let (transport, cache) = build_local_cache();
+
+            let (_leader_wakes, leader_waker) = counting_waker();
+            let (w1_wakes, w1_waker) = counting_waker();
+            let (w2_wakes, w2_waker) = counting_waker();
+
+            let mut leader =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            assert!(matches!(
+                leader
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&leader_waker)),
+                Poll::Pending
+            ));
+            assert_eq!(transport.calls(), 1);
+
+            let mut waiter_1 =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            let mut waiter_2 =
+                Box::pin(cache.signed_headers_for_request(SPACE_URI, WRITER_DID, NOW_SEC));
+            for _ in 0..8 {
+                assert!(matches!(
+                    waiter_1.as_mut().poll(&mut Context::from_waker(&w1_waker)),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    waiter_2.as_mut().poll(&mut Context::from_waker(&w2_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 2);
+
+            // Cancel leader mid-flight.
+            drop(leader);
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 0);
+            assert_eq!(w1_wakes.count(), 1);
+            assert_eq!(w2_wakes.count(), 1);
+
+            // waiter_1 promotes to leader and retries.
+            assert!(matches!(
+                waiter_1.as_mut().poll(&mut Context::from_waker(&w1_waker)),
+                Poll::Pending
+            ));
+            assert_eq!(transport.calls(), 2);
+
+            // waiter_2 coalesces onto the retry.
+            for _ in 0..6 {
+                assert!(matches!(
+                    waiter_2.as_mut().poll(&mut Context::from_waker(&w2_waker)),
+                    Poll::Pending
+                ));
+            }
+            assert_eq!(cache.in_flight_waiter_count(SPACE_URI), 1);
+
+            release_local_gate(&transport.gate(1));
+            let h1 = match waiter_1.as_mut().poll(&mut Context::from_waker(&w1_waker)) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("retried local leader should complete"),
+            };
+            assert_eq!(w2_wakes.count(), 2);
+
+            let h2 = match waiter_2.as_mut().poll(&mut Context::from_waker(&w2_waker)) {
+                Poll::Ready(res) => res.unwrap(),
+                Poll::Pending => panic!("waiter_2 should complete from retried cache entry"),
+            };
+            assert_eq!(h1, h2);
+            assert_eq!(transport.calls(), 2);
+        }
     }
 }
