@@ -672,19 +672,20 @@ impl<B: SpaceHostBackend, K: SpaceKeyResolver> SpaceHost<B, K> {
         )?;
 
         if let Some(notify) = &req.notify {
-            let endpoint = notify.endpoint.as_str();
-            if !endpoint.starts_with("https://") {
-                return Err(SpacesError::RegistrationNotConfirmed(
-                    "notify.endpoint must use https://".into(),
-                ));
-            }
+            let endpoint =
+                crate::did_url::validate_public_https_endpoint_url(notify.endpoint.as_str())
+                    .map_err(|e| {
+                        SpacesError::RegistrationNotConfirmed(format!(
+                            "invalid notify.endpoint: {e}"
+                        ))
+                    })?;
             if notify.token.is_empty() {
                 return Err(SpacesError::RegistrationNotConfirmed(
                     "notify.token must be non-empty".into(),
                 ));
             }
             self.backend
-                .register_subscriber(space_str, endpoint, notify.token.as_str(), exp)?;
+                .register_subscriber(space_str, &endpoint, notify.token.as_str(), exp)?;
         }
 
         if let Some(user_did) = requester_did {
