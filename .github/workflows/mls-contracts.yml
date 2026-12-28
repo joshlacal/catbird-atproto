@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - 'src/**'
+      - 'atproto-spaces/**'
       - 'atproto-spacesd/**'
       - 'tests/**'
       - 'Cargo.*'
@@ -49,8 +50,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-mls
-          # Companion native revision migrated off atproto-spaces onto petrel-spaces and p256 0.14.
-          ref: 723343708eec4758bfad772b05ad9b7f909b9ae2
+          # This native revision consumes this checkout's Spaces bridge via a path dependency.
+          ref: b2b5d99293fac162dcd9f712c312ee9abc2e8595
           path: catbird-mls
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,7 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/labyrinth
-          ref: 5447febed676d5d9ea8cf8fa4f019236c46274a8
+          ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
           path: labyrinth
           persist-credentials: false
       - name: Fetch jacquard from its GitHub mirror
@@ -78,6 +79,7 @@ jobs:
           rustup install
           toolchain="$(rustup show active-toolchain | awk '{print $1}')"
           rustup default "$toolchain"
+          rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-machete@0.9.1
@@ -103,12 +105,21 @@ jobs:
         run: |
           cargo test --locked --features streaming,namespace-atproto-space,namespace-site-standard
           cargo check --locked --no-default-features
+      - name: Verify the Petrel-backed Spaces compatibility library
+        working-directory: catbird-atproto
+        run: |
+          cargo test --locked -p atproto-spaces
+          RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check --locked --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
+          tree=$(cargo tree --locked -p atproto-spaces -e normal,build)
+          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
+            exit 1
+          fi
       - name: Test the standalone Spaces service and verify dependency isolation
         working-directory: catbird-atproto
         run: |
           cargo test --locked -p atproto-spacesd
           tree=$(cargo tree --locked -p atproto-spacesd -e normal,build)
-          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
+          if grep -E 'jacquard[- ]|catbird-atproto v|atproto-spaces v' <<< "$tree"; then
             exit 1
           fi
       - name: Compile the matching native client against this SDK
