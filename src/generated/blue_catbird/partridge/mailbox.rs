@@ -23,4 +23,5 @@ pub const COLLECTIONS: &[&str] = &[
     "blue.catbird.partridge.readState",
     "blue.catbird.partridge.circleOwnerState",
     "blue.catbird.partridge.inviteLinkSecret",
+    "blue.catbird.partridge.channelKeyring",
 ];

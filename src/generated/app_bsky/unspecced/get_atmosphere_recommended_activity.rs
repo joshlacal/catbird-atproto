@@ -68,6 +68,12 @@ pub struct GetAtmosphereRecommendedActivity {
 pub struct GetAtmosphereRecommendedActivityOutput<
     S: jacquard_common::BosStr = jacquard_common::DefaultStr,
 > {
+    /// Service DID of the feed generator that receives interaction feedback for this recommendation batch.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub feed_did: core::option::Option<jacquard_common::types::string::Did<S>>,
+    /// Feed URI to send interaction feedback for this recommendation batch to.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub feed_uri: core::option::Option<jacquard_common::types::string::AtUri<S>>,
     pub items:
         Vec<crate::generated::app_bsky::unspecced::get_atmosphere_recommended_activity::Item<S>>,
     /// Snowflake for this recommendation, use when submitting recommendation events.

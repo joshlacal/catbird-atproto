@@ -32,6 +32,9 @@ pub struct AppCard<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     /// The app's logo, using its account avatar when available.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub logo: core::option::Option<jacquard_common::types::string::UriValue<S>>,
+    /// Hex color (#rrggbb) to show behind the app's avatar.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub overlay_color: core::option::Option<S>,
     /// The app's optional Bluesky account profile. Omitted when no profile is configured or the profile is unavailable.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub profile: core::option::Option<crate::generated::app_bsky::actor::ProfileViewDetailed<S>>,
@@ -228,6 +231,16 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for App
                 });
             }
         }
+        if let Some(ref value) = self.overlay_color {
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 4096usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("overlay_color"),
+                    max: 4096usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
         if let Some(ref value) = self.title {
             #[allow(unused_comparisons)]
             if <str>::len(value.as_ref()) > 4096usize {
@@ -371,6 +384,20 @@ fn lexicon_doc_app_bsky_unspecced_getAtmosphereApps(
                                 ),
                                 format: Some(
                                     ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
+                                ),
+                                max_length: Some(4096usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "overlayColor",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Hex color (#rrggbb) to show behind the app's avatar.",
+                                    ),
                                 ),
                                 max_length: Some(4096usize),
                                 ..Default::default()

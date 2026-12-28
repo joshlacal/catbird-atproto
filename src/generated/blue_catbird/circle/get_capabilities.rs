@@ -19,6 +19,9 @@ pub struct GetCapabilitiesOutput<S: jacquard_common::BosStr = jacquard_common::D
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub supports_encrypted_posts: core::option::Option<bool>,
     pub supports_images: bool,
+    /// Whether this service holds story keys and lists Circle stories. Absent means no.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub supports_stories: core::option::Option<bool>,
     #[serde(
         flatten,
         default,

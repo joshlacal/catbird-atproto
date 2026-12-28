@@ -51,6 +51,11 @@ pub struct GetEmbedExternalViewOutput<S: jacquard_common::BosStr = jacquard_comm
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub unverified_associated_refs:
         core::option::Option<Vec<crate::generated::com_atproto::repo::strong_ref::StrongRef<S>>>,
+    /// Reasons the selected record could not be used for an enhanced external embed. These are enrichment validation failures, not XRPC request errors. An unchecked website association is not a compose-time validation error.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub validation_errors: core::option::Option<
+        Vec<crate::generated::app_bsky::embed::get_embed_external_view::ValidationError<S>>,
+    >,
     /// Legacy hydrated view of the embed, returned for Standard.site records only. Present only when validation passed and the records supply enough information to populate the required `viewExternal` fields.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub view: core::option::Option<crate::generated::app_bsky::embed::external::View<S>>,
@@ -88,6 +93,130 @@ pub enum GetEmbedExternalViewOutputData<S: jacquard_common::BosStr = jacquard_co
     ExternalViewLivestream(Box<crate::generated::app_bsky::embed::external::ViewLivestream<S>>),
 }
 
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Default,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct ValidationError<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Stable validation failure code. Additional codes may be introduced.
+    pub code: ValidationErrorCode<S>,
+    /// Human-readable explanation of the validation failure.
+    pub message: S,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_validation_error_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+/// Stable validation failure code. Additional codes may be introduced.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ValidationErrorCode<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    UnsupportedRecordType,
+    RecordUnavailable,
+    UrlMismatch,
+    UntrustedDestination,
+    Other(S),
+}
+
+impl<S: jacquard_common::BosStr> ValidationErrorCode<S> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::UnsupportedRecordType => "UnsupportedRecordType",
+            Self::RecordUnavailable => "RecordUnavailable",
+            Self::UrlMismatch => "UrlMismatch",
+            Self::UntrustedDestination => "UntrustedDestination",
+            Self::Other(s) => s.as_ref(),
+        }
+    }
+    /// Construct from a string-like value, matching known values.
+    pub fn from_value(s: S) -> Self {
+        match s.as_ref() {
+            "UnsupportedRecordType" => Self::UnsupportedRecordType,
+            "RecordUnavailable" => Self::RecordUnavailable,
+            "UrlMismatch" => Self::UrlMismatch,
+            "UntrustedDestination" => Self::UntrustedDestination,
+            _ => Self::Other(s),
+        }
+    }
+}
+
+impl<S: jacquard_common::BosStr> core::fmt::Display for ValidationErrorCode<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl<S: jacquard_common::BosStr> AsRef<str> for ValidationErrorCode<S> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<S: jacquard_common::BosStr> serde::Serialize for ValidationErrorCode<S> {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de, S: serde::Deserialize<'de> + jacquard_common::BosStr> serde::Deserialize<'de>
+    for ValidationErrorCode<S>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = S::deserialize(deserializer)?;
+        Ok(Self::from_value(s))
+    }
+}
+
+impl<S: jacquard_common::BosStr + Default> Default for ValidationErrorCode<S> {
+    fn default() -> Self {
+        Self::Other(Default::default())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_common::IntoStatic for ValidationErrorCode<S>
+where
+    S: jacquard_common::BosStr + jacquard_common::IntoStatic,
+    S::Output: jacquard_common::BosStr,
+{
+    type Output = ValidationErrorCode<S::Output>;
+    fn into_static(self) -> Self::Output {
+        match self {
+            ValidationErrorCode::UnsupportedRecordType => {
+                ValidationErrorCode::UnsupportedRecordType
+            }
+            ValidationErrorCode::RecordUnavailable => ValidationErrorCode::RecordUnavailable,
+            ValidationErrorCode::UrlMismatch => ValidationErrorCode::UrlMismatch,
+            ValidationErrorCode::UntrustedDestination => ValidationErrorCode::UntrustedDestination,
+            ValidationErrorCode::Other(v) => ValidationErrorCode::Other(v.into_static()),
+        }
+    }
+}
+
 /** Response marker for the `app.bsky.embed.getEmbedExternalView` query.
 
 Implements `jacquard_common::xrpc::XrpcResp`; successful bodies decode as `Self::Output<S>`, which is `GetEmbedExternalViewOutput<S>` for this endpoint.*/
@@ -114,6 +243,21 @@ impl jacquard_common::xrpc::XrpcEndpoint for GetEmbedExternalViewRequest {
     const METHOD: jacquard_common::xrpc::XrpcMethod = jacquard_common::xrpc::XrpcMethod::Query;
     type Request<S: jacquard_common::BosStr> = GetEmbedExternalView<S>;
     type Response = GetEmbedExternalViewResponse;
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for ValidationError<S> {
+    fn nsid() -> &'static str {
+        "app.bsky.embed.getEmbedExternalView"
+    }
+    fn def_name() -> &'static str {
+        "validationError"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_app_bsky_embed_getEmbedExternalView()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        Ok(())
+    }
 }
 
 pub mod get_embed_external_view_state {
@@ -278,5 +422,155 @@ where
             uris: self._fields.1,
             url: self._fields.2.unwrap(),
         }
+    }
+}
+
+fn deserialize_validation_error_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
+}
+
+fn lexicon_doc_app_bsky_embed_getEmbedExternalView(
+) -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+    ::jacquard_lexicon::lexicon::LexiconDoc {
+        lexicon: ::jacquard_lexicon::lexicon::Lexicon::Lexicon1,
+        id: ::jacquard_common::CowStr::new_static("app.bsky.embed.getEmbedExternalView"),
+        defs: {
+            let mut map = ::alloc::collections::BTreeMap::new();
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("main"),
+                ::jacquard_lexicon::lexicon::LexUserType::XrpcQuery(::jacquard_lexicon::lexicon::LexXrpcQuery {
+                    parameters: Some(
+                        ::jacquard_lexicon::lexicon::LexXrpcQueryParameter::Params(::jacquard_lexicon::lexicon::LexXrpcParameters {
+                            required: Some(
+                                vec![
+                                    ::jacquard_common::deps::smol_str::SmolStr::new_static("url")
+                                ],
+                            ),
+                            properties: {
+                                #[allow(unused_mut)]
+                                let mut map = ::alloc::collections::BTreeMap::new();
+                                map.insert(
+                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                        "canonicalUri",
+                                    ),
+                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                        description: Some(
+                                            ::jacquard_common::CowStr::new_static(
+                                                "The canonical AT URI of the atproto record found on the webpage. When provided, takes precedence over `uris`, which is then ignored.",
+                                            ),
+                                        ),
+                                        format: Some(
+                                            ::jacquard_lexicon::lexicon::LexStringFormat::AtUri,
+                                        ),
+                                        ..Default::default()
+                                    }),
+                                );
+                                map.insert(
+                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                        "uris",
+                                    ),
+                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::Array(::jacquard_lexicon::lexicon::LexPrimitiveArray {
+                                        items: ::jacquard_lexicon::lexicon::LexPrimitiveArrayItem::String(::jacquard_lexicon::lexicon::LexString {
+                                            format: Some(
+                                                ::jacquard_lexicon::lexicon::LexStringFormat::AtUri,
+                                            ),
+                                            ..Default::default()
+                                        }),
+                                        max_length: Some(4usize),
+                                        ..Default::default()
+                                    }),
+                                );
+                                map.insert(
+                                    ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                        "url",
+                                    ),
+                                    ::jacquard_lexicon::lexicon::LexXrpcParametersProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                        description: Some(
+                                            ::jacquard_common::CowStr::new_static(
+                                                "The canonical web URL the embed represents (typically the URL the user pasted into the composer). Used as the returned view's `uri`, and validated against the resolved records.",
+                                            ),
+                                        ),
+                                        format: Some(
+                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
+                                        ),
+                                        ..Default::default()
+                                    }),
+                                );
+                                map
+                            },
+                            ..Default::default()
+                        }),
+                    ),
+                    ..Default::default()
+                }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                    "validationError",
+                ),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(::jacquard_lexicon::lexicon::LexObject {
+                    required: Some(
+                        vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("code"),
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("message")
+                        ],
+                    ),
+                    properties: {
+                        #[allow(unused_mut)]
+                        let mut map = ::alloc::collections::BTreeMap::new();
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "code",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Stable validation failure code. Additional codes may be introduced.",
+                                    ),
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "message",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::String(::jacquard_lexicon::lexicon::LexString {
+                                description: Some(
+                                    ::jacquard_common::CowStr::new_static(
+                                        "Human-readable explanation of the validation failure.",
+                                    ),
+                                ),
+                                ..Default::default()
+                            }),
+                        );
+                        map
+                    },
+                    ..Default::default()
+                }),
+            );
+            map
+        },
+        ..Default::default()
     }
 }

@@ -247,6 +247,8 @@ pub struct SearchPostsV2<S: jacquard_common::BosStr = jacquard_common::DefaultSt
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub thread_root_uri: core::option::Option<jacquard_common::types::string::AtUri<S>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub topics: core::option::Option<Vec<S>>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub until: core::option::Option<S>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub urls: core::option::Option<Vec<jacquard_common::types::string::UriValue<S>>>,
@@ -527,6 +529,7 @@ pub struct SearchPostsV2Builder<
         core::option::Option<S>,
         core::option::Option<SearchPostsV2Sort<S>>,
         core::option::Option<jacquard_common::types::string::AtUri<S>>,
+        core::option::Option<Vec<S>>,
         core::option::Option<S>,
         core::option::Option<Vec<jacquard_common::types::string::UriValue<S>>>,
     ),
@@ -556,7 +559,7 @@ impl SearchPostsV2Builder<search_posts_v2_state::Empty, jacquard_common::Default
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None,
+                None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -571,7 +574,7 @@ impl<S: jacquard_common::BosStr> SearchPostsV2Builder<search_posts_v2_state::Emp
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None,
+                None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -999,14 +1002,27 @@ impl<St: search_posts_v2_state::State, S: jacquard_common::BosStr> SearchPostsV2
 }
 
 impl<St: search_posts_v2_state::State, S: jacquard_common::BosStr> SearchPostsV2Builder<St, S> {
+    /// Set the `topics` field (optional)
+    pub fn topics(mut self, value: impl Into<Option<Vec<S>>>) -> Self {
+        self._fields.27 = value.into();
+        self
+    }
+    /// Set the `topics` field to an Option value (optional)
+    pub fn maybe_topics(mut self, value: Option<Vec<S>>) -> Self {
+        self._fields.27 = value;
+        self
+    }
+}
+
+impl<St: search_posts_v2_state::State, S: jacquard_common::BosStr> SearchPostsV2Builder<St, S> {
     /// Set the `until` field (optional)
     pub fn until(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.27 = value.into();
+        self._fields.28 = value.into();
         self
     }
     /// Set the `until` field to an Option value (optional)
     pub fn maybe_until(mut self, value: Option<S>) -> Self {
-        self._fields.27 = value;
+        self._fields.28 = value;
         self
     }
 }
@@ -1017,7 +1033,7 @@ impl<St: search_posts_v2_state::State, S: jacquard_common::BosStr> SearchPostsV2
         mut self,
         value: impl Into<Option<Vec<jacquard_common::types::string::UriValue<S>>>>,
     ) -> Self {
-        self._fields.28 = value.into();
+        self._fields.29 = value.into();
         self
     }
     /// Set the `urls` field to an Option value (optional)
@@ -1025,7 +1041,7 @@ impl<St: search_posts_v2_state::State, S: jacquard_common::BosStr> SearchPostsV2
         mut self,
         value: Option<Vec<jacquard_common::types::string::UriValue<S>>>,
     ) -> Self {
-        self._fields.28 = value;
+        self._fields.29 = value;
         self
     }
 }
@@ -1064,8 +1080,9 @@ where
             since: self._fields.24,
             sort: self._fields.25,
             thread_root_uri: self._fields.26,
-            until: self._fields.27,
-            urls: self._fields.28,
+            topics: self._fields.27,
+            until: self._fields.28,
+            urls: self._fields.29,
         }
     }
 }

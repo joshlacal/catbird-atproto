@@ -25,6 +25,9 @@ pub struct GetSuggestedFeeds {
 )]
 pub struct GetSuggestedFeedsOutput<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub feeds: Vec<crate::generated::app_bsky::feed::GeneratorView<S>>,
+    /// Snowflake for this recommendation, use when submitting recommendation events.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub rec_id_str: core::option::Option<S>,
     #[serde(
         flatten,
         default,

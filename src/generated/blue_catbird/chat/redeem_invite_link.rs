@@ -13,6 +13,10 @@
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct RedeemInviteLink<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Optional single-use ATProto Space delegation JWT for OD-1C channel admission or approvalRequired knocks without an inviteLinkId.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub delegation_token:
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
     /// Optional inline MLSMessage format 5 KeyPackage validated under all section 3 KeyPackage rules whose keyPackageRef MUST equal signedRequest.body.keyPackageRef. When omitted, the referenced available KeyPackage is selected from the device's uploaded inventory.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub key_package:
@@ -234,6 +238,21 @@ pub enum RedeemInviteLinkError {
     ),
     #[serde(rename = "RateLimited")]
     RateLimited(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    #[serde(rename = "ChannelAuthorizationRequired")]
+    ChannelAuthorizationRequired(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    #[serde(rename = "DelegationTokenRejected")]
+    DelegationTokenRejected(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    #[serde(rename = "ChannelAccessDenied")]
+    ChannelAccessDenied(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
@@ -466,6 +485,27 @@ impl core::fmt::Display for RedeemInviteLinkError {
                 }
                 Ok(())
             }
+            Self::ChannelAuthorizationRequired(msg) => {
+                write!(f, "ChannelAuthorizationRequired")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::DelegationTokenRejected(msg) => {
+                write!(f, "DelegationTokenRejected")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::ChannelAccessDenied(msg) => {
+                write!(f, "ChannelAccessDenied")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
             Self::Other { error, message } => {
                 write!(f, "{}", error)?;
                 if let Some(msg) = message {
@@ -546,6 +586,7 @@ pub struct RedeemInviteLinkBuilder<
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::KeyPackageArtifact<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
     ),
@@ -572,7 +613,7 @@ impl RedeemInviteLinkBuilder<redeem_invite_link_state::Empty, jacquard_common::D
     pub fn new() -> Self {
         RedeemInviteLinkBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -583,9 +624,30 @@ impl<S: jacquard_common::BosStr> RedeemInviteLinkBuilder<redeem_invite_link_stat
     pub fn builder() -> Self {
         RedeemInviteLinkBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: redeem_invite_link_state::State, S: jacquard_common::BosStr>
+    RedeemInviteLinkBuilder<St, S>
+{
+    /// Set the `delegationToken` field (optional)
+    pub fn delegation_token(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::DelegationToken<S>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `delegationToken` field to an Option value (optional)
+    pub fn maybe_delegation_token(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -597,7 +659,7 @@ impl<St: redeem_invite_link_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<crate::generated::blue_catbird::chat::KeyPackageArtifact<S>>>,
     ) -> Self {
-        self._fields.0 = value.into();
+        self._fields.1 = value.into();
         self
     }
     /// Set the `keyPackage` field to an Option value (optional)
@@ -605,7 +667,7 @@ impl<St: redeem_invite_link_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<crate::generated::blue_catbird::chat::KeyPackageArtifact<S>>,
     ) -> Self {
-        self._fields.0 = value;
+        self._fields.1 = value;
         self
     }
 }
@@ -620,7 +682,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::SignedInviteLinkRedemption<S>>,
     ) -> RedeemInviteLinkBuilder<redeem_invite_link_state::SetSignedRequest<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         RedeemInviteLinkBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -637,8 +699,9 @@ where
     /// Build the final struct.
     pub fn build(self) -> RedeemInviteLink<S> {
         RedeemInviteLink {
-            key_package: self._fields.0,
-            signed_request: self._fields.1.unwrap(),
+            delegation_token: self._fields.0,
+            key_package: self._fields.1,
+            signed_request: self._fields.2.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -651,8 +714,9 @@ where
         >,
     ) -> RedeemInviteLink<S> {
         RedeemInviteLink {
-            key_package: self._fields.0,
-            signed_request: self._fields.1.unwrap(),
+            delegation_token: self._fields.0,
+            key_package: self._fields.1,
+            signed_request: self._fields.2.unwrap(),
             extra_data: Some(extra_data),
         }
     }

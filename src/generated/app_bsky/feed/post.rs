@@ -68,6 +68,9 @@ pub struct Post<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub tags: core::option::Option<Vec<S>>,
     /// The primary post content. May be an empty string, if there are embeds.
     pub text: S,
+    /// The author-selected topic of the post.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub topic: core::option::Option<crate::generated::app_bsky::feed::post::Topic<S>>,
     #[serde(
         flatten,
         default,
@@ -158,6 +161,37 @@ pub struct TextSlice<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
         flatten,
         default,
         deserialize_with = "deserialize_text_slice_extra_data",
+        skip_serializing_if = "core::option::Option::is_none"
+    )]
+    pub extra_data: core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+}
+
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    jacquard_derive::IntoStatic,
+    Default,
+)]
+#[serde(
+    rename_all = "camelCase",
+    bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
+)]
+pub struct Topic<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// The author-selected display value of the topic.
+    pub value: S,
+    #[serde(
+        flatten,
+        default,
+        deserialize_with = "deserialize_topic_extra_data",
         skip_serializing_if = "core::option::Option::is_none"
     )]
     pub extra_data: core::option::Option<
@@ -366,6 +400,62 @@ impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Tex
                     min: 0i64,
                     actual: *value,
                 });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: jacquard_common::BosStr> jacquard_lexicon::schema::LexiconSchema for Topic<S> {
+    fn nsid() -> &'static str {
+        "app.bsky.feed.post"
+    }
+    fn def_name() -> &'static str {
+        "topic"
+    }
+    fn lexicon_doc() -> jacquard_lexicon::lexicon::LexiconDoc<'static> {
+        lexicon_doc_app_bsky_feed_post()
+    }
+    fn validate(&self) -> Result<(), jacquard_lexicon::validation::ConstraintError> {
+        {
+            let value = &self.value;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) > 1000usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MaxLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("value"),
+                    max: 1000usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.value;
+            #[allow(unused_comparisons)]
+            if <str>::len(value.as_ref()) < 1usize {
+                return Err(jacquard_lexicon::validation::ConstraintError::MinLength {
+                    path: jacquard_lexicon::validation::ValidationPath::from_field("value"),
+                    min: 1usize,
+                    actual: <str>::len(value.as_ref()),
+                });
+            }
+        }
+        {
+            let value = &self.value;
+            {
+                let count = jacquard_common::deps::codegen::unicode_segmentation::UnicodeSegmentation::graphemes(
+                        value.as_ref(),
+                        true,
+                    )
+                    .count();
+                if count > 100usize {
+                    return Err(
+                        jacquard_lexicon::validation::ConstraintError::MaxGraphemes {
+                            path: jacquard_lexicon::validation::ValidationPath::from_field("value"),
+                            max: 100usize,
+                            actual: count,
+                        },
+                    );
+                }
             }
         }
         Ok(())
@@ -809,6 +899,15 @@ fn lexicon_doc_app_bsky_feed_post() -> jacquard_lexicon::lexicon::LexiconDoc<'st
                                     ..Default::default()
                                 }),
                             );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                    "topic",
+                                ),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                    r#ref: ::jacquard_common::CowStr::new_static("#topic"),
+                                    ..Default::default()
+                                }),
+                            );
                             map
                         },
                         ..Default::default()
@@ -894,6 +993,36 @@ fn lexicon_doc_app_bsky_feed_post() -> jacquard_lexicon::lexicon::LexiconDoc<'st
                     },
                     ..Default::default()
                 }),
+            );
+            map.insert(
+                ::jacquard_common::deps::smol_str::SmolStr::new_static("topic"),
+                ::jacquard_lexicon::lexicon::LexUserType::Object(
+                    ::jacquard_lexicon::lexicon::LexObject {
+                        required: Some(vec![
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static("value"),
+                        ]),
+                        properties: {
+                            #[allow(unused_mut)]
+                            let mut map = ::alloc::collections::BTreeMap::new();
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("value"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
+                                    ::jacquard_lexicon::lexicon::LexString {
+                                        description: Some(::jacquard_common::CowStr::new_static(
+                                            "The author-selected display value of the topic.",
+                                        )),
+                                        min_length: Some(1usize),
+                                        max_length: Some(1000usize),
+                                        max_graphemes: Some(100usize),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map
+                        },
+                        ..Default::default()
+                    },
+                ),
             );
             map
         },
@@ -991,6 +1120,7 @@ pub struct PostBuilder<
         core::option::Option<crate::generated::app_bsky::feed::post::ReplyRef<S>>,
         core::option::Option<Vec<S>>,
         core::option::Option<S>,
+        core::option::Option<crate::generated::app_bsky::feed::post::Topic<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
@@ -1014,7 +1144,7 @@ impl PostBuilder<post_state::Empty, jacquard_common::DefaultStr> {
     pub fn new() -> Self {
         PostBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -1025,7 +1155,7 @@ impl<S: jacquard_common::BosStr> PostBuilder<post_state::Empty, S> {
     pub fn builder() -> Self {
         PostBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None, None, None, None, None, None, None, None),
+            _fields: (None, None, None, None, None, None, None, None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -1187,6 +1317,25 @@ where
     }
 }
 
+impl<St: post_state::State, S: jacquard_common::BosStr> PostBuilder<St, S> {
+    /// Set the `topic` field (optional)
+    pub fn topic(
+        mut self,
+        value: impl Into<Option<crate::generated::app_bsky::feed::post::Topic<S>>>,
+    ) -> Self {
+        self._fields.9 = value.into();
+        self
+    }
+    /// Set the `topic` field to an Option value (optional)
+    pub fn maybe_topic(
+        mut self,
+        value: Option<crate::generated::app_bsky::feed::post::Topic<S>>,
+    ) -> Self {
+        self._fields.9 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> PostBuilder<St, S>
 where
     St: post_state::State,
@@ -1205,6 +1354,7 @@ where
             reply: self._fields.6,
             tags: self._fields.7,
             text: self._fields.8.unwrap(),
+            topic: self._fields.9,
             extra_data: Default::default(),
         }
     }
@@ -1226,6 +1376,7 @@ where
             reply: self._fields.6,
             tags: self._fields.7,
             text: self._fields.8.unwrap(),
+            topic: self._fields.9,
             extra_data: Some(extra_data),
         }
     }
@@ -1596,4 +1747,28 @@ where
             extra_data: Some(extra_data),
         }
     }
+}
+
+fn deserialize_topic_extra_data<'de, S, D>(
+    deserializer: D,
+) -> Result<
+    core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    >,
+    D::Error,
+>
+where
+    S: jacquard_common::BosStr + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let data = <core::option::Option<
+        alloc::collections::BTreeMap<
+            jacquard_common::deps::smol_str::SmolStr,
+            jacquard_common::types::value::Data<S>,
+        >,
+    > as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    Ok(data.filter(|extra_data| !extra_data.is_empty()))
 }

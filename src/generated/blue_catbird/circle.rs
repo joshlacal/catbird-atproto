@@ -8,17 +8,22 @@
 //! Generated bindings for the `blue.catbird.circle` Lexicon namespace/module.
 pub mod activate_circle;
 pub mod encrypted;
+pub mod end_story;
 pub mod get_capabilities;
 pub mod get_feed;
 pub mod get_keys;
 pub mod get_media;
 pub mod get_post_thread;
+pub mod get_story_half;
 pub mod key;
 pub mod list_circles;
 pub mod list_notifications;
+pub mod list_stories;
 pub mod metadata;
 pub mod post;
+pub mod put_story_half;
 pub mod report_record;
+pub mod story;
 pub mod update_preferences;
 
 #[derive(

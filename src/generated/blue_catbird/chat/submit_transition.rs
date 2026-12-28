@@ -13,6 +13,10 @@
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct SubmitTransition<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Optional single-use ATProto Space delegation JWT for OD-1C channel transition enforcement.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub delegation_token:
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
     pub signed_request: crate::generated::blue_catbird::chat::SignedTransition<S>,
     #[serde(
         flatten,
@@ -302,6 +306,38 @@ pub enum SubmitTransitionError {
     ),
     #[serde(rename = "RateLimited")]
     RateLimited(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    #[serde(rename = "ChannelAuthorizationRequired")]
+    ChannelAuthorizationRequired(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    #[serde(rename = "DelegationTokenRejected")]
+    DelegationTokenRejected(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    #[serde(rename = "ChannelAccessDenied")]
+    ChannelAccessDenied(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// setWorkspaceBinding rejected because an unauthenticated authorizeSpaceSync probe confirmed the target channel Space has publicRead: true.
+    #[serde(rename = "PublicReadSpaceForbidden")]
+    PublicReadSpaceForbidden(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// signedBatchMembershipFulfillment rejected because a batch containing joinAdd MUST NOT mix same-DID sibling add or replace requests (D-2/O13).
+    #[serde(rename = "BatchMixedRecoveryKinds")]
+    BatchMixedRecoveryKinds(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    #[serde(rename = "ModeratorRequired")]
+    ModeratorRequired(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
@@ -653,6 +689,48 @@ impl core::fmt::Display for SubmitTransitionError {
                 }
                 Ok(())
             }
+            Self::ChannelAuthorizationRequired(msg) => {
+                write!(f, "ChannelAuthorizationRequired")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::DelegationTokenRejected(msg) => {
+                write!(f, "DelegationTokenRejected")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::ChannelAccessDenied(msg) => {
+                write!(f, "ChannelAccessDenied")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::PublicReadSpaceForbidden(msg) => {
+                write!(f, "PublicReadSpaceForbidden")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::BatchMixedRecoveryKinds(msg) => {
+                write!(f, "BatchMixedRecoveryKinds")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::ModeratorRequired(msg) => {
+                write!(f, "ModeratorRequired")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
             Self::Other { error, message } => {
                 write!(f, "{}", error)?;
                 if let Some(msg) = message {
@@ -732,7 +810,10 @@ pub struct SubmitTransitionBuilder<
     S: jacquard_common::BosStr = jacquard_common::DefaultStr,
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
-    _fields: (core::option::Option<crate::generated::blue_catbird::chat::SignedTransition<S>>,),
+    _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::SignedTransition<S>>,
+    ),
     _type: ::core::marker::PhantomData<fn() -> S>,
 }
 
@@ -756,7 +837,7 @@ impl SubmitTransitionBuilder<submit_transition_state::Empty, jacquard_common::De
     pub fn new() -> Self {
         SubmitTransitionBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -767,9 +848,30 @@ impl<S: jacquard_common::BosStr> SubmitTransitionBuilder<submit_transition_state
     pub fn builder() -> Self {
         SubmitTransitionBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: submit_transition_state::State, S: jacquard_common::BosStr>
+    SubmitTransitionBuilder<St, S>
+{
+    /// Set the `delegationToken` field (optional)
+    pub fn delegation_token(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::DelegationToken<S>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `delegationToken` field to an Option value (optional)
+    pub fn maybe_delegation_token(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -783,7 +885,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::SignedTransition<S>>,
     ) -> SubmitTransitionBuilder<submit_transition_state::SetSignedRequest<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         SubmitTransitionBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -800,7 +902,8 @@ where
     /// Build the final struct.
     pub fn build(self) -> SubmitTransition<S> {
         SubmitTransition {
-            signed_request: self._fields.0.unwrap(),
+            delegation_token: self._fields.0,
+            signed_request: self._fields.1.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -813,7 +916,8 @@ where
         >,
     ) -> SubmitTransition<S> {
         SubmitTransition {
-            signed_request: self._fields.0.unwrap(),
+            delegation_token: self._fields.0,
+            signed_request: self._fields.1.unwrap(),
             extra_data: Some(extra_data),
         }
     }

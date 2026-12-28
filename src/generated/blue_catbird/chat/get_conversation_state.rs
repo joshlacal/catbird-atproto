@@ -33,7 +33,13 @@ pub struct GetConversationStateOutput<S: jacquard_common::BosStr = jacquard_comm
     /// Present only if more account deletions remain. Equal to the sequence of the last entry in accountDeletions. Pass this value as deletionsAfter to fetch the next page.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub deletions_cursor: core::option::Option<i64>,
-    /// Number of currently pending approvalRequired join requests for this group. Present for active admins of group conversations; omitted for non-admins, direct conversations, and older servers.
+    /// Total active MLS device leaf count across the conversation.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub leaf_count: core::option::Option<i64>,
+    /// Total active and pending logical participant count. For scalable channels (>100 participants), state.participants carries only the caller's own row and callers paginate full membership via getConversationRoster.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub member_count: core::option::Option<i64>,
+    /// Number of currently pending approvalRequired join requests for this group or channel. Present for active admins and channel moderators; omitted for non-admins, direct conversations, and older servers.
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub pending_join_request_count: core::option::Option<i64>,
     /// Open unexpired leaf recoveries bound to the current coordinate, visible only to an active concrete device leaf that may fulfill them. Excludes the requesting exact device, but includes other devices of the same DID. Ordered oldest first; successful fulfillment changes the coordinate and stale requests must be renewed. Absent on older servers; empty for logical participants without a current concrete leaf. This is separate from the exact-target-device getLeafRecoveryInbox and grants no additional application history.
@@ -42,6 +48,9 @@ pub struct GetConversationStateOutput<S: jacquard_common::BosStr = jacquard_comm
         core::option::Option<Vec<crate::generated::blue_catbird::chat::LeafRecoveryView<S>>>,
     pub pending_leave_requests: Vec<crate::generated::blue_catbird::chat::LeaveRequestView<S>>,
     pub pending_reset_requests: Vec<crate::generated::blue_catbird::chat::ResetRequestView<S>>,
+    /// Monotonic snapshot version of the roster for consistent pagination with blue.catbird.chat.getConversationRoster.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub roster_version: core::option::Option<i64>,
     pub state: crate::generated::blue_catbird::chat::ConversationState<S>,
     #[serde(
         flatten,
