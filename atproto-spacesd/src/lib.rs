@@ -10,6 +10,7 @@ pub mod db;
 pub mod did_cache;
 pub mod handlers;
 pub mod service;
+mod storage;
 
 pub use auth::OwnerVerifyingKey;
 pub use db::SpacesdDb;
@@ -20,6 +21,7 @@ pub use did_cache::{
     DEFAULT_REMOTE_OWNER_KEY_NEGATIVE_CAPACITY, DEFAULT_REMOTE_OWNER_KEY_NEGATIVE_TTL_SECS,
     DEFAULT_REMOTE_OWNER_KEY_PROBATIONARY_CAPACITY, DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS,
 };
+pub use storage::StorageLimits;
 
 use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver};
 use atproto_spaces::did_url::is_non_global_ip;
@@ -208,6 +210,7 @@ pub struct SpacesdState {
     pub signing_key: SpaceSigningKey,
     pub kem_key: P256SecretKey,
     pub(crate) db: db::DbPool,
+    pub(crate) storage_limits: StorageLimits,
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) self_key_resolver: StaticDidResolver,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
@@ -274,6 +277,7 @@ impl SpacesdState {
             signing_key,
             kem_key,
             db,
+            storage_limits: StorageLimits::default(),
             endpoint_url: RwLock::new(default_endpoint),
             self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
@@ -285,6 +289,10 @@ impl SpacesdState {
             allow_insecure_http_did_web: false,
             allow_loopback_dns,
         })
+    }
+
+    pub fn set_storage_limits(&mut self, limits: StorageLimits) {
+        self.storage_limits = limits;
     }
 
     pub fn set_endpoint_url(&self, endpoint: impl Into<String>) {
@@ -527,6 +535,10 @@ pub fn router(state: Arc<SpacesdState>) -> Router {
         .route(
             "/xrpc/com.atproto.space.deleteRecord",
             post(handlers::delete_record),
+        )
+        .route(
+            "/xrpc/com.atproto.space.deleteAccountData",
+            post(handlers::delete_account_data),
         )
         .route(
             "/xrpc/com.atproto.space.getRecord",

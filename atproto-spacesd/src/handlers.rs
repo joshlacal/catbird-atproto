@@ -1,8 +1,9 @@
 use crate::auth::{
     authenticate_read_credential, consume_used_jti_in_tx, verify_owner_auth_or_delegation,
-    verify_owner_request,
+    verify_owner_request, VerifiedOwnerProof,
 };
 use crate::db::{decode_tid_raw, next_monotonic_tid};
+use crate::storage::{self, ensure_signed_after_deletion, within_storage_limits};
 use crate::{
     now_unix_i64, now_unix_u64, record_credential_binding_in_tx, SpacesdError, SpacesdState,
 };
@@ -198,7 +199,45 @@ where
     res
 }
 
-async fn register_capability_inner(
+/// Run one signed owner request against the database: consume its `jti`, refuse it if the account
+/// deleted its data after signing it, and hold `mutation` to the storage limits.
+async fn owner_write<I, T, F>(
+    state: &SpacesdState,
+    proof: VerifiedOwnerProof,
+    validated_input: Result<I, SpacesdError>,
+    now_secs: i64,
+    mutation: F,
+) -> Result<T, SpacesdError>
+where
+    I: Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&Connection, I) -> Result<T, SpacesdError> + Send + 'static,
+{
+    let limits = state.storage_limits;
+    let prune_jtis = state.should_prune_used_jtis(now_secs);
+    state
+        .db
+        .write(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            commit_with_consumed_jti(
+                tx,
+                &proof.jti,
+                proof.exp,
+                now_secs,
+                prune_jtis,
+                "InvalidToken",
+                "replayed owner JWT jti",
+                validated_input,
+                |conn, input| {
+                    ensure_signed_after_deletion(conn, &proof.owner_did, proof.iat)?;
+                    within_storage_limits(conn, &proof.owner_did, limits, || mutation(conn, input))
+                },
+            )
+        })
+        .await
+}
+
+pub(crate) async fn register_capability_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     body: &[u8],
@@ -227,39 +266,27 @@ async fn register_capability_inner(
         Ok((space.as_str().to_string(), cap_pubkey_hex))
     })();
 
-    let owner_did = proof.owner_did;
+    let owner_did = proof.owner_did.clone();
     let owner_did_db = owner_did.clone();
-    let jti = proof.jti;
-    let exp = proof.exp;
-    let prune_jtis = state.should_prune_used_jtis(now_i64);
-    let (space_str, cap_pubkey_hex) = state
-        .db
-        .write(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            commit_with_consumed_jti(
-                tx,
-                &jti,
-                exp,
-                now_i64,
-                prune_jtis,
-                "InvalidToken",
-                "replayed owner JWT jti",
-                validated,
-                |conn, (space_str, cap_pubkey_hex)| {
-                    conn.execute(
-                        "INSERT INTO space_capabilities (space_uri, owner_did, cap_pubkey_hex, revoked, created_at)
-                         VALUES (?1, ?2, ?3, 0, ?4)
-                         ON CONFLICT (space_uri, cap_pubkey_hex) DO UPDATE SET
-                             owner_did = excluded.owner_did,
-                             revoked = 0,
-                             created_at = excluded.created_at",
-                        params![space_str, owner_did_db, cap_pubkey_hex, now_i64],
-                    )?;
-                    Ok((space_str, cap_pubkey_hex))
-                },
-            )
-        })
-        .await?;
+    let (space_str, cap_pubkey_hex) = owner_write(
+        state,
+        proof,
+        validated,
+        now_i64,
+        move |conn, (space_str, cap_pubkey_hex)| {
+            conn.execute(
+                "INSERT INTO space_capabilities (space_uri, owner_did, cap_pubkey_hex, revoked, created_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT (space_uri, cap_pubkey_hex) DO UPDATE SET
+                     owner_did = excluded.owner_did,
+                     revoked = 0,
+                     created_at = excluded.created_at",
+                params![space_str, owner_did_db, cap_pubkey_hex, now_i64],
+            )?;
+            Ok((space_str, cap_pubkey_hex))
+        },
+    )
+    .await?;
 
     Ok((
         StatusCode::OK,
@@ -284,7 +311,7 @@ pub(crate) async fn revoke_capability(
     }
 }
 
-async fn revoke_capability_inner(
+pub(crate) async fn revoke_capability_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     body: &[u8],
@@ -313,35 +340,23 @@ async fn revoke_capability_inner(
         Ok((space.as_str().to_string(), cap_pubkey_hex))
     })();
 
-    let owner_did = proof.owner_did;
-    let jti = proof.jti;
-    let exp = proof.exp;
-    let prune_jtis = state.should_prune_used_jtis(now_i64);
-    let (space_str, cap_pubkey_hex, updated) = state
-        .db
-        .write(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            commit_with_consumed_jti(
-                tx,
-                &jti,
-                exp,
-                now_i64,
-                prune_jtis,
-                "InvalidToken",
-                "replayed owner JWT jti",
-                validated,
-                |conn, (space_str, cap_pubkey_hex)| {
-                    let n = conn.execute(
-                        "UPDATE space_capabilities
-                            SET revoked = 1
-                          WHERE space_uri = ?1 AND owner_did = ?2 AND cap_pubkey_hex = ?3",
-                        params![space_str, owner_did, cap_pubkey_hex],
-                    )?;
-                    Ok((space_str, cap_pubkey_hex, n))
-                },
-            )
-        })
-        .await?;
+    let owner_did = proof.owner_did.clone();
+    let (space_str, cap_pubkey_hex, updated) = owner_write(
+        state,
+        proof,
+        validated,
+        now_i64,
+        move |conn, (space_str, cap_pubkey_hex)| {
+            let n = conn.execute(
+                "UPDATE space_capabilities
+                    SET revoked = 1
+                  WHERE space_uri = ?1 AND owner_did = ?2 AND cap_pubkey_hex = ?3",
+                params![space_str, owner_did, cap_pubkey_hex],
+            )?;
+            Ok((space_str, cap_pubkey_hex, n))
+        },
+    )
+    .await?;
     if updated == 0 {
         return Err(SpacesdError::not_found(
             "CapabilityNotFound",
@@ -382,7 +397,7 @@ pub(crate) async fn authorize_space_sync(
     }
 }
 
-async fn authorize_space_sync_inner(
+pub(crate) async fn authorize_space_sync_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     body: &[u8],
@@ -903,7 +918,7 @@ struct ValidatedPutRecord {
     cid_str: String,
 }
 
-async fn put_record_inner(
+pub(crate) async fn put_record_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     body: &[u8],
@@ -950,41 +965,24 @@ async fn put_record_inner(
         })
     })();
 
-    let owner_did = proof.owner_did;
-    let jti = proof.jti;
-    let exp = proof.exp;
-    let prune_jtis = state.should_prune_used_jtis(now_i64);
-    let (record_uri, cid_str, rev) = state
-        .db
-        .write(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            commit_with_consumed_jti(
-                tx,
-                &jti,
-                exp,
+    let owner_did = proof.owner_did.clone();
+    let (record_uri, cid_str, rev) =
+        owner_write(state, proof, validated, now_i64, move |conn, v| {
+            let rev = apply_materialized_record_mutation(
+                conn,
+                &v.space_str,
+                &owner_did,
+                &v.collection,
+                &v.rkey,
                 now_i64,
-                prune_jtis,
-                "InvalidToken",
-                "replayed owner JWT jti",
-                validated,
-                |conn, v| {
-                    let rev = apply_materialized_record_mutation(
-                        conn,
-                        &v.space_str,
-                        &owner_did,
-                        &v.collection,
-                        &v.rkey,
-                        now_i64,
-                        now_u64,
-                        v.explicit_rev.as_deref(),
-                        RecordMutation::Put {
-                            record_json: v.record_json,
-                            cid: v.cid,
-                        },
-                    )?;
-                    Ok((v.record_uri, v.cid_str, rev))
+                now_u64,
+                v.explicit_rev.as_deref(),
+                RecordMutation::Put {
+                    record_json: v.record_json,
+                    cid: v.cid,
                 },
-            )
+            )?;
+            Ok((v.record_uri, v.cid_str, rev))
         })
         .await?;
 
@@ -1029,7 +1027,7 @@ struct ValidatedDeleteRecord {
     explicit_rev: Option<String>,
 }
 
-async fn delete_record_inner(
+pub(crate) async fn delete_record_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
     body: &[u8],
@@ -1064,9 +1062,51 @@ async fn delete_record_inner(
         })
     })();
 
-    let owner_did = proof.owner_did;
-    let jti = proof.jti;
-    let exp = proof.exp;
+    let owner_did = proof.owner_did.clone();
+    owner_write(state, proof, validated, now_i64, move |conn, v| {
+        apply_materialized_record_mutation(
+            conn,
+            &v.space_str,
+            &owner_did,
+            &v.collection,
+            &v.rkey,
+            now_i64,
+            now_u64,
+            v.explicit_rev.as_deref(),
+            RecordMutation::Delete,
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    Ok((StatusCode::OK, Json(json!({}))).into_response())
+}
+
+pub(crate) async fn delete_account_data(
+    State(state): State<Arc<SpacesdState>>,
+    headers: HeaderMap,
+) -> Response {
+    match delete_account_data_inner(&state, &headers).await {
+        Ok(resp) => resp,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Delete everything the signing account stores here. Deleting an account that stores nothing
+/// succeeds too, so a caller that lost the first answer can ask again.
+pub(crate) async fn delete_account_data_inner(
+    state: &SpacesdState,
+    headers: &HeaderMap,
+) -> Result<Response, SpacesdError> {
+    let now_i64 = now_unix_i64();
+    let proof = verify_owner_request(
+        state,
+        headers,
+        "com.atproto.space.deleteAccountData",
+        now_i64,
+    )
+    .await?;
+
     let prune_jtis = state.should_prune_used_jtis(now_i64);
     state
         .db
@@ -1074,27 +1114,14 @@ async fn delete_record_inner(
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             commit_with_consumed_jti(
                 tx,
-                &jti,
-                exp,
+                &proof.jti,
+                proof.exp,
                 now_i64,
                 prune_jtis,
                 "InvalidToken",
                 "replayed owner JWT jti",
-                validated,
-                |conn, v| {
-                    apply_materialized_record_mutation(
-                        conn,
-                        &v.space_str,
-                        &owner_did,
-                        &v.collection,
-                        &v.rkey,
-                        now_i64,
-                        now_u64,
-                        v.explicit_rev.as_deref(),
-                        RecordMutation::Delete,
-                    )?;
-                    Ok(())
-                },
+                Ok(()),
+                |conn, ()| storage::delete_account_data(conn, &proof.owner_did, proof.iat),
             )
         })
         .await?;
