@@ -19,6 +19,9 @@ Environment=SPACESD_SERVICE_DID=did:web:spaces.catbird.blue
 Environment=SPACESD_DB_PATH=/data/spaces.sqlite
 Environment=SPACESD_SIGNING_KEY_FILE=/keys/signing.key
 Environment=SPACESD_KEM_KEY_FILE=/keys/kem.key
+# 1 GiB for one account, 20 GiB for all of them. The disk needs more room than the total.
+Environment=SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES=1073741824
+Environment=SPACESD_TOTAL_STORAGE_LIMIT_BYTES=21474836480
 # Run the image that was reviewed, not whatever a tag points at today.
 ExecStartPre=/bin/sh -c 'printf "%%s" "$$IMAGE" | grep -Eq "@sha256:[0-9a-f]{64}$$" || { echo "IMAGE must end in @sha256:<digest>" >&2; exit 1; }'
 ExecStartPre=/bin/sh -c 'printf "%%s" "$$RUN_AS" | grep -Eq "^[1-9][0-9]*:[1-9][0-9]*$$" || { echo "RUN_AS must be a numeric uid:gid other than root" >&2; exit 1; }'
@@ -43,6 +46,8 @@ ExecStart=/usr/bin/docker run --rm --name atproto-spacesd \
   --env SPACESD_DB_PATH \
   --env SPACESD_SIGNING_KEY_FILE \
   --env SPACESD_KEM_KEY_FILE \
+  --env SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES \
+  --env SPACESD_TOTAL_STORAGE_LIMIT_BYTES \
   ${IMAGE}
 ExecStartPost=/usr/bin/curl --fail --silent --show-error --output /dev/null --max-time 5 --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:4100/health
 ExecStop=/usr/bin/docker stop --time 20 atproto-spacesd
