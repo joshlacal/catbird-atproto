@@ -19,6 +19,7 @@ Extracted during the December 13, 2026 5-plane `mls-ds` decoupling (`CB-44`–`C
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/.well-known/did.json` | Publishes the sidecar's `did:web` document (`#atproto` signing key, `#atproto_kem` P-256 HPKE key, and `#atproto_spaces` service endpoint) |
+| `GET` | `/health` | `200 {"status":"ok"}` when the database can be read, otherwise `503 {"status":"unavailable"}` |
 | `POST` | `/xrpc/com.atproto.space.registerCapability` | Owner-authenticated registration of a CB-45 Ed25519 read-capability public key for a `space_uri` |
 | `POST` | `/xrpc/com.atproto.space.revokeCapability` | Owner-authenticated revocation of a registered capability key (immediately invalidating bound Space credentials) |
 | `POST` | `/xrpc/com.atproto.space.authorizeSpaceSync` | Exchanges a valid delegation token or CB-45 capability grant + `credentialKey` for a short-lived `atproto-space-credential+jwt` |
@@ -28,6 +29,26 @@ Extracted during the December 13, 2026 5-plane `mls-ds` decoupling (`CB-44`–`C
 | `GET` | `/xrpc/com.atproto.space.listRecords` | Paginates records in a Space collection |
 | `GET` | `/xrpc/com.atproto.space.listWriters` | Lists writer repositories and revisions in a Space |
 | `GET` | `/xrpc/com.atproto.space.getSpace` | Returns Space metadata for the Space authority |
+
+## Running It
+
+[`deploy/`](deploy/README.md) has the systemd unit and the steps to install, back up, restore and update the service.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `SPACESD_BIND` | `127.0.0.1:4100` | Address and port to listen on |
+| `SPACESD_DB_PATH` | in memory | SQLite database file |
+| `SPACESD_SERVICE_DID` | none | The service's `did:web` or `did:plc` |
+| `SPACESD_SIGNING_KEY_FILE` | temporary key | P-256 key that signs credentials (`#atproto`) |
+| `SPACESD_KEM_KEY_FILE` | temporary key | P-256 key for response encryption (`#atproto_kem`) |
+| `SPACESD_ENDPOINT` | from the DID | Address to publish in the DID document |
+| `SPACESD_ALLOW_HTTP_DID_WEB` | off | `1` or `true` also resolves `did:web` over plain HTTP, for tests |
+
+A key file holds 32 raw bytes or 64 hex characters, and only its owner may read it. Set both key files or neither.
+
+With a public DID, the service refuses to start without both key files and a database file. Otherwise a restart would give it a new identity and lose the records it hosts. With no DID or a local one, it can run on temporary keys and an in-memory database.
+
+Run one instance only: used request signatures are remembered in memory. The service finishes open requests and exits cleanly on `SIGTERM` and Ctrl-C.
 
 ## Embedding in Tests
 
