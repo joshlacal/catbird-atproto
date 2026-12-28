@@ -77,6 +77,8 @@ struct MockRepoHost {
     tamper_next_list_ops_value: bool,
     tamper_next_record_mac: bool,
     omit_next_list_ops_commit: bool,
+    list_ops_page_size: Option<usize>,
+    next_list_ops_error: Option<(u16, String, String)>,
 }
 
 #[derive(Clone)]
@@ -100,7 +102,27 @@ impl MockRepoHost {
             tamper_next_list_ops_value: false,
             tamper_next_record_mac: false,
             omit_next_list_ops_commit: false,
+            list_ops_page_size: None,
+            next_list_ops_error: None,
         }
+    }
+
+    fn delete_record(&mut self, collection: &str, rkey: &str, rev: &str) -> [u8; 32] {
+        let key = format!("{collection}/{rkey}");
+        let prev = self
+            .records
+            .remove(&key)
+            .map(|old| compute_dagcbor_cid(&old.dagcbor));
+        self.oplog.push(MockOp {
+            rev: rev.to_string(),
+            collection: collection.to_string(),
+            rkey: rkey.to_string(),
+            cid: None,
+            prev,
+            dagcbor: None,
+        });
+        self.latest_rev = rev.to_string();
+        self.current_commitment()
     }
 
     fn put_record(
@@ -156,6 +178,8 @@ struct MockNetwork {
     space_host: Rc<SpaceHost<InMemorySpaceHostBackend, Rc<StaticDidResolver>>>,
     repos: Rc<RefCell<BTreeMap<String, MockRepoHost>>>,
     now_sec: u64,
+    authorize_calls: Rc<RefCell<usize>>,
+    next_list_writers_error: Rc<RefCell<Option<(u16, String, String)>>>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -173,6 +197,7 @@ impl SpaceTransport for MockNetwork {
 
         match (method, path) {
             (Method::POST, "/xrpc/com.atproto.space.authorizeSpaceSync") => {
+                *self.authorize_calls.borrow_mut() += 1;
                 let req: AuthorizeSpaceSync =
                     serde_json::from_slice(body.unwrap_or_default()).unwrap();
                 match self
@@ -189,6 +214,19 @@ impl SpaceTransport for MockNetwork {
                 }
             }
             (Method::GET, "/xrpc/com.atproto.space.listWriters") => {
+                if let Some((status, error, message)) =
+                    self.next_list_writers_error.borrow_mut().take()
+                {
+                    return Ok(HttpResponse {
+                        status,
+                        headers: HeaderMap::new(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "error": error,
+                            "message": message,
+                        }))
+                        .unwrap(),
+                    });
+                }
                 let req = ListWriters {
                     space: SpaceRef::parse(query.get("space").unwrap().as_str()).unwrap(),
                     cursor: query.get("cursor").map(|s| s.as_str().into()),
@@ -317,6 +355,10 @@ impl SpaceTransport for MockNetwork {
                 let space = query.get("space").unwrap().clone();
                 let repo_did = query.get("repo").unwrap().clone();
                 let since = query.get("since").cloned();
+                let cursor_offset: usize = query
+                    .get("cursor")
+                    .and_then(|c| c.parse().ok())
+                    .unwrap_or(0);
                 self.space_host
                     .verify_presentation(headers, &space, &repo_did, self.now_sec)
                     .await?;
@@ -330,15 +372,44 @@ impl SpaceTransport for MockNetwork {
 
                 let mut repos = self.repos.borrow_mut();
                 let host = repos.get_mut(&repo_did).unwrap();
+                if let Some((status, error, message)) = host.next_list_ops_error.take() {
+                    return Ok(HttpResponse {
+                        status,
+                        headers: HeaderMap::new(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "error": error,
+                            "message": message,
+                        }))
+                        .unwrap(),
+                    });
+                }
                 let tamper = host.tamper_next_list_ops_value;
                 host.tamper_next_list_ops_value = false;
                 let omit_commit = host.omit_next_list_ops_commit;
                 host.omit_next_list_ops_commit = false;
 
-                let ops_json: Vec<serde_json::Value> = host
+                let matching_ops: Vec<&MockOp> = host
                     .oplog
                     .iter()
                     .filter(|op| since.as_ref().map(|s| op.rev > *s).unwrap_or(true))
+                    .collect();
+                let (page_ops, next_cursor) = if let Some(page_size) = host.list_ops_page_size {
+                    let end = (cursor_offset + page_size).min(matching_ops.len());
+                    let next = if end < matching_ops.len() {
+                        Some(end.to_string())
+                    } else {
+                        None
+                    };
+                    (
+                        &matching_ops[cursor_offset.min(matching_ops.len())..end],
+                        next,
+                    )
+                } else {
+                    (matching_ops.as_slice(), None)
+                };
+
+                let ops_json: Vec<serde_json::Value> = page_ops
+                    .iter()
                     .map(|op| {
                         let mut entry = serde_json::json!({
                             "rev": op.rev,
@@ -377,7 +448,7 @@ impl SpaceTransport for MockNetwork {
                 let mut resp_headers = mac_headers.to_header_map()?;
                 let data_b64 =
                     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data);
-                let payload = if omit_commit {
+                let mut payload = if omit_commit {
                     resp_headers
                         .insert("content-type", HeaderValue::from_static("application/json"));
                     serde_json::json!({ "ops": ops_json })
@@ -394,6 +465,9 @@ impl SpaceTransport for MockNetwork {
                         }
                     })
                 };
+                if let Some(cursor) = next_cursor {
+                    payload["cursor"] = serde_json::Value::String(cursor);
+                }
                 Ok(HttpResponse {
                     status: 200,
                     headers: resp_headers,
@@ -645,6 +719,8 @@ fn nov12_cold_open_incremental_sync_notify_fanout_writer_removal_and_star_recove
             space_host: space_host.clone(),
             repos: repos.clone(),
             now_sec,
+            authorize_calls: Rc::new(RefCell::new(0)),
+            next_list_writers_error: Rc::new(RefCell::new(None)),
         });
 
         let bob_minter = Rc::new(StaticDelegationMinter {
@@ -847,6 +923,448 @@ fn nov12_cold_open_incremental_sync_notify_fanout_writer_removal_and_star_recove
             &all_events[1],
             WriterUpdateEntry::Removed { did, .. } if did == bob_did
         ));
+    });
+}
+
+struct SyncHarness {
+    space_uri: &'static str,
+    alice_did: &'static str,
+    now_sec: u64,
+    repos: Rc<RefCell<BTreeMap<String, MockRepoHost>>>,
+    network: Rc<MockNetwork>,
+    sync_engine:
+        SpaceSyncEngine<Rc<MockNetwork>, Rc<StaticDidResolver>, Rc<StaticDelegationMinter>>,
+}
+
+fn build_sync_harness() -> SyncHarness {
+    let now_sec = 1_762_000_000u64;
+    let authority_did = "did:web:mls.catbird.blue";
+    let alice_did = "did:plc:alice00000000000000000000";
+    let bob_did = "did:plc:bob0000000000000000000000";
+    let space_uri =
+        "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11";
+
+    let authority_sk = SpaceSigningKey::random_p256();
+    let alice_sk = SpaceSigningKey::random_p256();
+    let bob_sk = SpaceSigningKey::random_p256();
+    let alice_kem = P256SecretKey::generate();
+
+    let did_resolver = StaticDidResolver::new();
+    did_resolver.insert(DidDocument::with_keys(
+        authority_did,
+        authority_sk.verifying_key(),
+        None,
+        "https://mls.catbird.blue",
+    ));
+    did_resolver.insert(DidDocument::with_keys(
+        alice_did,
+        alice_sk.verifying_key(),
+        Some(encode_p256_did_key(&alice_kem.public_key())),
+        "https://pds-alice.example",
+    ));
+    did_resolver.insert(DidDocument::with_keys(
+        bob_did,
+        bob_sk.verifying_key(),
+        None,
+        "https://pds-bob.example",
+    ));
+    let did_resolver = Rc::new(did_resolver);
+
+    let backend = InMemorySpaceHostBackend::new();
+    backend.create_space(
+        space_uri,
+        authority_did,
+        SpaceRecordPolicy::Members(vec![alice_did.to_string(), bob_did.to_string()]),
+    );
+    let space_host = Rc::new(SpaceHost::new(
+        authority_did.to_string(),
+        authority_sk,
+        did_resolver.clone(),
+        backend,
+    ));
+
+    let mut repo_map = BTreeMap::new();
+    repo_map.insert(
+        alice_did.to_string(),
+        MockRepoHost::new(alice_did, alice_kem),
+    );
+    let repos = Rc::new(RefCell::new(repo_map));
+
+    let network = Rc::new(MockNetwork {
+        space_host,
+        repos: repos.clone(),
+        now_sec,
+        authorize_calls: Rc::new(RefCell::new(0)),
+        next_list_writers_error: Rc::new(RefCell::new(None)),
+    });
+
+    let bob_minter = Rc::new(StaticDelegationMinter {
+        user_did: bob_did.to_string(),
+        user_signing_key: bob_sk,
+        fixed_jti: None,
+        now_sec,
+    });
+    let cred_cache = Rc::new(CredentialCache::new(
+        network.clone(),
+        did_resolver.clone(),
+        bob_minter,
+    ));
+    let sync_engine = SpaceSyncEngine::new(network.clone(), did_resolver, cred_cache);
+
+    SyncHarness {
+        space_uri,
+        alice_did,
+        now_sec,
+        repos,
+        network,
+        sync_engine,
+    }
+}
+
+#[test]
+fn incremental_sync_omitted_value_fails_closed_and_recovers_via_star() {
+    pollster_block_on(async {
+        let h = build_sync_harness();
+        let commit_1 = h
+            .repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaab",
+                "3l2aaaaaaaaab",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 1 }),
+            );
+
+        let mut state = WriterSyncState::empty();
+        let sync_1 = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, false, h.now_sec)
+            .await
+            .expect("initial sync succeeds");
+        assert_eq!(sync_1.mode, SyncMode::Incremental);
+        assert_eq!(state.latest_rev.as_deref(), Some("3l2aaaaaaaaab"));
+        assert_eq!(state.lt_hash.commitment(), commit_1);
+
+        let commit_2 = h
+            .repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaaf",
+                "3l2aaaaaaaaaf",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 2 }),
+            );
+        // Simulate server omitting `op.value` while still sending `op.cid`
+        h.repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .oplog
+            .last_mut()
+            .unwrap()
+            .dagcbor = None;
+
+        let state_before = state.clone();
+        let err = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, false, h.now_sec)
+            .await
+            .expect_err("unresolved live record with omitted value must fail closed");
+        match err {
+            SpacesError::Sync(msg) => {
+                assert!(
+                    msg.contains("blue.catbird.partridge.batch/3l2aaaaaaaaaf"),
+                    "error should name missing path, got: {msg}"
+                );
+            }
+            other => panic!("expected SpacesError::Sync, got {other:?}"),
+        }
+        assert_eq!(state, state_before, "WriterSyncState must stay unmodified");
+
+        // With allow_star_recovery = true, missing payload triggers STAR recovery
+        let recovered = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, true, h.now_sec)
+            .await
+            .expect("STAR recovery must succeed for omitted op.value");
+        assert_eq!(recovered.mode, SyncMode::StarRecovery);
+        assert_eq!(recovered.latest_rev, "3l2aaaaaaaaaf");
+        assert_eq!(recovered.upserts.len(), 2);
+        assert_eq!(state.latest_rev.as_deref(), Some("3l2aaaaaaaaaf"));
+        assert_eq!(state.lt_hash.commitment(), commit_2);
+    });
+}
+
+#[test]
+fn incremental_sync_allows_omitted_value_when_superseded_or_deleted() {
+    pollster_block_on(async {
+        let h = build_sync_harness();
+        {
+            let mut repos = h.repos.borrow_mut();
+            let alice = repos.get_mut(h.alice_did).unwrap();
+            // Paginate 2 ops per page to exercise cross-page unresolved path tracking
+            alice.list_ops_page_size = Some(2);
+
+            // Page 1: two creates whose values are omitted
+            alice.put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaab",
+                "3l2aaaaaaaaab",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 1 }),
+            );
+            alice.oplog.last_mut().unwrap().dagcbor = None;
+
+            alice.put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaac",
+                "3l2aaaaaaaaac",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 10 }),
+            );
+            alice.oplog.last_mut().unwrap().dagcbor = None;
+
+            // Page 2: first path is superseded with a verified value; second path is deleted
+            alice.put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaab",
+                "3l2aaaaaaaaad",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 2 }),
+            );
+            alice.delete_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaac",
+                "3l2aaaaaaaaae",
+            );
+        }
+
+        let expected_commit = h
+            .repos
+            .borrow()
+            .get(h.alice_did)
+            .unwrap()
+            .current_commitment();
+
+        let mut state = WriterSyncState::empty();
+        let outcome = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, false, h.now_sec)
+            .await
+            .expect("superseded and deleted omitted-value ops must succeed incrementally");
+        assert_eq!(outcome.mode, SyncMode::Incremental);
+        assert_eq!(outcome.latest_rev, "3l2aaaaaaaaae");
+        assert_eq!(outcome.upserts.len(), 1);
+        assert_eq!(outcome.upserts[0].rkey, "3l2aaaaaaaaab");
+        assert_eq!(
+            outcome.deletes,
+            vec![(
+                "blue.catbird.partridge.batch".to_string(),
+                "3l2aaaaaaaaac".to_string()
+            )]
+        );
+        assert_eq!(state.latest_rev.as_deref(), Some("3l2aaaaaaaaae"));
+        assert_eq!(state.lt_hash.commitment(), expected_commit);
+    });
+}
+
+#[test]
+fn incremental_sync_invalid_cursor_and_future_rev_trigger_star_recovery() {
+    pollster_block_on(async {
+        let h = build_sync_harness();
+        let commit_1 = h
+            .repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaab",
+                "3l2aaaaaaaaab",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 1 }),
+            );
+
+        let mut state = WriterSyncState::empty();
+        h.sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, false, h.now_sec)
+            .await
+            .expect("initial sync");
+
+        let commit_2 = h
+            .repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaaf",
+                "3l2aaaaaaaaaf",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 2 }),
+            );
+
+        // 1. InvalidCursor: fails with InvalidCursor when allow_star_recovery = false
+        h.repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .next_list_ops_error = Some((
+            400,
+            "InvalidCursor".to_string(),
+            "oplog window pruned".to_string(),
+        ));
+        let err = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, false, h.now_sec)
+            .await
+            .expect_err("InvalidCursor without STAR recovery must return original error");
+        assert!(matches!(err, SpacesError::InvalidCursor(_)));
+        assert_eq!(state.latest_rev.as_deref(), Some("3l2aaaaaaaaab"));
+        assert_eq!(state.lt_hash.commitment(), commit_1);
+
+        // InvalidCursor with allow_star_recovery = true recovers via STAR
+        h.repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .next_list_ops_error = Some((
+            400,
+            "InvalidCursor".to_string(),
+            "oplog window pruned".to_string(),
+        ));
+        let recovered = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, true, h.now_sec)
+            .await
+            .expect("InvalidCursor with STAR recovery must succeed");
+        assert_eq!(recovered.mode, SyncMode::StarRecovery);
+        assert_eq!(recovered.latest_rev, "3l2aaaaaaaaaf");
+        assert_eq!(recovered.upserts.len(), 2);
+        assert_eq!(state.lt_hash.commitment(), commit_2);
+
+        // 2. FutureRev: fails with FutureRev when allow_star_recovery = false
+        let commit_3 = h
+            .repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .put_record(
+                "blue.catbird.partridge.batch",
+                "3l2aaaaaaaaag",
+                "3l2aaaaaaaaag",
+                serde_json::json!({ "$type": "blue.catbird.partridge.batch", "seq": 3 }),
+            );
+        h.repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .next_list_ops_error = Some((
+            400,
+            "FutureRev".to_string(),
+            "since ahead of server head".to_string(),
+        ));
+        let err = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, false, h.now_sec)
+            .await
+            .expect_err("FutureRev without STAR recovery must return original error");
+        assert!(matches!(err, SpacesError::FutureRev(_)));
+        assert_eq!(state.latest_rev.as_deref(), Some("3l2aaaaaaaaaf"));
+        assert_eq!(state.lt_hash.commitment(), commit_2);
+
+        // FutureRev with allow_star_recovery = true recovers via STAR
+        h.repos
+            .borrow_mut()
+            .get_mut(h.alice_did)
+            .unwrap()
+            .next_list_ops_error = Some((
+            400,
+            "FutureRev".to_string(),
+            "since ahead of server head".to_string(),
+        ));
+        let recovered = h
+            .sync_engine
+            .sync_writer_repo(h.space_uri, h.alice_did, &mut state, true, h.now_sec)
+            .await
+            .expect("FutureRev with STAR recovery must succeed");
+        assert_eq!(recovered.mode, SyncMode::StarRecovery);
+        assert_eq!(recovered.latest_rev, "3l2aaaaaaaaag");
+        assert_eq!(recovered.upserts.len(), 3);
+        assert_eq!(state.lt_hash.commitment(), commit_3);
+    });
+}
+
+#[test]
+fn send_authenticated_get_only_evicts_and_retries_on_credential_revoked() {
+    pollster_block_on(async {
+        let h = build_sync_harness();
+
+        // Warm credential cache: exactly 1 authorizeSpaceSync call
+        h.sync_engine
+            .list_writers(h.space_uri, None, Some(10), h.now_sec)
+            .await
+            .expect("initial list_writers warms cache");
+        assert_eq!(*h.network.authorize_calls.borrow(), 1);
+
+        // Non-revocation HTTP 401 errors must NOT map to CredentialRevoked and must NOT re-auth
+        for (code, message) in [
+            ("TokenExpired", "jwt expired"),
+            ("InvalidToken", "bad token"),
+            ("InvalidDelegationToken", "bad delegation"),
+            ("InvalidSpaceSignature", "clock skew"),
+        ] {
+            *h.network.next_list_writers_error.borrow_mut() =
+                Some((401, code.to_string(), message.to_string()));
+            let err = h
+                .sync_engine
+                .list_writers(h.space_uri, None, Some(10), h.now_sec)
+                .await
+                .expect_err("injected HTTP 401 must fail");
+
+            assert!(
+                !matches!(err, SpacesError::CredentialRevoked),
+                "HTTP 401 {code} must not map to CredentialRevoked"
+            );
+            match code {
+                "TokenExpired" | "InvalidToken" => {
+                    assert_eq!(
+                        err,
+                        SpacesError::Transport {
+                            status: Some(401),
+                            code: Some(code.to_string()),
+                            message: message.to_string(),
+                        }
+                    );
+                }
+                "InvalidDelegationToken" => {
+                    assert_eq!(
+                        err,
+                        SpacesError::InvalidDelegationToken(message.to_string())
+                    );
+                }
+                "InvalidSpaceSignature" => {
+                    assert_eq!(err, SpacesError::BadSpaceSignature(message.to_string()));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                *h.network.authorize_calls.borrow(),
+                1,
+                "HTTP 401 {code} must not evict cache or retry authorizeSpaceSync"
+            );
+        }
+
+        // Explicit HTTP 401 CredentialRevoked MUST evict cache and retry authorizeSpaceSync once
+        *h.network.next_list_writers_error.borrow_mut() = Some((
+            401,
+            "CredentialRevoked".to_string(),
+            "credential was revoked".to_string(),
+        ));
+        h.sync_engine
+            .list_writers(h.space_uri, None, Some(10), h.now_sec)
+            .await
+            .expect("CredentialRevoked must evict cache, re-auth once, and succeed on retry");
+        assert_eq!(*h.network.authorize_calls.borrow(), 2);
     });
 }
 

@@ -24,6 +24,7 @@ jobs:
   build-site:
     name: Build rustdoc site
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
@@ -42,8 +43,8 @@ jobs:
         working-directory: catbird-atproto
         run: |
           set -euo pipefail
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup install
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: catbird-atproto
@@ -70,6 +71,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: build-site
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
