@@ -1368,6 +1368,147 @@ fn send_authenticated_get_only_evicts_and_retries_on_credential_revoked() {
     });
 }
 
+#[test]
+fn authorize_space_sync_rejects_unsafe_notify_endpoints_before_registering() {
+    pollster_block_on(async {
+        let now_sec = 1_750_000_000u64;
+        let auth_did = "did:web:spaces.catbird.blue";
+        let alice_did = "did:plc:alicesubscribevalid24ch";
+        let space_uri =
+            "at:space/did:web:spaces.catbird.blue/blue.catbird.partridge.conversation/3l2notifyssrf";
+
+        let auth_sk = SpaceSigningKey::random_p256();
+        let alice_sk = SpaceSigningKey::random_p256();
+
+        let did_resolver = Rc::new(StaticDidResolver::new());
+        did_resolver.insert(DidDocument::with_keys(
+            auth_did,
+            auth_sk.verifying_key(),
+            None,
+            "https://spaces.catbird.blue",
+        ));
+        did_resolver.insert(DidDocument::with_keys(
+            alice_did,
+            alice_sk.verifying_key(),
+            None,
+            "https://pds-alice.example",
+        ));
+
+        let backend = InMemorySpaceHostBackend::new();
+        backend.create_space(
+            space_uri,
+            auth_did,
+            SpaceRecordPolicy::Members(vec![alice_did.to_string()]),
+        );
+
+        let host = SpaceHost::new(auth_did.to_string(), auth_sk, did_resolver, backend);
+        let eph = P256SecretKey::generate();
+        let cnf_kid = encode_p256_did_key(&eph.public_key());
+
+        let unsafe_endpoints = [
+            "http://syncer.catbird.blue",
+            "http://127.0.0.1:4100",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://[fc00::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:169.254.169.254]",
+            "https://localhost",
+            "https://db.internal",
+            "https://router.local",
+            "https://metadata",
+            "https://user:pass@syncer.catbird.blue",
+            "https://syncer.catbird.blue?token=leak",
+            "https://syncer.catbird.blue#frag",
+            "https://syncer.catbird.blue:8443",
+        ];
+
+        for (idx, bad) in unsafe_endpoints.iter().enumerate() {
+            let delegation = mint_space_token(
+                SpaceTokenKind::Delegation,
+                &alice_sk,
+                &SpaceTokenClaims {
+                    iss: alice_did.to_string(),
+                    sub: space_uri.to_string(),
+                    aud: Some(format!("{auth_did}#atproto_pds")),
+                    iat: now_sec,
+                    exp: now_sec + 60,
+                    jti: format!("unsafe-notify-jti-{idx}"),
+                    cnf_kid: None,
+                },
+            )
+            .unwrap();
+
+            let req = AuthorizeSpaceSync {
+                space: SpaceRef::parse(space_uri).unwrap(),
+                credential_key: cnf_kid.as_str().into(),
+                delegation_token: Some(delegation.as_str().into()),
+                client_attestation: None,
+                notify: Some(Notify {
+                    endpoint: Uri::parse(*bad).unwrap(),
+                    token: "sub-token".into(),
+                    extra_data: None,
+                }),
+            };
+
+            let err = host
+                .handle_authorize_space_sync(req, now_sec)
+                .await
+                .expect_err(&format!("{bad} must be rejected"));
+            assert!(
+                matches!(err, SpacesError::RegistrationNotConfirmed(_)),
+                "{bad} must fail with RegistrationNotConfirmed, got {err:?}"
+            );
+        }
+
+        // Verify none of the rejected endpoints were registered.
+        let (_, notices) = host.build_notify_space_deleted(space_uri).unwrap();
+        assert!(
+            notices.is_empty(),
+            "rejected notify endpoints must not be persisted as subscribers"
+        );
+
+        // Valid public HTTPS endpoint with explicit :443 and trailing slash succeeds and normalizes.
+        let good_delegation = mint_space_token(
+            SpaceTokenKind::Delegation,
+            &alice_sk,
+            &SpaceTokenClaims {
+                iss: alice_did.to_string(),
+                sub: space_uri.to_string(),
+                aud: Some(format!("{auth_did}#atproto_pds")),
+                iat: now_sec,
+                exp: now_sec + 60,
+                jti: "valid-notify-jti".to_string(),
+                cnf_kid: None,
+            },
+        )
+        .unwrap();
+        host.handle_authorize_space_sync(
+            AuthorizeSpaceSync {
+                space: SpaceRef::parse(space_uri).unwrap(),
+                credential_key: cnf_kid.as_str().into(),
+                delegation_token: Some(good_delegation.as_str().into()),
+                client_attestation: None,
+                notify: Some(Notify {
+                    endpoint: Uri::parse("https://syncer.catbird.blue:443/").unwrap(),
+                    token: "good-sub-token".into(),
+                    extra_data: None,
+                }),
+            },
+            now_sec,
+        )
+        .await
+        .expect("valid public HTTPS notify endpoint must succeed");
+
+        let (_, notices) = host.build_notify_space_deleted(space_uri).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, "https://syncer.catbird.blue");
+    });
+}
+
 fn pollster_block_on<F: std::future::Future>(mut fut: F) -> F::Output {
     use std::pin::Pin;
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
