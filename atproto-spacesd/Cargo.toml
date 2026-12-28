@@ -2,6 +2,7 @@
 name = "atproto-spacesd"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Standalone content-blind Proposal 0016 ATProto Space sidecar (#atproto_spaces)"
 
 [dependencies]

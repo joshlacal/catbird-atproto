@@ -2,6 +2,7 @@
 name = "atproto-spaces"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "WASM-compatible ATProto Spaces (Proposal 0016 / atproto#5187) cryptography, tokens, STAR-lite, sync engine, and SpaceHost"
 
 [features]
