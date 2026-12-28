@@ -1,8 +1,7 @@
 name: Publish rustdoc
 
-# Builds the rustdoc API site for atproto-spaces and atproto-spacesd
-# (Scripts/build-docs-site.sh, redirecting to atproto_spaces/index.html) and
-# serves it with GitHub Pages at https://joshlacal.github.io/catbird-atproto/.
+# Builds the rustdoc API site (Scripts/build-docs-site.sh) and serves it with
+# GitHub Pages at https://joshlacal.github.io/catbird-atproto/.
 #
 # Pull requests build the site but never deploy it. Needs Settings > Pages >
 # Build and deployment > Source set to "GitHub Actions".

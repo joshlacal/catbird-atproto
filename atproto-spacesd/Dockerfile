@@ -8,6 +8,7 @@ WORKDIR /build/catbird-atproto
 COPY --from=petrel --exclude=target / /build/Petrel/rust
 
 COPY Cargo.toml Cargo.lock ./
+COPY src src
 COPY atproto-spaces atproto-spaces
 COPY atproto-spacesd atproto-spacesd
 

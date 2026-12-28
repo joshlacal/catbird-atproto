@@ -5,11 +5,11 @@
 **Do not open a public GitHub issue or pull request for security vulnerabilities.**
 
 1. **GitHub Private Vulnerability Reporting (Preferred):** Report privately at `https://github.com/joshlacal/catbird-atproto/security/advisories/new`.
-2. **Email Fallback:** Email **`security@catbird.blue`** with the repository name, affected crate (`atproto-spaces` or `atproto-spacesd`), commit SHA, affected invariant (`I1`–`I16` or `CB-44`–`CB-48`), and minimal reproduction steps.
+2. **Email Fallback:** Email **`security@catbird.blue`** with the repository name, affected crate (`catbird-atproto`, `atproto-spaces`, or `atproto-spacesd`), commit SHA, affected invariant (`I1`–`I16` or `CB-44`–`CB-48`), and minimal reproduction steps.
 
 ## Safety Baseline
 
-Both workspace crates (`atproto-spaces` and `atproto-spacesd`) enforce `#![forbid(unsafe_code)]`.
+All three workspace crates (`catbird-atproto`, `atproto-spaces`, and `atproto-spacesd`) enforce `#![forbid(unsafe_code)]`.
 
 ## Coordinated Disclosure Policy
 

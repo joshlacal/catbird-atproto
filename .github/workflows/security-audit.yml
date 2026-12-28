@@ -42,6 +42,9 @@ jobs:
           git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
           git -C ../Petrel checkout -q FETCH_HEAD
 
+      - name: Fetch jacquard from its GitHub mirror
+        run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
+
       - name: Install Rust toolchain
         run: |
           set -euo pipefail

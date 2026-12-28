@@ -5,8 +5,10 @@ on:
     branches: [main, release/mls-v2-main-validation]
   pull_request:
     paths:
+      - 'src/**'
       - 'atproto-spaces/**'
       - 'atproto-spacesd/**'
+      - 'tests/**'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'rustfmt.toml'
@@ -28,8 +30,8 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-      # Fetch git dependencies with the git CLI, abort a transfer stalled under
-      # 1 KB/s for 60 s, and retry.
+      # Fetch git dependencies with the git CLI so the jacquard mirror below
+      # applies, abort a transfer stalled under 1 KB/s for 60 s, and retry.
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       CARGO_NET_RETRY: '10'
       GIT_HTTP_LOW_SPEED_LIMIT: '1000'
@@ -65,6 +67,11 @@ jobs:
           ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
           path: labyrinth
           persist-credentials: false
+      - name: Fetch jacquard from its GitHub mirror
+        # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
+        # 45 min and was cancelled). Cargo.lock now takes jacquard from the
+        # joshlacal/jacquard fork; the redirect stays for any older lockfile.
+        run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
       - name: Install Rust toolchain
         working-directory: catbird-atproto
         run: |
@@ -93,6 +100,11 @@ jobs:
       - name: Run Clippy across all workspace targets
         working-directory: catbird-atproto
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run all root unit and integration contract tests
+        working-directory: catbird-atproto
+        run: |
+          cargo test --locked --features streaming,namespace-atproto-space,namespace-site-standard
+          cargo check --locked --no-default-features
       - name: Verify the Petrel-backed Spaces compatibility library
         working-directory: catbird-atproto
         run: |
@@ -104,7 +116,12 @@ jobs:
           fi
       - name: Test the standalone Spaces service
         working-directory: catbird-atproto
-        run: cargo test --locked -p atproto-spacesd
+        run: |
+          cargo test --locked -p atproto-spacesd
+          tree=$(cargo tree --locked -p atproto-spacesd -e normal,build)
+          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
+            exit 1
+          fi
       - name: Compile the matching native client against this SDK
         working-directory: catbird-mls
         run: cargo check --lib
