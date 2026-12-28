@@ -34,13 +34,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out sibling Petrel repository
-        run: ./.github/scripts/checkout-siblings.sh Petrel
+      - name: Prepare empty isolated workspace and check out pinned Petrel sibling
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-audit.XXXXXX")"
+          cp -a . "${ws}/catbird-atproto"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
+          echo "CI_REPO=${ws}/catbird-atproto" >> "${GITHUB_ENV}"
 
       - name: Fetch jacquard from its GitHub mirror
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
 
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -51,6 +57,7 @@ jobs:
           tool: cargo-deny
 
       - name: Run cargo-deny policy check
+        working-directory: ${{ env.CI_REPO }}
         run: cargo-deny check
 
       - name: Install verified osv-scanner
@@ -64,4 +71,5 @@ jobs:
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
       - name: Run OSV-Scanner on Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
         run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml

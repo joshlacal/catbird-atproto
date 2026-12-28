@@ -46,16 +46,26 @@ jobs:
       - name: Check sibling pin consistency
         working-directory: catbird-atproto
         run: python3 .github/scripts/check-sibling-pins.py
-      - name: Check out pinned sibling repositories
+      - name: Test sibling checkout helpers
         working-directory: catbird-atproto
-        run: ./.github/scripts/checkout-siblings.sh Petrel catbird-mls PetrelCatbird labyrinth
+        run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Prepare empty isolated workspace and check out pinned siblings
+        working-directory: catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-contracts.XXXXXX")"
+          cp -a . "${ws}/catbird-atproto"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-mls PetrelCatbird labyrinth
+          echo "CI_REPO=${ws}/catbird-atproto" >> "${GITHUB_ENV}"
+          echo "CI_MLS_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-atproto/target" >> "${GITHUB_ENV}"
       - name: Fetch jacquard from its GitHub mirror
         # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
         # 45 min and was cancelled). Cargo.lock now takes jacquard from the
         # joshlacal/jacquard fork; the redirect stays for any older lockfile.
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
       - name: Install Rust toolchain
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -66,29 +76,27 @@ jobs:
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: cargo machete
       - name: Cache Cargo artifacts # zizmor: ignore[cache-poisoning] (test-only workflow; publishes no artifacts)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            catbird-atproto
-            catbird-mls
+          workspaces: catbird-atproto
           shared-key: mls-contracts
           cache-on-failure: true
       - name: Check Rust formatting
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: cargo fmt --all --check
       - name: Run Clippy across all workspace targets
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run all root unit and integration contract tests
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test --locked --features streaming,namespace-atproto-space,namespace-site-standard
           cargo check --locked --no-default-features
       - name: Verify the Petrel-backed Spaces compatibility library
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test --locked -p atproto-spaces
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check --locked --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
@@ -97,8 +105,8 @@ jobs:
             exit 1
           fi
       - name: Test the standalone Spaces service
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: cargo test --locked -p atproto-spacesd
       - name: Compile the matching native client against this SDK
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_MLS_REPO }}
         run: cargo check --lib

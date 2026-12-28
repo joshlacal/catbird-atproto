@@ -39,20 +39,26 @@ jobs:
           path: catbird-atproto
           persist-credentials: false
 
-      - name: Clone sibling main heads and publish drift summary
+      - name: Prepare empty isolated workspace and clone sibling main heads
         id: heads
         working-directory: catbird-atproto
         run: |
           set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-repin.XXXXXX")"
+          cp -a . "${ws}/catbird-atproto"
           mkdir -p "${RUNNER_TEMP}/sibling-repin-candidate"
           ./.github/scripts/clone-sibling-heads.sh \
+            --dest "${ws}" \
             --write-heads "${RUNNER_TEMP}/sibling-repin-candidate/sibling-pins.json"
+          echo "CI_REPO=${ws}/catbird-atproto" >> "${GITHUB_ENV}"
+          echo "CI_MLS_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-atproto/target" >> "${GITHUB_ENV}"
 
       - name: Fetch jacquard from its GitHub mirror
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
 
       - name: Install Rust toolchain
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -63,13 +69,11 @@ jobs:
       - name: Cache Cargo artifacts # zizmor: ignore[cache-poisoning] (scheduled/manual read-only check on main; uploads only candidate pin manifest/patch artifact)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            catbird-atproto
-            catbird-mls
+          workspaces: catbird-atproto
           shared-key: sibling-repin
 
       - name: Decide whether Cargo.lock is enforced
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           if cargo metadata --locked --format-version 1 > /dev/null; then
             echo "CARGO_LOCKED=--locked" >> "$GITHUB_ENV"
@@ -79,13 +83,13 @@ jobs:
           fi
 
       - name: Run root unit and integration contract tests
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test $CARGO_LOCKED --features streaming,namespace-atproto-space,namespace-site-standard
           cargo check $CARGO_LOCKED --no-default-features
 
       - name: Verify the Petrel-backed Spaces compatibility library
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test $CARGO_LOCKED -p atproto-spaces
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check $CARGO_LOCKED --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
@@ -95,16 +99,16 @@ jobs:
           fi
 
       - name: Test the standalone Spaces service
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: cargo test $CARGO_LOCKED -p atproto-spacesd
 
       - name: Compile the matching native client against this SDK
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_MLS_REPO }}
         run: cargo check --lib
 
       - name: Generate candidate repin manifest and patch
         if: steps.heads.outputs.drift == 'true'
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           candidate_dir="${RUNNER_TEMP}/sibling-repin-candidate"
