@@ -6,25 +6,24 @@ license = "MIT OR Apache-2.0"
 description = "Standalone content-blind Proposal 0016 ATProto Space sidecar (#atproto_spaces)"
 
 [dependencies]
-async-trait = "0.1"
 atproto-spaces = { path = "../atproto-spaces" }
 axum = "0.8"
-base64 = "0.22"
-cid = "0.11"
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
-hex = "0.4"
-http = "1"
-multibase = "0.9"
-p256 = { version = "0.14", features = ["ecdsa"] }
-petrel-core = { path = "../../Petrel/rust/petrel-core" }
-petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
-reqwest = { version = "0.12", features = ["json"] }
+base64 = { workspace = true }
+cid = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+multibase = { workspace = true }
+p256 = { workspace = true }
+petrel-core = { workspace = true }
+petrel-crypto = { workspace = true }
+reqwest = { workspace = true }
 rusqlite = { version = "0.41", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-thiserror = "2"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
 tokio = { version = "1", features = ["full"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

@@ -58,7 +58,7 @@ jobs:
 
       - name: Run cargo-deny policy check
         working-directory: ${{ env.CI_REPO }}
-        run: cargo-deny check
+        run: cargo-deny --workspace check
 
       - name: Install verified osv-scanner
         run: |
