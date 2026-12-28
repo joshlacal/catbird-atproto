@@ -2841,3 +2841,379 @@ async fn spacesd_upgrades_pre_migration_db_and_serves_paginated_writers_across_r
         server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn spacesd_authorize_space_sync_kid_indexed_and_legacy_fallback_with_multiple_keys() {
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .expect("start ephemeral spacesd");
+    let client = reqwest::Client::new();
+
+    let alice_sk = SpaceSigningKey::random_p256();
+    server
+        .state()
+        .register_owner_space_key(ALICE, alice_sk.verifying_key());
+    let space_uri =
+        format!("at:space/{ALICE}/blue.catbird.partridge.conversation/conv-kid-multi-1");
+
+    // Register 4 capability keys (gen 1..=4), then revoke gen 1 and gen 2.
+    let mut keys = Vec::new();
+    for gen in 1u64..=4 {
+        let (sk, pk) = derive_space_read_capability_keypair(&[0x42; 32], "conv-kid-multi", gen);
+        let pk_hex = hex::encode(pk);
+        let reg_jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            server.service_did(),
+            "com.atproto.space.registerCapability",
+        );
+        let resp = client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.registerCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&reg_jwt)
+            .json(&json!({ "space": space_uri, "capPubkeyHex": pk_hex }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        keys.push((sk, pk, pk_hex));
+    }
+
+    for (_, _, pk_hex) in &keys[0..2] {
+        let rev_jwt = mint_owner_es256_bearer(
+            &alice_sk,
+            ALICE,
+            server.service_did(),
+            "com.atproto.space.revokeCapability",
+        );
+        let resp = client
+            .post(format!(
+                "{}/xrpc/com.atproto.space.revokeCapability",
+                server.base_url()
+            ))
+            .bearer_auth(&rev_jwt)
+            .json(&json!({ "space": space_uri, "capPubkeyHex": pk_hex }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    // Write a record so spaceRev is populated.
+    let put_jwt = mint_owner_es256_bearer(
+        &alice_sk,
+        ALICE,
+        server.service_did(),
+        "com.atproto.space.putRecord",
+    );
+    let put_resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.putRecord",
+            server.base_url()
+        ))
+        .bearer_auth(&put_jwt)
+        .json(&json!({
+            "space": space_uri,
+            "repo": ALICE,
+            "collection": "blue.catbird.partridge.batch",
+            "rkey": "rec-1",
+            "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+    let expected_rev = put_resp.json::<Value>().await.unwrap()["rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let eph = P256SecretKey::generate();
+    let cred_key = encode_p256_did_key(&eph.public_key());
+    let now = now_secs();
+
+    // 1. kid-indexed active key (gen 4) succeeds and returns credential + spaceRev.
+    let cap_with_kid = mint_space_read_cap_jwt(
+        &keys[3].0,
+        &SpaceReadCapClaims {
+            iss: BOB.into(),
+            aud: server.service_did().into(),
+            sub: space_uri.clone(),
+            jti: "kid-jti-1".into(),
+            iat: now,
+            exp: now + 60,
+        },
+    )
+    .unwrap();
+    let resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+            server.base_url()
+        ))
+        .json(&json!({
+            "space": space_uri,
+            "credentialKey": cred_key,
+            "capabilityProof": cap_with_kid,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["spaceRev"], expected_rev);
+    let cred_jwt = body["credential"].as_str().unwrap().to_string();
+
+    // Credential binding was persisted and allows authenticated reads.
+    let pop = sign_credential_request_minimal(&eph, &cred_jwt, server.service_did())
+        .unwrap()
+        .to_header_map()
+        .unwrap();
+    let get_resp = client
+        .get(format!(
+            "{}/xrpc/com.atproto.space.getRecord",
+            server.base_url()
+        ))
+        .query(&[
+            ("space", space_uri.as_str()),
+            ("repo", ALICE),
+            ("collection", "blue.catbird.partridge.batch"),
+            ("rkey", "rec-1"),
+        ])
+        .headers(to_reqwest_headers(&pop))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+
+    // 2. Replaying the same capability JTI is rejected with 401 InvalidDelegationToken.
+    let replay_resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+            server.base_url()
+        ))
+        .json(&json!({
+            "space": space_uri,
+            "credentialKey": cred_key,
+            "capabilityProof": cap_with_kid,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), 401);
+    assert_eq!(
+        replay_resp.json::<Value>().await.unwrap()["error"],
+        "InvalidDelegationToken"
+    );
+
+    // 3. Revoked key (gen 1, with kid) is rejected with 403 AccountNotAuthorized.
+    let revoked_cap = mint_space_read_cap_jwt(
+        &keys[0].0,
+        &SpaceReadCapClaims {
+            iss: BOB.into(),
+            aud: server.service_did().into(),
+            sub: space_uri.clone(),
+            jti: "kid-jti-revoked".into(),
+            iat: now,
+            exp: now + 60,
+        },
+    )
+    .unwrap();
+    let rev_resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+            server.base_url()
+        ))
+        .json(&json!({
+            "space": space_uri,
+            "credentialKey": cred_key,
+            "capabilityProof": revoked_cap,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), 403);
+    assert_eq!(
+        rev_resp.json::<Value>().await.unwrap()["error"],
+        "AccountNotAuthorized"
+    );
+
+    // 4. Legacy token WITHOUT `kid` header signed by active key (gen 3) still succeeds via fallback.
+    let legacy_hdr = BASE64URL.encode(
+        serde_json::to_vec(&json!({
+            "alg": "EdDSA",
+            "typ": "catbird-space-read-cap+jwt",
+        }))
+        .unwrap(),
+    );
+    let legacy_claims = BASE64URL.encode(
+        serde_json::to_vec(&SpaceReadCapClaims {
+            iss: BOB.into(),
+            aud: server.service_did().into(),
+            sub: space_uri.clone(),
+            jti: "legacy-jti-1".into(),
+            iat: now,
+            exp: now + 60,
+        })
+        .unwrap(),
+    );
+    let signing_input = format!("{legacy_hdr}.{legacy_claims}");
+    let sig = SigningKey::from_bytes(&keys[2].0)
+        .sign(signing_input.as_bytes())
+        .to_bytes();
+    let legacy_cap = format!("{signing_input}.{}", BASE64URL.encode(sig));
+
+    let legacy_resp = client
+        .post(format!(
+            "{}/xrpc/com.atproto.space.authorizeSpaceSync",
+            server.base_url()
+        ))
+        .json(&json!({
+            "space": space_uri,
+            "credentialKey": cred_key,
+            "capabilityProof": legacy_cap,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), 200);
+    let legacy_body: Value = legacy_resp.json().await.unwrap();
+    assert_eq!(legacy_body["spaceRev"], expected_rev);
+    assert!(legacy_body["credential"].as_str().is_some());
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spacesd_coalesces_concurrent_remote_did_misses_and_serves_parallel_cache_hits() {
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let owner_sk = SigningKey::from_bytes(&[0x66; 32]);
+    let mut mb_raw = Vec::with_capacity(34);
+    mb_raw.extend_from_slice(&[0xed, 0x01]);
+    mb_raw.extend_from_slice(owner_sk.verifying_key().as_bytes());
+    let owner_mb = multibase::encode(multibase::Base::Base58Btc, mb_raw);
+
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let did_port = did_listener.local_addr().unwrap().port();
+    let owner_did = format!("did:web:localhost%3A{did_port}");
+
+    let doc_json = json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": owner_did,
+        "verificationMethod": [
+            {
+                "id": format!("{owner_did}#atproto"),
+                "type": "Multikey",
+                "controller": owner_did,
+                "publicKeyMultibase": owner_mb,
+            }
+        ],
+    });
+    let fetch_count_srv = Arc::clone(&fetch_count);
+    let did_app = axum::Router::new().route(
+        "/.well-known/did.json",
+        get(move || {
+            let count = Arc::clone(&fetch_count_srv);
+            let doc = doc_json.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                axum::Json(doc)
+            }
+        }),
+    );
+    let did_handle = tokio::spawn(async move {
+        let _ = axum::serve(did_listener, did_app).await;
+    });
+
+    let server = SpacesdServer::start_ephemeral("", ":memory:")
+        .await
+        .expect("start ephemeral spacesd");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let space_uri = format!("at:space/{owner_did}/blue.catbird.partridge.mailbox/main");
+
+    // Burst 1: 12 concurrent requests on cold cache -> singleflight must issue exactly 1 HTTP fetch.
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let client = client.clone();
+        let url = format!("{}/xrpc/com.atproto.space.putRecord", server.base_url());
+        let bearer = mint_owner_ed25519_bearer(
+            &owner_sk,
+            &owner_did,
+            server.service_did(),
+            "com.atproto.space.putRecord",
+        );
+        let space_uri = space_uri.clone();
+        let owner_did = owner_did.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = client
+                .post(url)
+                .bearer_auth(bearer)
+                .json(&json!({
+                    "space": space_uri,
+                    "repo": owner_did,
+                    "collection": "blue.catbird.partridge.item",
+                    "rkey": format!("cold-{i}"),
+                    "record": { "$type": "blue.catbird.partridge.item", "seq": i },
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(
+        fetch_count.load(Ordering::SeqCst),
+        1,
+        "concurrent cache misses for one DID must coalesce into a single outbound HTTP fetch"
+    );
+
+    // Burst 2: 12 concurrent requests on warm cache -> 0 additional HTTP fetches.
+    let mut warm_handles = Vec::new();
+    for i in 0..12 {
+        let client = client.clone();
+        let url = format!("{}/xrpc/com.atproto.space.putRecord", server.base_url());
+        let bearer = mint_owner_ed25519_bearer(
+            &owner_sk,
+            &owner_did,
+            server.service_did(),
+            "com.atproto.space.putRecord",
+        );
+        let space_uri = space_uri.clone();
+        let owner_did = owner_did.clone();
+        warm_handles.push(tokio::spawn(async move {
+            let resp = client
+                .post(url)
+                .bearer_auth(bearer)
+                .json(&json!({
+                    "space": space_uri,
+                    "repo": owner_did,
+                    "collection": "blue.catbird.partridge.item",
+                    "rkey": format!("warm-{i}"),
+                    "record": { "$type": "blue.catbird.partridge.item", "seq": i },
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }));
+    }
+    for h in warm_handles {
+        h.await.unwrap();
+    }
+    assert_eq!(
+        fetch_count.load(Ordering::SeqCst),
+        1,
+        "warm cache hits must not issue additional outbound HTTP fetches"
+    );
+
+    did_handle.abort();
+    server.shutdown().await;
+}

@@ -25,8 +25,9 @@ pub mod tokens;
 pub mod vectors;
 
 pub use capability::{
-    derive_space_read_capability_keypair, mint_space_read_cap_jwt, verify_space_read_cap_jwt,
-    SpaceReadCapClaims, SPACE_READ_CAP_MAX_LIFETIME_SECS, SPACE_READ_CAP_SALT, SPACE_READ_CAP_TYP,
+    derive_space_read_capability_keypair, mint_space_read_cap_jwt, parse_space_read_cap_jwt,
+    verify_space_read_cap_jwt, ParsedSpaceReadCapJwt, SpaceReadCapClaims,
+    SPACE_READ_CAP_MAX_LIFETIME_SECS, SPACE_READ_CAP_SALT, SPACE_READ_CAP_TYP,
 };
 
 use cid::Cid;

@@ -15,7 +15,8 @@ use multibase::Base;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use web_time::{Duration, Instant};
 
 pub const DEFAULT_PLC_DIRECTORY_URL: &str = "https://plc.directory";
@@ -186,12 +187,13 @@ impl SpaceDidResolver for StaticDidResolver {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedDidDocument {
     inserted_at: Instant,
+    last_accessed_ms: AtomicU64,
     expires_at: Instant,
-    doc: DidDocument,
-    ed25519_auth_keys: Vec<(String, EdVerifyingKey)>,
+    doc: Arc<DidDocument>,
+    ed25519_auth_keys: Arc<[(String, EdVerifyingKey)]>,
 }
 
 /// HTTP-backed `did:plc` + `did:web` resolver over any `SpaceTransport` (WASM `fetch` or `reqwest`).
@@ -202,6 +204,7 @@ pub struct HttpDidResolver<T: SpaceTransport> {
     ttl: Duration,
     refresh_cooldown: Duration,
     max_cache_entries: usize,
+    epoch: Instant,
     cache: RwLock<BTreeMap<String, CachedDidDocument>>,
 }
 
@@ -214,6 +217,7 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
             ttl: Duration::from_secs(DEFAULT_DID_CACHE_TTL_SECS),
             refresh_cooldown: Duration::ZERO,
             max_cache_entries: DEFAULT_DID_CACHE_MAX_ENTRIES,
+            epoch: Instant::now(),
             cache: RwLock::new(BTreeMap::new()),
         }
     }
@@ -259,23 +263,33 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         )
     }
 
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn insert_cache_entry_with_ed25519(
         &self,
         did: &str,
-        doc: DidDocument,
-        ed25519_auth_keys: Vec<(String, EdVerifyingKey)>,
+        doc: Arc<DidDocument>,
+        ed25519_auth_keys: Arc<[(String, EdVerifyingKey)]>,
         now: Instant,
     ) {
         if self.max_cache_entries == 0 {
             return;
         }
+        let now_ms = self.elapsed_ms(now);
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, entry| now < entry.expires_at);
         if !guard.contains_key(did) {
             while guard.len() >= self.max_cache_entries {
                 let Some(oldest_key) = guard
                     .iter()
-                    .min_by_key(|(_, entry)| (entry.inserted_at, entry.expires_at))
+                    .min_by_key(|(_, entry)| {
+                        (
+                            entry.last_accessed_ms.load(Ordering::Relaxed),
+                            entry.expires_at,
+                        )
+                    })
                     .map(|(k, _)| k.clone())
                 else {
                     break;
@@ -287,6 +301,7 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
             did.to_string(),
             CachedDidDocument {
                 inserted_at: now,
+                last_accessed_ms: AtomicU64::new(now_ms),
                 expires_at: now + self.ttl,
                 doc,
                 ed25519_auth_keys,
@@ -296,7 +311,65 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
 
     #[cfg(test)]
     fn insert_cache_entry(&self, did: &str, doc: DidDocument, now: Instant) {
-        self.insert_cache_entry_with_ed25519(did, doc, Vec::new(), now);
+        self.insert_cache_entry_with_ed25519(did, Arc::new(doc), Arc::from(Vec::new()), now);
+    }
+
+    /// Look up a cached DID document and Ed25519 auth keys using only a shared read lock.
+    ///
+    /// Updates the entry's atomic LRU timestamp on valid hits and respects `force_refresh`
+    /// and `refresh_cooldown`.
+    #[allow(clippy::type_complexity)]
+    pub fn get_cached_did_with_ed25519(
+        &self,
+        did: &str,
+        force_refresh: bool,
+    ) -> Option<(Arc<DidDocument>, Arc<[(String, EdVerifyingKey)]>)> {
+        let now = Instant::now();
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(did)?;
+        if now >= entry.expires_at {
+            return None;
+        }
+        let within_cooldown = force_refresh
+            && !self.refresh_cooldown.is_zero()
+            && now.saturating_duration_since(entry.inserted_at) < self.refresh_cooldown;
+        if !force_refresh || within_cooldown {
+            entry
+                .last_accessed_ms
+                .store(self.elapsed_ms(now), Ordering::Relaxed);
+            return Some((Arc::clone(&entry.doc), Arc::clone(&entry.ed25519_auth_keys)));
+        }
+        None
+    }
+
+    /// Parse freshly fetched DID document JSON bytes (including Ed25519 auth keys) and
+    /// insert them into the cache, returning shared `Arc` handles.
+    #[allow(clippy::type_complexity)]
+    pub fn cache_did_bytes_with_ed25519(
+        &self,
+        did: &str,
+        bytes: &[u8],
+    ) -> Result<(Arc<DidDocument>, Arc<[(String, EdVerifyingKey)]>)> {
+        let ed25519_auth_keys: Arc<[(String, EdVerifyingKey)]> =
+            Arc::from(parse_ed25519_auth_keys(did, bytes));
+        let doc = match DidDocument::parse_json(did, bytes) {
+            Ok(doc) => doc,
+            Err(_) if !ed25519_auth_keys.is_empty() => DidDocument {
+                id: did.to_string(),
+                atproto_key: None,
+                atproto_kem_did_key: None,
+                services: BTreeMap::new(),
+            },
+            Err(err) => return Err(err),
+        };
+        let doc = Arc::new(doc);
+        self.insert_cache_entry_with_ed25519(
+            did,
+            Arc::clone(&doc),
+            Arc::clone(&ed25519_auth_keys),
+            Instant::now(),
+        );
+        Ok((doc, ed25519_auth_keys))
     }
 
     /// Resolve a DID document along with any Ed25519 verification keys authorized for
@@ -314,40 +387,13 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<Vec<u8>>>,
     {
-        let now = Instant::now();
-        {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(did) {
-                if now < entry.expires_at {
-                    let within_cooldown = force_refresh
-                        && !self.refresh_cooldown.is_zero()
-                        && now.saturating_duration_since(entry.inserted_at) < self.refresh_cooldown;
-                    if !force_refresh || within_cooldown {
-                        return Ok((entry.doc.clone(), entry.ed25519_auth_keys.clone(), true));
-                    }
-                }
-            }
+        if let Some((doc, ed25519_keys)) = self.get_cached_did_with_ed25519(did, force_refresh) {
+            return Ok(((*doc).clone(), ed25519_keys.to_vec(), true));
         }
         let url = self.resolution_url(did)?;
         let bytes = fetch(url).await?;
-        let ed25519_auth_keys = parse_ed25519_auth_keys(did, &bytes);
-        let doc = match DidDocument::parse_json(did, &bytes) {
-            Ok(doc) => doc,
-            Err(_) if !ed25519_auth_keys.is_empty() => DidDocument {
-                id: did.to_string(),
-                atproto_key: None,
-                atproto_kem_did_key: None,
-                services: BTreeMap::new(),
-            },
-            Err(err) => return Err(err),
-        };
-        self.insert_cache_entry_with_ed25519(
-            did,
-            doc.clone(),
-            ed25519_auth_keys.clone(),
-            Instant::now(),
-        );
-        Ok((doc, ed25519_auth_keys, false))
+        let (doc, ed25519_keys) = self.cache_did_bytes_with_ed25519(did, &bytes)?;
+        Ok(((*doc).clone(), ed25519_keys.to_vec(), false))
     }
 }
 
@@ -370,10 +416,14 @@ impl<T: SpaceTransport> SpaceKeyResolver for HttpDidResolver<T> {
 impl<T: SpaceTransport> SpaceDidResolver for HttpDidResolver<T> {
     async fn resolve_did(&self, did: &str, force_refresh: bool) -> Result<DidDocument> {
         if !force_refresh {
+            let now = Instant::now();
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(did) {
-                if Instant::now() < entry.expires_at {
-                    return Ok(entry.doc.clone());
+                if now < entry.expires_at {
+                    entry
+                        .last_accessed_ms
+                        .store(self.elapsed_ms(now), Ordering::Relaxed);
+                    return Ok((*entry.doc).clone());
                 }
             }
         }
@@ -393,10 +443,16 @@ impl<T: SpaceTransport> SpaceDidResolver for HttpDidResolver<T> {
                 resp.status
             )));
         }
-        let doc = DidDocument::parse_json(did, &resp.body)?;
-        let ed25519_auth_keys = parse_ed25519_auth_keys(did, &resp.body);
-        self.insert_cache_entry_with_ed25519(did, doc.clone(), ed25519_auth_keys, Instant::now());
-        Ok(doc)
+        let doc = Arc::new(DidDocument::parse_json(did, &resp.body)?);
+        let ed25519_auth_keys: Arc<[(String, EdVerifyingKey)]> =
+            Arc::from(parse_ed25519_auth_keys(did, &resp.body));
+        self.insert_cache_entry_with_ed25519(
+            did,
+            Arc::clone(&doc),
+            ed25519_auth_keys,
+            Instant::now(),
+        );
+        Ok((*doc).clone())
     }
 }
 
@@ -826,5 +882,59 @@ mod tests {
             key["x"] = invalid.into();
             assert!(jwk_point(&key, "P-256").is_err());
         }
+    }
+
+    #[test]
+    fn http_did_resolver_cache_hits_use_shared_read_lock_and_update_lru() {
+        let resolver = HttpDidResolver::new(DummyTransport)
+            .with_max_cache_entries(2)
+            .with_cache_ttl(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let doc_for = |id: &str| DidDocument {
+            id: id.to_string(),
+            atproto_key: None,
+            atproto_kem_did_key: None,
+            services: BTreeMap::new(),
+        };
+
+        resolver.insert_cache_entry("did:web:a.example", doc_for("did:web:a.example"), t0);
+        resolver.insert_cache_entry(
+            "did:web:b.example",
+            doc_for("did:web:b.example"),
+            t0 + Duration::from_millis(10),
+        );
+
+        // Hold an active RwLock::read() guard while invoking get_cached_did_with_ed25519.
+        // If cache hits attempted RwLock::write(), this would deadlock.
+        let held_read = resolver.cache.read().unwrap();
+        let (doc_a1, keys_a1) = resolver
+            .get_cached_did_with_ed25519("did:web:a.example", false)
+            .expect("cache hit while another read guard is held");
+        let (doc_a2, keys_a2) = resolver
+            .get_cached_did_with_ed25519("did:web:a.example", false)
+            .expect("second concurrent cache hit");
+        assert!(Arc::ptr_eq(&doc_a1, &doc_a2));
+        assert!(Arc::ptr_eq(&keys_a1, &keys_a2));
+        drop(held_read);
+
+        // Advance `a.example`'s LRU timestamp past `b.example` and insert `c.example`:
+        // `b.example` (less recently accessed) must be evicted instead of `a.example`.
+        {
+            let guard = resolver.cache.read().unwrap();
+            guard
+                .get("did:web:a.example")
+                .unwrap()
+                .last_accessed_ms
+                .store(50, Ordering::Relaxed);
+        }
+        resolver.insert_cache_entry(
+            "did:web:c.example",
+            doc_for("did:web:c.example"),
+            t0 + Duration::from_millis(60),
+        );
+        let guard = resolver.cache.read().unwrap();
+        assert!(guard.contains_key("did:web:a.example"));
+        assert!(!guard.contains_key("did:web:b.example"));
+        assert!(guard.contains_key("did:web:c.example"));
     }
 }

@@ -117,6 +117,8 @@ pub(crate) struct DbPool {
     writer: Arc<Mutex<Connection>>,
     write_sem: Arc<Semaphore>,
     readers: Option<ReaderPool>,
+    #[cfg(test)]
+    write_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl DbPool {
@@ -140,6 +142,8 @@ impl DbPool {
             writer: Arc::new(Mutex::new(writer)),
             write_sem: Arc::new(Semaphore::new(1)),
             readers,
+            #[cfg(test)]
+            write_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -196,6 +200,9 @@ impl DbPool {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, SpacesdError> + Send + 'static,
     {
+        #[cfg(test)]
+        self.write_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let permit = self
             .write_sem
             .clone()
@@ -212,6 +219,17 @@ impl DbPool {
         })
         .await
         .map_err(|e| SpacesdError::Internal(format!("blocking write task failed: {e}")))?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_count(&self) -> usize {
+        self.write_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_write_count(&self) {
+        self.write_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
