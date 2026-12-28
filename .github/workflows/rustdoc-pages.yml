@@ -48,6 +48,7 @@ jobs:
         with:
           workspaces: catbird-atproto
           shared-key: rustdoc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the rustdoc site
         shell: bash
         working-directory: catbird-atproto

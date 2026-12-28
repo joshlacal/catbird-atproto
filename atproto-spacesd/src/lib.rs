@@ -7,19 +7,24 @@
 
 pub mod auth;
 pub mod db;
+pub mod did_cache;
 pub mod handlers;
 pub mod service;
 
 pub use auth::OwnerVerifyingKey;
 pub use db::SpacesdDb;
-
-use atproto_spaces::did_resolver::{
-    DidDocument, HttpDidResolver, StaticDidResolver, DEFAULT_PLC_DIRECTORY_URL,
+pub use did_cache::{
+    RemoteOwnerKeyResolverConfig, DEFAULT_DID_FETCH_ACQUIRE_TIMEOUT_MS,
+    DEFAULT_DID_FETCH_MAX_CONCURRENCY, DEFAULT_DID_FETCH_MAX_INFLIGHT,
+    DEFAULT_REMOTE_OWNER_KEY_CACHE_CAPACITY, DEFAULT_REMOTE_OWNER_KEY_CACHE_TTL_SECS,
+    DEFAULT_REMOTE_OWNER_KEY_NEGATIVE_CAPACITY, DEFAULT_REMOTE_OWNER_KEY_NEGATIVE_TTL_SECS,
+    DEFAULT_REMOTE_OWNER_KEY_PROBATIONARY_CAPACITY, DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS,
 };
+
+use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver};
 use atproto_spaces::did_url::is_non_global_ip;
 use atproto_spaces::kem::P256SecretKey;
 use atproto_spaces::signature_replay::InMemorySignatureReplayCache;
-use atproto_spaces::sync_engine::{HttpResponse, SpaceTransport};
 use atproto_spaces::tokens::{SpaceSigningKey, SpaceVerifyingKey};
 use atproto_spaces::{is_atproto_did, SpacesError};
 use auth::ResolvedOwnerKey;
@@ -42,9 +47,6 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-pub const DEFAULT_REMOTE_OWNER_KEY_CACHE_CAPACITY: usize = 1024;
-pub const DEFAULT_REMOTE_OWNER_KEY_CACHE_TTL_SECS: u64 = 300;
-pub const DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_DB_PRUNE_INTERVAL_SECS: i64 = 30;
 const DID_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DID_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -145,26 +147,6 @@ impl IntoResponse for SpacesdError {
     }
 }
 
-/// Placeholder transport for `HttpDidResolver` when `SpacesdState` drives outbound
-/// DID fetches through its SSRF-hardened `reqwest::Client` via
-/// `HttpDidResolver::resolve_did_with_ed25519_using`.
-pub(crate) struct DeferredDidTransport;
-
-#[async_trait::async_trait(?Send)]
-impl SpaceTransport for DeferredDidTransport {
-    async fn send_http(
-        &self,
-        _method: http::Method,
-        _url: &str,
-        _headers: &http::HeaderMap,
-        _body: Option<&[u8]>,
-    ) -> atproto_spaces::Result<HttpResponse> {
-        Err(SpacesError::DidResolution(
-            "use resolve_did_with_ed25519_using on SpacesdState".into(),
-        ))
-    }
-}
-
 struct SafeDidDnsResolver {
     allow_loopback: Arc<AtomicBool>,
 }
@@ -207,11 +189,14 @@ impl reqwest::dns::Resolve for SafeDidDnsResolver {
     }
 }
 
-fn build_did_http_client(allow_loopback: Arc<AtomicBool>) -> Result<reqwest::Client, SpacesdError> {
+fn build_did_http_client(
+    allow_loopback: Arc<AtomicBool>,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, SpacesdError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DID_HTTP_CONNECT_TIMEOUT)
-        .timeout(DID_HTTP_REQUEST_TIMEOUT)
+        .timeout(request_timeout)
         .no_proxy()
         .dns_resolver(Arc::new(SafeDidDnsResolver { allow_loopback }))
         .build()
@@ -226,7 +211,7 @@ pub struct SpacesdState {
     pub(crate) endpoint_url: RwLock<String>,
     pub(crate) self_key_resolver: StaticDidResolver,
     pub(crate) owner_keys: RwLock<HashMap<String, Vec<ResolvedOwnerKey>>>,
-    pub(crate) did_resolver: HttpDidResolver<DeferredDidTransport>,
+    pub(crate) remote_owner_keys: did_cache::RemoteOwnerKeyResolver,
     pub(crate) last_jti_prune_secs: AtomicI64,
     pub(crate) last_binding_prune_secs: AtomicI64,
     pub(crate) signature_replay_cache: InMemorySignatureReplayCache,
@@ -278,16 +263,11 @@ impl SpacesdState {
         ));
 
         let allow_loopback_dns = Arc::new(AtomicBool::new(false));
-        let http_client = build_did_http_client(Arc::clone(&allow_loopback_dns))?;
+        let http_client =
+            build_did_http_client(Arc::clone(&allow_loopback_dns), DID_HTTP_REQUEST_TIMEOUT)?;
 
-        let did_resolver = HttpDidResolver::new(DeferredDidTransport)
-            .with_plc_directory_url(DEFAULT_PLC_DIRECTORY_URL)
-            .with_allow_insecure_http_did_web(false)
-            .with_cache_ttl(Duration::from_secs(DEFAULT_REMOTE_OWNER_KEY_CACHE_TTL_SECS))
-            .with_refresh_cooldown(Duration::from_secs(
-                DEFAULT_REMOTE_OWNER_KEY_REFRESH_COOLDOWN_SECS,
-            ))
-            .with_max_cache_entries(DEFAULT_REMOTE_OWNER_KEY_CACHE_CAPACITY);
+        let remote_owner_keys =
+            did_cache::RemoteOwnerKeyResolver::new(RemoteOwnerKeyResolverConfig::default());
 
         Ok(Self {
             service_did,
@@ -297,7 +277,7 @@ impl SpacesdState {
             endpoint_url: RwLock::new(default_endpoint),
             self_key_resolver,
             owner_keys: RwLock::new(HashMap::new()),
-            did_resolver,
+            remote_owner_keys,
             last_jti_prune_secs: AtomicI64::new(i64::MIN),
             last_binding_prune_secs: AtomicI64::new(i64::MIN),
             signature_replay_cache: InMemorySignatureReplayCache::new(),
@@ -322,7 +302,20 @@ impl SpacesdState {
     pub fn set_allow_insecure_http_did_web(&mut self, allow: bool) {
         self.allow_insecure_http_did_web = allow;
         self.allow_loopback_dns.store(allow, Ordering::Relaxed);
-        self.did_resolver.set_allow_insecure_http_did_web(allow);
+        self.remote_owner_keys
+            .set_allow_insecure_http_did_web(allow);
+    }
+
+    pub fn set_remote_owner_key_resolver_config(&mut self, config: RemoteOwnerKeyResolverConfig) {
+        let allow = self.remote_owner_keys.allow_insecure_http_did_web();
+        let resolver = did_cache::RemoteOwnerKeyResolver::new(config);
+        resolver.set_allow_insecure_http_did_web(allow);
+        self.remote_owner_keys = resolver;
+    }
+
+    pub fn set_did_http_request_timeout(&mut self, timeout: Duration) -> Result<(), SpacesdError> {
+        self.http_client = build_did_http_client(Arc::clone(&self.allow_loopback_dns), timeout)?;
+        Ok(())
     }
 
     pub fn register_owner_space_key(&self, owner_did: impl Into<String>, key: SpaceVerifyingKey) {
@@ -564,6 +557,21 @@ impl SpacesdServer {
         service_did: impl Into<String>,
         db_path_or_mem: impl Into<SpacesdDb>,
     ) -> Result<Self, SpacesdError> {
+        Self::start_ephemeral_with_config(
+            service_did,
+            db_path_or_mem,
+            RemoteOwnerKeyResolverConfig::default(),
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_ephemeral_with_config(
+        service_did: impl Into<String>,
+        db_path_or_mem: impl Into<SpacesdDb>,
+        resolver_config: RemoteOwnerKeyResolverConfig,
+        did_http_request_timeout: Option<Duration>,
+    ) -> Result<Self, SpacesdError> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| SpacesdError::Internal(format!("bind ephemeral port: {e}")))?;
@@ -580,7 +588,11 @@ impl SpacesdServer {
         };
 
         let mut state = SpacesdState::new(effective_did, db_path_or_mem)?;
+        state.set_remote_owner_key_resolver_config(resolver_config);
         state.set_allow_insecure_http_did_web(true);
+        if let Some(timeout) = did_http_request_timeout {
+            state.set_did_http_request_timeout(timeout)?;
+        }
         state.set_endpoint_url(&base_url);
         let state = Arc::new(state);
 
