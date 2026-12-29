@@ -1453,7 +1453,13 @@ mod tests {
         let auth_sync_headers = signed_at(&restarted, ALICE, "authorizeSpaceSync", now);
         let auth_sync_body = serde_json::to_vec(&json!({
             "space": space(ALICE, "s2"),
-            "credentialKey": encode_p256_did_key(&P256SecretKey::generate().public_key()),
+            "credentialKey": encode_p256_did_key(
+                P256SecretKey::generate()
+                    .public_key()
+                    .to_sec1_point(true)
+                    .as_bytes(),
+            )
+            .unwrap(),
         }))
         .unwrap();
         assert_eq!(

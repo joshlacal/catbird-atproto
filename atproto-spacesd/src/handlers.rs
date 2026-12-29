@@ -654,7 +654,7 @@ pub(crate) async fn authorize_space_sync_inner(
         });
 
     let space_uri_db = space_uri.to_string();
-    let space_authority = space.authority.clone();
+    let space_authority = space.space_did().as_str().to_string();
     let prune_jtis = state.should_prune_used_jtis(now_i64);
     let prune_bindings = state.should_prune_credential_bindings(now_i64);
     let (cred_jwt, latest_rev): (String, Option<String>) = state
