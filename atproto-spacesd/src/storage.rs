@@ -4,9 +4,14 @@
 //! it, so everything an account stores can be charged to one owner. Triggers keep the charge in the
 //! same transaction as the row it is for, whichever statement changed that row.
 
+use crate::db::DbPool;
 use crate::SpacesdError;
 use axum::http::StatusCode;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+/// Maximum rows deleted per write transaction during whole-account deletion so the single writer
+/// semaphore yields to other tenants between chunks.
+pub(crate) const DELETE_ACCOUNT_BATCH_SIZE: usize = 500;
 
 /// What one account may store when `SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES` is unset: 1 GiB.
 pub(crate) const DEFAULT_ACCOUNT_STORAGE_LIMIT_BYTES: u64 = 1 << 30;
@@ -57,6 +62,60 @@ fn capability_charge(row: &str) -> String {
     )
 }
 
+struct ChargedTable {
+    table: &'static str,
+    owner: &'static str,
+    charge: fn(&str) -> String,
+}
+
+const CHARGED_TABLES: [ChargedTable; 3] = [
+    ChargedTable {
+        table: "space_records",
+        owner: "writer_did",
+        charge: record_charge,
+    },
+    ChargedTable {
+        table: "space_writers",
+        owner: "writer_did",
+        charge: space_charge,
+    },
+    ChargedTable {
+        table: "space_capabilities",
+        owner: "owner_did",
+        charge: capability_charge,
+    },
+];
+
+fn refund_trigger_sql(spec: &ChargedTable) -> String {
+    let table = spec.table;
+    let owner = spec.owner;
+    format!(
+        "DROP TRIGGER IF EXISTS {table}_refund;
+         CREATE TRIGGER {table}_refund AFTER DELETE ON {table}
+         WHEN NOT EXISTS (SELECT 1 FROM space_bulk_delete_owners WHERE owner_did = OLD.{owner})
+         BEGIN
+             UPDATE space_account_usage SET stored_bytes = stored_bytes - {old}
+                 WHERE owner_did = OLD.{owner};
+             UPDATE space_total_usage SET stored_bytes = stored_bytes - {old};
+         END;",
+        old = (spec.charge)("OLD"),
+    )
+}
+
+/// Create `space_bulk_delete_owners` and install refund triggers that skip per-row updates while
+/// an owner is being deleted in chunks.
+pub(crate) fn create_bulk_delete_support(conn: &Connection) -> Result<(), SpacesdError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS space_bulk_delete_owners (
+             owner_did TEXT PRIMARY KEY
+         ) WITHOUT ROWID;",
+    )?;
+    for spec in &CHARGED_TABLES {
+        conn.execute_batch(&refund_trigger_sql(spec))?;
+    }
+    Ok(())
+}
+
 /// Create the accounting tables and triggers, and charge every row that is already stored.
 pub(crate) fn create_storage_accounting(conn: &Connection) -> Result<(), SpacesdError> {
     conn.execute_batch(
@@ -73,19 +132,16 @@ pub(crate) fn create_storage_accounting(conn: &Connection) -> Result<(), Spacesd
          CREATE TABLE space_account_deletions (
              owner_did TEXT PRIMARY KEY,
              request_iat INTEGER NOT NULL
+         ) WITHOUT ROWID;
+
+         CREATE TABLE IF NOT EXISTS space_bulk_delete_owners (
+             owner_did TEXT PRIMARY KEY
          ) WITHOUT ROWID;",
     )?;
 
-    let charged_tables = [
-        (
-            "space_records",
-            "writer_did",
-            record_charge as fn(&str) -> String,
-        ),
-        ("space_writers", "writer_did", space_charge),
-        ("space_capabilities", "owner_did", capability_charge),
-    ];
-    for (table, owner, charge) in charged_tables {
+    for spec in &CHARGED_TABLES {
+        let table = spec.table;
+        let owner = spec.owner;
         conn.execute_batch(&format!(
             "INSERT INTO space_account_usage (owner_did, stored_bytes)
                  SELECT r.{owner}, SUM({row}) FROM {table} AS r WHERE true GROUP BY r.{owner}
@@ -100,14 +156,10 @@ pub(crate) fn create_storage_accounting(conn: &Connection) -> Result<(), Spacesd
                  UPDATE space_total_usage SET stored_bytes = stored_bytes + {new};
              END;
 
-             CREATE TRIGGER {table}_refund AFTER DELETE ON {table} BEGIN
-                 UPDATE space_account_usage SET stored_bytes = stored_bytes - {old}
-                     WHERE owner_did = OLD.{owner};
-                 UPDATE space_total_usage SET stored_bytes = stored_bytes - {old};
-             END;",
-            row = charge("r"),
-            new = charge("NEW"),
-            old = charge("OLD"),
+             {refund}",
+            row = (spec.charge)("r"),
+            new = (spec.charge)("NEW"),
+            refund = refund_trigger_sql(spec),
         ))?;
     }
 
@@ -186,36 +238,16 @@ pub(crate) fn within_storage_limits<T>(
     Ok(changed)
 }
 
-/// Delete everything stored for `owner_did`: its Spaces, records, read capabilities and the
-/// read credentials minted for them.
+/// Record the deletion tombstone for `owner_did` before removing its rows.
 ///
 /// `request_iat` is when the account's own server signed the deletion request. It is kept until
-/// every request signed by then has expired, so that a delayed write cannot bring data back.
-pub(crate) fn delete_account_data(
+/// every request signed by then has expired, so that a delayed write cannot bring data back —
+/// including between chunks of a multi-transaction deletion.
+pub(crate) fn record_account_deletion(
     conn: &Connection,
     owner_did: &str,
     request_iat: i64,
 ) -> Result<(), SpacesdError> {
-    // Every Space URI of this account starts with `at:space/{did}/`, and `0` is the character after
-    // `/`, so this range holds the account's Spaces and nobody else's.
-    let first = format!("at:space/{owner_did}/");
-    let end = format!("at:space/{owner_did}0");
-    for table in [
-        "space_credential_bindings",
-        "space_capabilities",
-        "space_records",
-        "space_inventory_state",
-        "space_writers",
-    ] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE space_uri >= ?1 AND space_uri < ?2"),
-            params![first, end],
-        )?;
-    }
-    conn.execute(
-        "DELETE FROM space_account_usage WHERE owner_did = ?1",
-        params![owner_did],
-    )?;
     conn.execute(
         "INSERT INTO space_account_deletions (owner_did, request_iat) VALUES (?1, ?2)
              ON CONFLICT (owner_did) DO UPDATE
@@ -223,6 +255,191 @@ pub(crate) fn delete_account_data(
         params![owner_did, request_iat],
     )?;
     Ok(())
+}
+
+fn delete_uncharged_chunk(
+    conn: &Connection,
+    table: &str,
+    first: &str,
+    end: &str,
+    limit: usize,
+) -> Result<usize, SpacesdError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = format!(
+        "DELETE FROM {table}
+          WHERE rowid IN (
+              SELECT rowid FROM {table}
+               WHERE space_uri >= ?1 AND space_uri < ?2
+               LIMIT ?3
+          )"
+    );
+    Ok(conn.execute(&sql, params![first, end, limit_i64])?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_charged_chunk(
+    conn: &Connection,
+    table: &str,
+    owner_col: &str,
+    charge_expr: &str,
+    first: &str,
+    end: &str,
+    owner_did: &str,
+    limit: usize,
+) -> Result<(usize, i64), SpacesdError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = format!(
+        "DELETE FROM {table}
+          WHERE rowid IN (
+              SELECT rowid FROM {table}
+               WHERE space_uri >= ?1 AND space_uri < ?2
+               LIMIT ?3
+          )
+          RETURNING CASE WHEN {table}.{owner_col} = ?4 THEN {charge_expr} ELSE 0 END"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![first, end, limit_i64, owner_did])?;
+    let mut count = 0usize;
+    let mut total_charge = 0i64;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        total_charge += row.get::<_, i64>(0)?;
+    }
+    Ok((count, total_charge))
+}
+
+/// Delete up to `batch_size` rows belonging to `owner_did` across all five Space tables within
+/// the caller's write transaction, applying at most one usage update each to `space_account_usage`
+/// and `space_total_usage`.
+///
+/// Returns `Ok(true)` once all five tables have zero matching rows and `space_account_usage` has
+/// been cleaned up (when `stored_bytes <= 0`).
+pub(crate) fn delete_account_data_chunk(
+    conn: &Connection,
+    owner_did: &str,
+    batch_size: usize,
+) -> Result<bool, SpacesdError> {
+    // Every Space URI of this account starts with `at:space/{did}/`, and `0` is the character after
+    // `/`, so this range holds the account's Spaces and nobody else's.
+    let first = format!("at:space/{owner_did}/");
+    let end = format!("at:space/{owner_did}0");
+    let mut remaining = batch_size.max(1);
+    let mut chunk_charge: i64 = 0;
+    let mut bulk_guard_active = false;
+
+    if remaining > 0 {
+        let deleted =
+            delete_uncharged_chunk(conn, "space_credential_bindings", &first, &end, remaining)?;
+        remaining = remaining.saturating_sub(deleted);
+    }
+
+    if remaining > 0 {
+        conn.execute(
+            "INSERT OR IGNORE INTO space_bulk_delete_owners (owner_did) VALUES (?1)",
+            params![owner_did],
+        )?;
+        bulk_guard_active = true;
+        let (deleted, charge) = delete_charged_chunk(
+            conn,
+            "space_capabilities",
+            "owner_did",
+            &capability_charge("space_capabilities"),
+            &first,
+            &end,
+            owner_did,
+            remaining,
+        )?;
+        chunk_charge += charge;
+        remaining = remaining.saturating_sub(deleted);
+    }
+
+    if remaining > 0 {
+        let (deleted, charge) = delete_charged_chunk(
+            conn,
+            "space_records",
+            "writer_did",
+            &record_charge("space_records"),
+            &first,
+            &end,
+            owner_did,
+            remaining,
+        )?;
+        chunk_charge += charge;
+        remaining = remaining.saturating_sub(deleted);
+    }
+
+    if remaining > 0 {
+        let deleted =
+            delete_uncharged_chunk(conn, "space_inventory_state", &first, &end, remaining)?;
+        remaining = remaining.saturating_sub(deleted);
+    }
+
+    if remaining > 0 {
+        let (deleted, charge) = delete_charged_chunk(
+            conn,
+            "space_writers",
+            "writer_did",
+            &space_charge("space_writers"),
+            &first,
+            &end,
+            owner_did,
+            remaining,
+        )?;
+        chunk_charge += charge;
+        remaining = remaining.saturating_sub(deleted);
+    }
+
+    if chunk_charge != 0 {
+        conn.execute(
+            "UPDATE space_account_usage SET stored_bytes = stored_bytes - ?1 WHERE owner_did = ?2",
+            params![chunk_charge, owner_did],
+        )?;
+        conn.execute(
+            "UPDATE space_total_usage SET stored_bytes = stored_bytes - ?1",
+            params![chunk_charge],
+        )?;
+    }
+
+    if bulk_guard_active {
+        conn.execute(
+            "DELETE FROM space_bulk_delete_owners WHERE owner_did = ?1",
+            params![owner_did],
+        )?;
+    }
+
+    if remaining > 0 {
+        conn.execute(
+            "DELETE FROM space_account_usage WHERE owner_did = ?1 AND stored_bytes <= 0",
+            params![owner_did],
+        )?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Delete everything stored for `owner_did` across bounded write transactions so `DbPool::write_sem`
+/// yields to other tenants between chunks.
+pub(crate) async fn delete_account_data_in_batches(
+    db: &DbPool,
+    owner_did: &str,
+    batch_size: usize,
+) -> Result<(), SpacesdError> {
+    let owner_did = owner_did.to_string();
+    loop {
+        let owner = owner_did.clone();
+        let done = db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let done = delete_account_data_chunk(&tx, &owner, batch_size)?;
+                tx.commit()?;
+                Ok(done)
+            })
+            .await?;
+        if done {
+            return Ok(());
+        }
+    }
 }
 
 /// Refuse a request that was signed no later than the account's last deletion.
@@ -847,5 +1064,238 @@ mod tests {
         delete_all(&state, ALICE).await.unwrap();
         checkpoint().await.unwrap();
         assert!(!holds("secret-rkey") && !holds(&"x".repeat(200)));
+    }
+
+    async fn bulk_delete_owners_count(state: &SpacesdState) -> i64 {
+        state
+            .db
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT count(*) FROM space_bulk_delete_owners", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn has_account_usage_row(state: &SpacesdState, did: &'static str) -> bool {
+        state
+            .db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM space_account_usage WHERE owner_did = ?1)",
+                    params![did],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Seed `count` records for `did` directly in one transaction so multi-chunk tests stay fast.
+    async fn seed_records(state: &SpacesdState, did: &str, space_name: &str, count: usize) {
+        let space_uri = space(did, space_name);
+        let owner = did.to_string();
+        state
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut stmt = tx.prepare(
+                    "INSERT INTO space_records
+                        (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, 1000)",
+                )?;
+                for i in 0..count {
+                    let rkey = format!("rec{i:06}");
+                    let rev = format!("3l2aaaa{i:06}");
+                    let json = format!(r#"{{"$type":"{COLLECTION}","i":{i}}}"#);
+                    stmt.execute(params![space_uri, owner, COLLECTION, rkey, json, rev])?;
+                }
+                drop(stmt);
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_deletion_keeps_usage_exact_and_cleans_bulk_guard() {
+        let state = state(NO_LIMITS);
+        // Create spaces, capabilities, credentials, and > DELETE_ACCOUNT_BATCH_SIZE records for Alice.
+        for name in ["s1", "s2"] {
+            put(&state, ALICE, name, "init", 128).await.unwrap();
+            capability(&state, ALICE, name, 11, true).await.unwrap();
+            credential(&state, ALICE, name, 11).await.unwrap();
+        }
+        seed_records(&state, ALICE, "s1", DELETE_ACCOUNT_BATCH_SIZE + 125).await;
+
+        // Also store data for Bob across all 5 tables.
+        put(&state, BOB, "b1", "r1", 256).await.unwrap();
+        capability(&state, BOB, "b1", 22, true).await.unwrap();
+        credential(&state, BOB, "b1", 22).await.unwrap();
+        let bob_usage_before = usage(&state, BOB).await;
+        let bob_rows_before = rows(&state, BOB).await;
+        assert_usage_matches_rows(&state).await;
+
+        state.db.reset_write_count();
+        delete_all(&state, ALICE).await.unwrap();
+
+        // 1 tombstone tx + at least 2 chunk txs for > 500 rows.
+        assert!(
+            state.db.write_count() >= 3,
+            "expected multi-transaction deletion, got {} writes",
+            state.db.write_count()
+        );
+        assert_eq!(rows(&state, ALICE).await, [0; 5]);
+        assert_eq!(usage(&state, ALICE).await, 0);
+        assert!(!has_account_usage_row(&state, ALICE).await);
+        assert_eq!(bulk_delete_owners_count(&state).await, 0);
+
+        assert_eq!(rows(&state, BOB).await, bob_rows_before);
+        assert_eq!(usage(&state, BOB).await, bob_usage_before);
+        assert_usage_matches_rows(&state).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_chunked_deletion_keeps_exact_usage_and_resumes_cleanly() {
+        let state = state(NO_LIMITS);
+        for name in ["a", "b"] {
+            put(&state, ALICE, name, "r0", 100).await.unwrap();
+            capability(&state, ALICE, name, 5, true).await.unwrap();
+            credential(&state, ALICE, name, 5).await.unwrap();
+        }
+        seed_records(&state, ALICE, "a", 25).await;
+        put(&state, BOB, "b", "r1", 100).await.unwrap();
+
+        let now = now_unix_i64();
+        let delete_iat = now - 5;
+
+        // Simulate transaction 1 (tombstone recorded) followed by a single partial chunk before a crash.
+        state
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                record_account_deletion(&tx, ALICE, delete_iat)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let done = state
+            .db
+            .write(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let done = delete_account_data_chunk(&tx, ALICE, 7)?;
+                tx.commit()?;
+                Ok(done)
+            })
+            .await
+            .unwrap();
+        assert!(!done, "first small chunk should leave remaining rows");
+
+        // Mid-deletion invariants: accounting is exact and bulk guard is clean.
+        assert_eq!(bulk_delete_owners_count(&state).await, 0);
+        assert_usage_matches_rows(&state).await;
+        assert!(usage(&state, ALICE).await > 0);
+
+        // Delayed writes signed at or before delete_iat are already rejected between chunks.
+        let delayed_headers = signed_at(&state, ALICE, "putRecord", delete_iat);
+        assert_eq!(
+            outcome(
+                put_record_inner(&state, &delayed_headers, &put_body(ALICE, "a", "late", 10)).await
+            ),
+            Err((StatusCode::UNAUTHORIZED, "InvalidToken"))
+        );
+
+        // Retrying deletion finishes cleanly.
+        delete_account_data_in_batches(&state.db, ALICE, 7)
+            .await
+            .unwrap();
+        assert_eq!(rows(&state, ALICE).await, [0; 5]);
+        assert!(!has_account_usage_row(&state, ALICE).await);
+        assert_eq!(bulk_delete_owners_count(&state).await, 0);
+        assert_usage_matches_rows(&state).await;
+
+        // If a new write signed after delete_iat arrives and stored_bytes > 0 when final cleanup
+        // runs, space_account_usage must be preserved.
+        let fresh_headers = signed_at(&state, ALICE, "putRecord", now);
+        outcome(
+            put_record_inner(&state, &fresh_headers, &put_body(ALICE, "fresh", "r1", 200)).await,
+        )
+        .unwrap();
+        let fresh_usage = usage(&state, ALICE).await;
+        assert!(fresh_usage > 0);
+        state
+            .db
+            .write(|conn| {
+                conn.execute(
+                    "DELETE FROM space_account_usage WHERE owner_did = ?1 AND stored_bytes <= 0",
+                    params![ALICE],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(has_account_usage_row(&state, ALICE).await);
+        assert_eq!(usage(&state, ALICE).await, fresh_usage);
+        assert_usage_matches_rows(&state).await;
+    }
+
+    #[tokio::test]
+    async fn chunked_deletion_yields_write_permit_to_interleaved_tenant_writes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interleaved.sqlite");
+        let state = Arc::new(state_on(path, NO_LIMITS));
+
+        put(&state, ALICE, "a", "r0", 512).await.unwrap();
+        capability(&state, ALICE, "a", 3, true).await.unwrap();
+        credential(&state, ALICE, "a", 3).await.unwrap();
+        seed_records(&state, ALICE, "a", 400).await;
+
+        let deletion_finished = Arc::new(AtomicBool::new(false));
+        let interleaved_bob_writes = Arc::new(AtomicUsize::new(0));
+
+        let del_state = Arc::clone(&state);
+        let del_flag = Arc::clone(&deletion_finished);
+        let delete_task = tokio::spawn(async move {
+            delete_account_data_in_batches(&del_state.db, ALICE, 10)
+                .await
+                .unwrap();
+            del_flag.store(true, Ordering::SeqCst);
+        });
+
+        let bob_state = Arc::clone(&state);
+        let bob_flag = Arc::clone(&deletion_finished);
+        let bob_interleaved = Arc::clone(&interleaved_bob_writes);
+        let bob_task = tokio::spawn(async move {
+            for i in 0..20 {
+                put(&bob_state, BOB, "b", &format!("r{i}"), 64)
+                    .await
+                    .unwrap();
+                if !bob_flag.load(Ordering::SeqCst) {
+                    bob_interleaved.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let (del_res, bob_res) = tokio::join!(delete_task, bob_task);
+        del_res.unwrap();
+        bob_res.unwrap();
+
+        assert!(
+            interleaved_bob_writes.load(Ordering::SeqCst) > 0,
+            "expected at least one Bob write to complete between Alice's deletion chunks"
+        );
+        assert_eq!(rows(&state, ALICE).await, [0; 5]);
+        assert_eq!(rows(&state, BOB).await[0], 20);
+        assert_eq!(bulk_delete_owners_count(&state).await, 0);
+        assert_usage_matches_rows(&state).await;
     }
 }

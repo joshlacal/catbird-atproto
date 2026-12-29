@@ -1107,6 +1107,7 @@ pub(crate) async fn delete_account_data_inner(
     )
     .await?;
 
+    let owner_did = proof.owner_did.clone();
     let prune_jtis = state.should_prune_used_jtis(now_i64);
     state
         .db
@@ -1121,10 +1122,17 @@ pub(crate) async fn delete_account_data_inner(
                 "InvalidToken",
                 "replayed owner JWT jti",
                 Ok(()),
-                |conn, ()| storage::delete_account_data(conn, &proof.owner_did, proof.iat),
+                |conn, ()| storage::record_account_deletion(conn, &proof.owner_did, proof.iat),
             )
         })
         .await?;
+
+    storage::delete_account_data_in_batches(
+        &state.db,
+        &owner_did,
+        storage::DELETE_ACCOUNT_BATCH_SIZE,
+    )
+    .await?;
 
     Ok((StatusCode::OK, Json(json!({}))).into_response())
 }
