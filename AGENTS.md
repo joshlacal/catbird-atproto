@@ -15,6 +15,17 @@ This Cargo workspace (`Cargo.toml`) contains three crates, all enforcing `#![for
 
 ## Build & Test
 
+### Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and activate the repo hooks (`lefthook.yml`) to run merge-conflict, `cargo fmt --all -- --check`, and `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` checks locally on staged `.rs` changes:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+lefthook install
+```
+
 ```bash
 cd catbird-atproto
 cargo build --workspace

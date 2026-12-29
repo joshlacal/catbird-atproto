@@ -29,6 +29,17 @@ The generated tree reflects the December 14–15, 2026 Catbird overlay updates:
 
 With `Petrel/`, `PetrelCatbird/`, and `mls-ds/` checked out beside this repository in the Catbird workspace, run `./scripts/regenerate-atproto-types.sh check` from the **workspace root** (or `python3 Scripts/regenerate.py check --generator ../mls-ds/target/debug/gen-lexicons` from this repo). It builds `gen-lexicons` (`mls-codegen`), stages output from `Petrel/generator/lexicons` and `PetrelCatbird/lexicons`, applies the `namespace-atproto-space` feature gate and `rustfmt --edition 2021`, and compares the result against `src/generated/`. For an intentional update, checkpoint this repository with `jj new` first and run the `generate` action. [Reproduction instructions and pinned inputs](CODEGEN_PROVENANCE.md)
 
+## Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and enable the repository hooks (`lefthook.yml`) to run merge-conflict, `cargo fmt --all -- --check`, and `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` checks on staged Rust changes:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+lefthook install
+```
+
 ## Coordinated root-crate retirement path
 
 `atproto-spaces` and `atproto-spacesd` are already Petrel-only crates with zero dependency on Jacquard or root `catbird-atproto` (enforced via `cargo tree` in `.github/workflows/mls-contracts.yml`). The root `catbird-atproto` crate, `Scripts/regenerate.py`, and `tests/*.rs` remain preserved until all of the following prerequisites are complete:
