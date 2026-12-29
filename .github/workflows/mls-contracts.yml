@@ -4,16 +4,12 @@ on:
   push:
     branches: [main, release/mls-v2-main-validation]
   pull_request:
-    paths:
-      - 'src/**'
-      - 'atproto-spaces/**'
-      - 'atproto-spacesd/**'
-      - 'tests/**'
-      - 'Cargo.*'
-      - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - 'clippy.toml'
-      - '.github/workflows/mls-contracts.yml'
+  workflow_dispatch:
+    inputs:
+      use_self_hosted:
+        description: 'Run on dedicated self-hosted runner (trusted manual runs only; requires MLS_CONTRACTS_SELF_HOSTED_ENABLED=true repo variable)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,8 +19,65 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  contracts:
+  changes:
+    name: Detect code changes
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Evaluate changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          python3 .github/scripts/check-changed-paths.py \
+            --base "origin/${BASE_REF}" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --include 'src/**' \
+            --include 'atproto-spaces/**' \
+            --include 'atproto-spacesd/**' \
+            --include 'tests/**' \
+            --include 'Cargo.*' \
+            --include 'rust-toolchain.toml' \
+            --include 'rustfmt.toml' \
+            --include 'clippy.toml' \
+            --include 'Scripts/regenerate.py' \
+            --include '.github/sibling-pins.json' \
+            --include '.github/scripts/**' \
+            --include '.github/workflows/mls-contracts.yml'
+
+  contracts-run:
+    name: Validate contracts
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    # Keep pull_request and push runs on GitHub-hosted ubuntu-24.04.
+    # Optional self-hosted execution is restricted to trusted manual
+    # workflow_dispatch runs on the upstream default branch when the repository
+    # variable MLS_CONTRACTS_SELF_HOSTED_ENABLED is set to 'true'; otherwise
+    # it falls back to ubuntu-24.04.
+    runs-on: >-
+      ${{
+        github.event_name == 'workflow_dispatch'
+        && github.repository == 'joshlacal/catbird-atproto'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        && inputs.use_self_hosted
+        && vars.MLS_CONTRACTS_SELF_HOSTED_ENABLED == 'true'
+        && fromJSON('["self-hosted", "catbird-atproto-contracts"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: '0'
@@ -36,77 +89,71 @@ jobs:
       CARGO_NET_RETRY: '10'
       GIT_HTTP_LOW_SPEED_LIMIT: '1000'
       GIT_HTTP_LOW_SPEED_TIME: '60'
+      # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
+      # 45 min and was cancelled). Apply the mirror redirect via env instead of
+      # mutating ~/.gitconfig on self-hosted runners.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: 'url.https://github.com/joshlacal/jacquard.insteadOf'
+      GIT_CONFIG_VALUE_0: 'https://tangled.org/nonbinary.computer/jacquard'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: catbird-atproto
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-          path: Petrel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/catbird-mls
-          # This native revision consumes this checkout's Spaces bridge via a path dependency.
-          ref: b2b5d99293fac162dcd9f712c312ee9abc2e8595
-          path: catbird-mls
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/PetrelCatbird
-          # Match the generated union used by the pinned native revision.
-          ref: 619743d72809d85a1a95cb99f984430582d9da20
-          path: PetrelCatbird
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/labyrinth
-          ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
-          path: labyrinth
-          persist-credentials: false
-      - name: Fetch jacquard from its GitHub mirror
-        # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
-        # 45 min and was cancelled). Cargo.lock now takes jacquard from the
-        # joshlacal/jacquard fork; the redirect stays for any older lockfile.
-        run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
-      - name: Install Rust toolchain
+      - name: Check sibling pin consistency
         working-directory: catbird-atproto
+        run: python3 .github/scripts/check-sibling-pins.py
+      - name: Test sibling checkout helpers
+        working-directory: catbird-atproto
+        run: python3 .github/scripts/test-sibling-helpers.py
+      - name: Prepare empty isolated workspace and check out pinned siblings
+        working-directory: catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-contracts.XXXXXX")"
+          cp -a . "${ws}/catbird-atproto"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel catbird-mls PetrelCatbird labyrinth
+          {
+            echo "CI_REPO=${ws}/catbird-atproto"
+            echo "CI_MLS_REPO=${ws}/catbird-mls"
+            echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-atproto/target"
+          } >> "${GITHUB_ENV}"
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
           toolchain="$(rustup show active-toolchain | awk '{print $1}')"
-          rustup default "$toolchain"
           rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: cargo machete
       - name: Cache Cargo artifacts # zizmor: ignore[cache-poisoning] (test-only workflow; publishes no artifacts)
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            catbird-atproto
-            catbird-mls
+          workspaces: catbird-atproto
           shared-key: mls-contracts
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check Rust formatting
+      - name: Verify generated module surface
         working-directory: catbird-atproto
+        run: python3 Scripts/regenerate.py verify-surface
+      - name: Check Rust formatting
+        working-directory: ${{ env.CI_REPO }}
         run: cargo fmt --all --check
       - name: Run Clippy across all workspace targets
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run all root unit and integration contract tests
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test --locked --features streaming,namespace-atproto-space,namespace-site-standard
           cargo check --locked --no-default-features
       - name: Verify the Petrel-backed Spaces compatibility library
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test --locked -p atproto-spaces
           RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check --locked --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
@@ -114,14 +161,117 @@ jobs:
           if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
             exit 1
           fi
-      - name: Test the standalone Spaces service
-        working-directory: catbird-atproto
+      - name: Test the standalone Spaces service and verify dependency isolation
+        working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test --locked -p atproto-spacesd
           tree=$(cargo tree --locked -p atproto-spacesd -e normal,build)
-          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
+          if grep -E 'jacquard[- ]|catbird-atproto v|atproto-spaces v' <<< "$tree"; then
             exit 1
           fi
       - name: Compile the matching native client against this SDK
-        working-directory: catbird-mls
+        working-directory: ${{ env.CI_MLS_REPO }}
         run: cargo check --lib
+
+  docker-validate:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    name: Validate atproto-spacesd Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Petrel sibling repository
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-docker-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
+
+      - name: Run Trivy Dockerfile misconfiguration scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'config'
+          scan-ref: './atproto-spacesd/Dockerfile'
+          format: 'table'
+          version: 'v0.71.0'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build atproto-spacesd Docker image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.14.0
+        with:
+          context: .
+          file: ./atproto-spacesd/Dockerfile
+          build-contexts: |
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+          tags: atproto-spacesd:ci
+          push: false
+          load: true
+          platforms: linux/amd64
+
+      - name: Smoke test atproto-spacesd /health endpoint
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d \
+            -p 127.0.0.1:4100:4100 \
+            -e SPACESD_BIND=0.0.0.0:4100 \
+            atproto-spacesd:ci)"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            status="$(curl --connect-timeout 1 --max-time 2 -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/health || true)"
+            if [ "${status}" = "200" ]; then
+              echo "atproto-spacesd /health returned HTTP 200"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: atproto-spacesd /health did not return HTTP 200 within 30s" >&2
+          docker logs "${cid}" >&2 || true
+          exit 1
+
+  contracts:
+    needs: [changes, contracts-run]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require contracts validation to pass when code changed
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          CONTRACTS_RESULT: ${{ needs.contracts-run.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} contracts-run=${CONTRACTS_RESULT}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
+            exit 1
+          fi
+          case "${CODE_CHANGED}" in
+            true)
+              if [ "${CONTRACTS_RESULT}" != "success" ]; then
+                echo "Contracts validation did not succeed (${CONTRACTS_RESULT})." >&2
+                exit 1
+              fi
+              ;;
+            false)
+              if [ "${CONTRACTS_RESULT}" != "skipped" ] && [ "${CONTRACTS_RESULT}" != "success" ]; then
+                echo "Unexpected contracts-run result when code=false (${CONTRACTS_RESULT})." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Invalid or empty code output from changes job: '${CODE_CHANGED}'." >&2
+              exit 1
+              ;;
+          esac

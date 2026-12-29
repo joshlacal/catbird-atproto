@@ -2,23 +2,15 @@ use crate::auth::{
     authenticate_read_credential, consume_used_jti_in_tx, verify_owner_auth_or_delegation,
     verify_owner_request, VerifiedOwnerProof,
 };
+use crate::capability::{parse_space_read_cap_jwt, CapabilityError, SpaceReadCapClaims};
 use crate::db::{decode_tid_raw, next_monotonic_tid};
-use crate::storage::{self, ensure_signed_after_deletion, within_storage_limits};
-use crate::{
-    now_unix_i64, now_unix_u64, record_credential_binding_in_tx, SpacesdError, SpacesdState,
-};
-use atproto_spaces::kem::{decapsulate_p256, encode_p256_did_key};
-use atproto_spaces::lthash::{
+use crate::lthash::{
     compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
 };
-use atproto_spaces::mac::{
-    parse_accept_signature, sign_commit_mac, sign_record_mac, MacProfile, ACCEPT_SIGNATURE_HEADER,
-};
-use atproto_spaces::tokens::{
-    mint_delegated_space_credential, SpaceTokenClaims, CREDENTIAL_DEFAULT_LIFETIME_SECS,
-};
-use atproto_spaces::{
-    is_atproto_did, is_valid_nsid, is_valid_rkey, parse_space_read_cap_jwt, SpaceUri,
+use crate::storage::{self, ensure_signed_after_deletion, within_storage_limits};
+use crate::{
+    is_atproto_did, now_unix_i64, now_unix_u64, record_credential_binding_in_tx, SpacesdError,
+    SpacesdState,
 };
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -30,6 +22,13 @@ use base64::{
     Engine as _,
 };
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use petrel_core::{AtUri, Cid as PetrelCid, Did, Nsid, RecordKey, SpaceRef, Tid};
+use petrel_spaces::{
+    decapsulate_p256, decode_p256_did_key, encode_p256_did_key, mint_credential_token,
+    parse_accept_signature_for_profile, MacProfile, NamedMacRequest, SigningKeyPair,
+    SpaceMacHeaders,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -38,14 +37,67 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
+const CREDENTIAL_DEFAULT_LIFETIME_SECS: u64 = 300;
+const ACCEPT_SIGNATURE_HEADER: &str = "accept-signature";
+
+fn is_valid_nsid(nsid: &str) -> bool {
+    Nsid::parse(nsid).is_ok()
+}
+
+fn is_valid_rkey(rkey: &str) -> bool {
+    rkey.parse::<RecordKey>().is_ok()
+}
+
+fn space_record_uri(
+    space: &SpaceRef,
+    author_did: &str,
+    collection: &str,
+    rkey: &str,
+) -> Result<String, SpacesdError> {
+    if Did::parse(author_did).is_err() || !is_valid_nsid(collection) || !is_valid_rkey(rkey) {
+        return Err(SpacesdError::bad_request(
+            "InvalidRequest",
+            format!("{}/{author_did}/{collection}/{rkey}", space.as_str()),
+        ));
+    }
+    Ok(format!(
+        "{}/{author_did}/{collection}/{rkey}",
+        space.as_str()
+    ))
+}
+
+fn apply_mac_headers(
+    headers: &mut HeaderMap,
+    profile: MacProfile,
+    mac: &SpaceMacHeaders,
+) -> Result<(), SpacesdError> {
+    headers.insert(
+        http::header::HeaderName::from_static(profile.response_header()),
+        HeaderValue::from_str(&mac.covered_signature)
+            .map_err(|e| SpacesdError::Internal(e.to_string()))?,
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("signature-input"),
+        HeaderValue::from_str(&mac.signature_input)
+            .map_err(|e| SpacesdError::Internal(e.to_string()))?,
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("signature"),
+        HeaderValue::from_str(&mac.signature).map_err(|e| SpacesdError::Internal(e.to_string()))?,
+    );
+    Ok(())
+}
+
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_LIST_RECORDS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const LIST_RECORD_ROW_JSON_OVERHEAD_BYTES: usize = 64;
 const EMPTY_SPACE_SNAPSHOT_REV: &str = "2222222222222";
 
 pub(crate) async fn did_document(State(state): State<Arc<SpacesdState>>) -> Response {
-    let atproto_multibase = encode_p256_verifying_multibase(&state.signing_key);
-    let kem_did_key = encode_p256_did_key(&state.kem_key.public_key());
+    let atproto_multibase = encode_signing_verifying_multibase(&state.signing_key);
+    let kem_compressed = state.kem_key.public_key().to_sec1_point(true);
+    let kem_did_key = encode_p256_did_key(kem_compressed.as_bytes())
+        .expect("P-256 compressed point encodes as did:key");
     let kem_multibase = kem_did_key.strip_prefix("did:key:").unwrap_or(&kem_did_key);
     let endpoint = state.endpoint_url();
 
@@ -82,26 +134,14 @@ pub(crate) async fn did_document(State(state): State<Arc<SpacesdState>>) -> Resp
     .into_response()
 }
 
-fn encode_p256_verifying_multibase(
-    signing_key: &atproto_spaces::tokens::SpaceSigningKey,
-) -> String {
-    match signing_key.verifying_key() {
-        atproto_spaces::tokens::SpaceVerifyingKey::P256(vk) => {
-            let pk = p256::PublicKey::from(&vk);
-            let did_key = encode_p256_did_key(&pk);
-            did_key
-                .strip_prefix("did:key:")
-                .unwrap_or(&did_key)
-                .to_string()
-        }
-        atproto_spaces::tokens::SpaceVerifyingKey::K256(vk) => {
-            let compressed = vk.to_sec1_point(true);
-            let mut raw = Vec::with_capacity(2 + 33);
-            raw.extend_from_slice(&[0xe7, 0x01]);
-            raw.extend_from_slice(compressed.as_bytes());
-            multibase::encode(multibase::Base::Base58Btc, raw)
-        }
-    }
+fn encode_signing_verifying_multibase(signing_key: &SigningKeyPair) -> String {
+    let did_key = signing_key
+        .did_key()
+        .expect("signing key encodes as did:key");
+    did_key
+        .strip_prefix("did:key:")
+        .unwrap_or(&did_key)
+        .to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,9 +294,9 @@ pub(crate) async fn register_capability_inner(
     let validated: Result<(String, String), SpacesdError> = (|| {
         let input: CapabilityInput = serde_json::from_slice(body)
             .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-        let space = SpaceUri::parse(&input.space)
+        let space = SpaceRef::parse(&input.space)
             .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-        if space.authority != proof.owner_did {
+        if space.space_did().as_str() != proof.owner_did {
             return Err(SpacesdError::forbidden(
                 "AccountNotAuthorized",
                 "only the Space authority owner may register capabilities",
@@ -328,9 +368,9 @@ pub(crate) async fn revoke_capability_inner(
     let validated: Result<(String, String), SpacesdError> = (|| {
         let input: CapabilityInput = serde_json::from_slice(body)
             .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-        let space = SpaceUri::parse(&input.space)
+        let space = SpaceRef::parse(&input.space)
             .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-        if space.authority != proof.owner_did {
+        if space.space_did().as_str() != proof.owner_did {
             return Err(SpacesdError::forbidden(
                 "AccountNotAuthorized",
                 "only the Space authority owner may revoke capabilities",
@@ -404,9 +444,9 @@ pub(crate) async fn authorize_space_sync_inner(
 ) -> Result<Response, SpacesdError> {
     let input: AuthorizeSpaceSyncInput = serde_json::from_slice(body)
         .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-    let space = SpaceUri::parse(&input.space)
+    let space = SpaceRef::parse(&input.space)
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-    atproto_spaces::kem::decode_p256_did_key(&input.credential_key)
+    decode_p256_did_key(&input.credential_key)
         .map_err(|e| SpacesdError::bad_request("InvalidDidKey", e.to_string()))?;
 
     let now_i64 = now_unix_i64();
@@ -420,7 +460,7 @@ pub(crate) async fn authorize_space_sync_inner(
         &'static str,
     ) = if let Some(cap_jwt) = input.capability_proof.as_deref() {
         let parsed = parse_space_read_cap_jwt(cap_jwt)
-            .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
+            .map_err(|e| SpacesdError::from_capability_error(StatusCode::UNAUTHORIZED, e))?;
 
         let (pk_hex, revoked, claims) = if let Some(raw_kid) = parsed.kid() {
             let normalized_kid = raw_kid
@@ -472,7 +512,7 @@ pub(crate) async fn authorize_space_sync_inner(
                     let claims = parsed
                         .verify_with_key(&pk_arr, &state.service_did, space_uri, now_i64)
                         .map_err(|e| {
-                            SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e)
+                            SpacesdError::from_capability_error(StatusCode::UNAUTHORIZED, e)
                         })?;
                     (pk_hex, revoked, claims)
                 }
@@ -489,9 +529,9 @@ pub(crate) async fn authorize_space_sync_inner(
                     ));
                 }
                 KidLookup::Missing { .. } => {
-                    return Err(SpacesdError::from_spaces_error(
+                    return Err(SpacesdError::from_capability_error(
                         StatusCode::UNAUTHORIZED,
-                        atproto_spaces::SpacesError::BadSpaceSignature(
+                        CapabilityError::BadSignature(
                             "capability proof verification failed".into(),
                         ),
                     ));
@@ -524,8 +564,8 @@ pub(crate) async fn authorize_space_sync_inner(
                 ));
             }
 
-            let mut matched: Option<(String, i64, atproto_spaces::SpaceReadCapClaims)> = None;
-            let mut last_err: Option<atproto_spaces::SpacesError> = None;
+            let mut matched: Option<(String, i64, SpaceReadCapClaims)> = None;
+            let mut last_err: Option<CapabilityError> = None;
             for (pk_hex, revoked) in &caps {
                 let Ok(raw) = hex::decode(pk_hex) else {
                     continue;
@@ -552,11 +592,9 @@ pub(crate) async fn authorize_space_sync_inner(
                     ));
                 }
                 let err = last_err.unwrap_or_else(|| {
-                    atproto_spaces::SpacesError::BadSpaceSignature(
-                        "capability proof verification failed".into(),
-                    )
+                    CapabilityError::BadSignature("capability proof verification failed".into())
                 });
-                return Err(SpacesdError::from_spaces_error(
+                return Err(SpacesdError::from_capability_error(
                     StatusCode::UNAUTHORIZED,
                     err,
                 ));
@@ -582,12 +620,12 @@ pub(crate) async fn authorize_space_sync_inner(
             state,
             headers,
             input.delegation_token.as_deref(),
-            &space.authority,
+            space.space_did().as_str(),
             space_uri,
             now_i64,
         )
         .await?;
-        if proof.owner_did != space.authority {
+        if proof.owner_did != space.space_did().as_str() {
             return Err(SpacesdError::forbidden(
                 "AccountNotAuthorized",
                 "owner proof does not match Space authority",
@@ -599,18 +637,21 @@ pub(crate) async fn authorize_space_sync_inner(
     let exp_u64 = now_u64 + CREDENTIAL_DEFAULT_LIFETIME_SECS;
     let exp_i64 = i64::try_from(exp_u64).unwrap_or(i64::MAX);
     let cred_jti = Uuid::new_v4().to_string();
-    let cred_claims = SpaceTokenClaims {
-        iss: state.service_did.clone(),
-        sub: space_uri.to_string(),
-        aud: None,
-        iat: now_u64,
-        exp: exp_u64,
-        jti: cred_jti.clone(),
-        cnf_kid: Some(input.credential_key),
-    };
-    let mint_result =
-        mint_delegated_space_credential(&state.signing_key, &cred_claims, &state.service_did)
-            .map_err(|e| SpacesdError::Internal(e.to_string()));
+    let mint_result = Did::parse(&state.service_did)
+        .map_err(|e| SpacesdError::Internal(format!("invalid service DID: {e}")))
+        .and_then(|iss_did| {
+            mint_credential_token(
+                &state.signing_key,
+                &iss_did,
+                &space,
+                &input.credential_key,
+                now_i64,
+                exp_i64,
+                Some(&cred_jti),
+                Some("#atproto"),
+            )
+            .map_err(|e| SpacesdError::Internal(e.to_string()))
+        });
 
     let space_uri_db = space_uri.to_string();
     let space_authority = space.authority.clone();
@@ -933,9 +974,9 @@ pub(crate) async fn put_record_inner(
     let validated: Result<ValidatedPutRecord, SpacesdError> = (|| {
         let input: PutRecordInput = serde_json::from_slice(body)
             .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-        let space = SpaceUri::parse(&input.space)
+        let space = SpaceRef::parse(&input.space)
             .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-        if space.authority != proof.owner_did || input.repo != proof.owner_did {
+        if space.space_did().as_str() != proof.owner_did || input.repo != proof.owner_did {
             return Err(SpacesdError::forbidden(
                 "AccountNotAuthorized",
                 "only the Space authority owner may write records",
@@ -950,9 +991,8 @@ pub(crate) async fn put_record_inner(
                 "invalid collection NSID or rkey",
             ));
         }
-        let record_uri = space
-            .record_uri(&proof.owner_did, &input.collection, &input.rkey)
-            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+        let record_uri =
+            space_record_uri(&space, &proof.owner_did, &input.collection, &input.rkey)?;
         let (record_json, cid) = validate_and_cid_record(&input.record)?;
         let cid_str = cid.to_string();
         Ok(ValidatedPutRecord {
@@ -1042,9 +1082,9 @@ pub(crate) async fn delete_record_inner(
     let validated: Result<ValidatedDeleteRecord, SpacesdError> = (|| {
         let input: DeleteRecordInput = serde_json::from_slice(body)
             .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-        let space = SpaceUri::parse(&input.space)
+        let space = SpaceRef::parse(&input.space)
             .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-        if space.authority != proof.owner_did || input.repo != proof.owner_did {
+        if space.space_did().as_str() != proof.owner_did || input.repo != proof.owner_did {
             return Err(SpacesdError::forbidden(
                 "AccountNotAuthorized",
                 "only the Space authority owner may delete records",
@@ -1164,22 +1204,25 @@ fn resolve_next_rev(
     Ok(next_monotonic_tid(now_u64, prev_rev))
 }
 
+type NegotiatedMac = (NamedMacRequest, zeroize::Zeroizing<[u8; 32]>);
+
 fn negotiate_mac(
     state: &SpacesdState,
     headers: &HeaderMap,
     profile: MacProfile,
-) -> Result<Option<(String, String, [u8; 32])>, SpacesdError> {
+) -> Result<Option<NegotiatedMac>, SpacesdError> {
     let Some(raw_sig) = headers.get(ACCEPT_SIGNATURE_HEADER) else {
         return Ok(None);
     };
     let sig_str = raw_sig
         .to_str()
         .map_err(|_| SpacesdError::bad_request("InvalidSpaceMac", "non-ASCII Accept-Signature"))?;
-    let (label, key_share) = parse_accept_signature(sig_str, profile)
+    let named = parse_accept_signature_for_profile(sig_str, profile)
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceMac", e.to_string()))?;
-    let shared_secret = decapsulate_p256(&state.kem_key, &key_share)
+    let kem_secret: [u8; 32] = state.kem_key.to_bytes().into();
+    let shared_secret = decapsulate_p256(&kem_secret, named.keyid())
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceMac", e.to_string()))?;
-    Ok(Some((label, key_share, shared_secret)))
+    Ok(Some((named, shared_secret)))
 }
 
 pub(crate) async fn get_record(
@@ -1209,7 +1252,7 @@ async fn get_record_inner(
             "missing required query parameter (space, repo, collection, rkey)",
         ));
     };
-    let space = SpaceUri::parse(raw_space)
+    let space = SpaceRef::parse(raw_space)
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
     if !is_atproto_did(repo) || !is_valid_nsid(collection) || !is_valid_rkey(rkey) {
         return Err(SpacesdError::bad_request(
@@ -1256,8 +1299,7 @@ async fn get_record_inner(
     })
     .await
     .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))??;
-    let record_uri = space
-        .record_uri(repo, collection, rkey)
+    let record_uri = space_record_uri(&space, repo, collection, rkey)
         .map_err(|e| SpacesdError::Internal(e.to_string()))?;
 
     let mut response = (
@@ -1271,13 +1313,15 @@ async fn get_record_inner(
     )
         .into_response();
 
-    if let Some((label, key_share, shared_secret)) = requested_mac {
-        let (mac_headers, _) =
-            sign_record_mac(&shared_secret, &key_share, &label, &record_uri, &cid_str)
-                .map_err(|e| SpacesdError::Internal(e.to_string()))?;
-        mac_headers
-            .apply_to(response.headers_mut())
+    if let Some((named_mac, shared_secret)) = requested_mac {
+        let at_uri = AtUri::parse(&record_uri)
+            .map_err(|e| SpacesdError::Internal(format!("invalid record AtUri: {e}")))?;
+        let petrel_cid = PetrelCid::parse(&cid_str)
+            .map_err(|e| SpacesdError::Internal(format!("invalid record CID: {e}")))?;
+        let mac_headers = named_mac
+            .sign_record(&shared_secret, &at_uri, &petrel_cid)
             .map_err(|e| SpacesdError::Internal(e.to_string()))?;
+        apply_mac_headers(response.headers_mut(), MacProfile::Record, &mac_headers)?;
     }
     response
         .headers_mut()
@@ -1304,12 +1348,12 @@ async fn list_records_inner(
     let Some(raw_space) = params.get("space") else {
         return Err(SpacesdError::bad_request("InvalidRequest", "missing space"));
     };
-    let space = SpaceUri::parse(raw_space)
+    let space = SpaceRef::parse(raw_space)
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
     let repo = params
         .get("repo")
         .map(String::as_str)
-        .unwrap_or(space.authority.as_str());
+        .unwrap_or(space.space_did().as_str());
     if !is_atproto_did(repo) {
         return Err(SpacesdError::bad_request(
             "InvalidRequest",
@@ -1670,7 +1714,7 @@ async fn list_writers_inner(
     let Some(raw_space) = params.get("space") else {
         return Err(SpacesdError::bad_request("InvalidRequest", "missing space"));
     };
-    let space = SpaceUri::parse(raw_space)
+    let space = SpaceRef::parse(raw_space)
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
     let limit = match params.get("limit") {
         None => 100usize,
@@ -1685,7 +1729,7 @@ async fn list_writers_inner(
     authenticate_read_credential(state, headers, space.as_str(), now_u64).await?;
     let requested_mac = negotiate_mac(state, headers, MacProfile::Commit)?;
 
-    if let Some((label, key_share, shared_secret)) = requested_mac {
+    if let Some((named_mac, shared_secret)) = requested_mac {
         // Snapshot mode (`Accept-Signature: atproto-space-commit`) orders by writer DID ASC.
         let offset = match params.get("cursor") {
             None => 0usize,
@@ -1804,20 +1848,15 @@ async fn list_writers_inner(
         if !complete {
             output["cursor"] = json!(end.to_string());
         }
-        let (mac_headers, _) = sign_commit_mac(
-            &shared_secret,
-            &key_share,
-            &label,
-            space.as_str(),
-            &state.service_did,
-            &snapshot_rev,
-            &commitment,
-        )
-        .map_err(|e| SpacesdError::Internal(e.to_string()))?;
-        let mut response = (StatusCode::OK, Json(output)).into_response();
-        mac_headers
-            .apply_to(response.headers_mut())
+        let repo_did = Did::parse(&state.service_did)
+            .map_err(|e| SpacesdError::Internal(format!("invalid service DID: {e}")))?;
+        let rev_tid = Tid::parse(&snapshot_rev)
+            .map_err(|e| SpacesdError::Internal(format!("invalid snapshot rev TID: {e}")))?;
+        let mac_headers = named_mac
+            .sign_commit(&shared_secret, &space, &repo_did, &rev_tid, &commitment)
             .map_err(|e| SpacesdError::Internal(e.to_string()))?;
+        let mut response = (StatusCode::OK, Json(output)).into_response();
+        apply_mac_headers(response.headers_mut(), MacProfile::Commit, &mac_headers)?;
         response
             .headers_mut()
             .insert(VARY, HeaderValue::from_static("Accept-Signature"));
@@ -1946,7 +1985,7 @@ async fn get_space_inner(
     let Some(raw_space) = params.get("space") else {
         return Err(SpacesdError::bad_request("InvalidRequest", "missing space"));
     };
-    let space = SpaceUri::parse(raw_space)
+    let space = SpaceRef::parse(raw_space)
         .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
 
     let now_u64 = now_unix_u64();
@@ -1980,13 +2019,10 @@ async fn get_space_inner(
 mod tests {
     use super::*;
     use crate::db::{cid_for_stored_json, init_connection, SpacesdDb};
+    use crate::lthash::{compute_inventory_element_hash, LtHash};
     use crate::SpacesdState;
-    use atproto_spaces::http_signature::sign_credential_request_minimal;
-    use atproto_spaces::kem::{encode_p256_did_key, P256SecretKey};
-    use atproto_spaces::lthash::{compute_inventory_element_hash, LtHash};
-    use atproto_spaces::tokens::{mint_delegated_space_credential, SpaceTokenClaims};
     use axum::body::to_bytes;
-    use p256::elliptic_curve::Generate;
+    use petrel_spaces::{mint_credential_token, sign_credential_request_minimal, SigningKeyPair};
 
     type WriterCommitments = BTreeMap<String, (String, [u8; 32])>;
     type InventorySummary = Option<(String, i64, [u8; 32])>;
@@ -2260,20 +2296,19 @@ mod tests {
 
         // Mint a valid read credential directly from state.
         let now = now_unix_u64();
-        let eph = P256SecretKey::generate();
-        let kid = encode_p256_did_key(&eph.public_key());
-        let cred = mint_delegated_space_credential(
+        let eph = SigningKeyPair::generate_p256().unwrap();
+        let kid = eph.did_key().unwrap();
+        let iss_did = Did::parse(&state.service_did).unwrap();
+        let space_ref = SpaceRef::parse(space).unwrap();
+        let cred = mint_credential_token(
             &state.signing_key,
-            &SpaceTokenClaims {
-                iss: state.service_did.clone(),
-                sub: space.to_string(),
-                aud: None,
-                iat: now,
-                exp: now + 300,
-                jti: "unit-cred-1".to_string(),
-                cnf_kid: Some(kid),
-            },
-            &state.service_did,
+            &iss_did,
+            &space_ref,
+            &kid,
+            now as i64,
+            (now + 300) as i64,
+            Some("unit-cred-1"),
+            Some("#atproto"),
         )
         .unwrap();
         state
@@ -2292,9 +2327,10 @@ mod tests {
             .unwrap();
         }
 
-        let headers = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+        let mut headers = HeaderMap::new();
+        sign_credential_request_minimal(&cred, &eph, &state.service_did)
             .unwrap()
-            .to_header_map()
+            .apply_to_header_map(&mut headers)
             .unwrap();
         let mut q = BTreeMap::new();
         q.insert("space".into(), space.into());
@@ -2324,9 +2360,10 @@ mod tests {
             "sanity check: strict IPLD JSON rejects floats"
         );
 
-        let headers2 = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+        let mut headers2 = HeaderMap::new();
+        sign_credential_request_minimal(&cred, &eph, &state.service_did)
             .unwrap()
-            .to_header_map()
+            .apply_to_header_map(&mut headers2)
             .unwrap();
         let mut q_get = BTreeMap::new();
         q_get.insert("space".into(), space.into());
@@ -2341,9 +2378,10 @@ mod tests {
         assert_eq!(get_body["cid"], expected_cid);
         assert_eq!(get_body["value"], json!({"floatVal": 1.5}));
 
-        let headers3 = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+        let mut headers3 = HeaderMap::new();
+        sign_credential_request_minimal(&cred, &eph, &state.service_did)
             .unwrap()
-            .to_header_map()
+            .apply_to_header_map(&mut headers3)
             .unwrap();
         let mut q_list = BTreeMap::new();
         q_list.insert("space".into(), space.into());
@@ -2361,10 +2399,12 @@ mod tests {
 
     #[tokio::test]
     async fn mutating_handlers_and_authorize_space_sync_use_single_db_write_and_reject_replays() {
-        use atproto_spaces::{
+        use crate::capability::{
             derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
         };
         use ed25519_dalek::{Signer as _, SigningKey};
+        use p256::elliptic_curve::Generate;
+        use p256::SecretKey as P256SecretKey;
 
         let state = SpacesdState::new("did:web:single-write.example", SpacesdDb::Memory).unwrap();
         let alice = "did:plc:alice00000000000000000000";
@@ -2453,7 +2493,8 @@ mod tests {
         // 3. authorizeSpaceSync (capability proof) -> exactly 1 DbPool::write, returns spaceRev.
         state.db.reset_write_count();
         let eph = P256SecretKey::generate();
-        let cred_key = encode_p256_did_key(&eph.public_key());
+        let cred_key = encode_p256_did_key(eph.public_key().to_sec1_point(true).as_bytes())
+            .expect("encode P-256 did:key");
         let now = now_unix_i64();
         let cap_jwt = mint_space_read_cap_jwt(
             &cap_sk,
@@ -2572,20 +2613,19 @@ mod tests {
         }
 
         let now = now_unix_u64();
-        let eph = P256SecretKey::generate();
-        let kid = encode_p256_did_key(&eph.public_key());
-        let cred = mint_delegated_space_credential(
+        let eph = SigningKeyPair::generate_p256().unwrap();
+        let kid = eph.did_key().unwrap();
+        let iss_did = Did::parse(&state.service_did).unwrap();
+        let space_ref = SpaceRef::parse(space).unwrap();
+        let cred = mint_credential_token(
             &state.signing_key,
-            &SpaceTokenClaims {
-                iss: state.service_did.clone(),
-                sub: space.to_string(),
-                aud: None,
-                iat: now,
-                exp: now + 300,
-                jti: "unit-budget-cred".to_string(),
-                cnf_kid: Some(kid),
-            },
-            &state.service_did,
+            &iss_did,
+            &space_ref,
+            &kid,
+            now as i64,
+            (now + 300) as i64,
+            Some("unit-budget-cred"),
+            Some("#atproto"),
         )
         .unwrap();
         state
@@ -2599,9 +2639,10 @@ mod tests {
         let mut pages = 0usize;
         let mut cursor: Option<String> = None;
         loop {
-            let headers = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+            let mut headers = HeaderMap::new();
+            petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
                 .unwrap()
-                .to_header_map()
+                .apply_to_header_map(&mut headers)
                 .unwrap();
             let mut q = BTreeMap::new();
             q.insert("space".into(), space.into());
@@ -2641,9 +2682,10 @@ mod tests {
         let mut rev_pages = 0usize;
         let mut rev_cursor: Option<String> = None;
         loop {
-            let headers = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+            let mut headers = HeaderMap::new();
+            petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
                 .unwrap()
-                .to_header_map()
+                .apply_to_header_map(&mut headers)
                 .unwrap();
             let mut q = BTreeMap::new();
             q.insert("space".into(), space.into());
@@ -2673,9 +2715,10 @@ mod tests {
         assert_eq!(got_rev_rkeys, expected_rev);
 
         // excludeValues=true skips record_json so all 5 records fit in a single page with no cursor.
-        let headers = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+        let mut headers = HeaderMap::new();
+        petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
             .unwrap()
-            .to_header_map()
+            .apply_to_header_map(&mut headers)
             .unwrap();
         let mut q = BTreeMap::new();
         q.insert("space".into(), space.into());
@@ -2821,20 +2864,19 @@ mod tests {
         }
 
         let now = now_unix_u64();
-        let eph = P256SecretKey::generate();
-        let kid = encode_p256_did_key(&eph.public_key());
-        let cred = mint_delegated_space_credential(
+        let eph = SigningKeyPair::generate_p256().unwrap();
+        let kid = eph.did_key().unwrap();
+        let iss_did = Did::parse(&state.service_did).unwrap();
+        let space_ref = SpaceRef::parse(space).unwrap();
+        let cred = mint_credential_token(
             &state.signing_key,
-            &SpaceTokenClaims {
-                iss: state.service_did.clone(),
-                sub: space.to_string(),
-                aud: None,
-                iat: now,
-                exp: now + 300,
-                jti: "unit-corrupt-cred".to_string(),
-                cnf_kid: Some(kid),
-            },
-            &state.service_did,
+            &iss_did,
+            &space_ref,
+            &kid,
+            now as i64,
+            (now + 300) as i64,
+            Some("unit-corrupt-cred"),
+            Some("#atproto"),
         )
         .unwrap();
         state
@@ -2842,9 +2884,10 @@ mod tests {
             .await
             .unwrap();
 
-        let headers = sign_credential_request_minimal(&eph, &cred, &state.service_did)
+        let mut headers = HeaderMap::new();
+        petrel_spaces::sign_credential_request_minimal(&cred, &eph, &state.service_did)
             .unwrap()
-            .to_header_map()
+            .apply_to_header_map(&mut headers)
             .unwrap();
         let mut q = BTreeMap::new();
         q.insert("space".into(), space.into());
@@ -2871,7 +2914,7 @@ mod tests {
         let alice_space = format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-jti");
         let bob_space = format!("at:space/{bob}/blue.catbird.partridge.conversation/conv-jti");
         let (_, cap_pk) =
-            atproto_spaces::derive_space_read_capability_keypair(&[0x63; 32], "conv-jti", 1);
+            crate::capability::derive_space_read_capability_keypair(&[0x63; 32], "conv-jti", 1);
         let valid_cap_hex = hex::encode(cap_pk);
 
         let mint_owner_headers = |lxm: &str, jti: &str| {
@@ -3094,10 +3137,12 @@ mod tests {
 
     #[tokio::test]
     async fn jti_consumption_contract_matches_main_on_transaction_rollback_paths() {
-        use atproto_spaces::{
+        use crate::capability::{
             derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
         };
         use ed25519_dalek::{Signer as _, SigningKey};
+        use p256::elliptic_curve::Generate;
+        use p256::SecretKey as P256SecretKey;
 
         let state = SpacesdState::new("did:web:jti-rollback.example", SpacesdDb::Memory).unwrap();
         let alice = "did:plc:alice00000000000000000000";
@@ -3352,7 +3397,8 @@ mod tests {
             .unwrap();
         }
         let eph = P256SecretKey::generate();
-        let cred_key = encode_p256_did_key(&eph.public_key());
+        let cred_key = encode_p256_did_key(eph.public_key().to_sec1_point(true).as_bytes())
+            .expect("encode P-256 did:key");
         let now = now_unix_i64();
         let cap_jwt = mint_space_read_cap_jwt(
             &cap_sk,
