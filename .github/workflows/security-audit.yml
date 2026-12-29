@@ -4,14 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths:
-      - 'Cargo.toml'
-      - '**/Cargo.toml'
-      - 'Cargo.lock'
-      - '**/Cargo.lock'
-      - 'deny.toml'
-      - 'osv-scanner.toml'
-      - '.github/workflows/security-audit.yml'
   schedule:
     - cron: '0 9 * * 1'
   workflow_dispatch:
@@ -24,7 +16,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   CARGO_NET_RETRY: '10'
   GIT_HTTP_LOW_SPEED_LIMIT: '1000'
@@ -43,17 +34,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out sibling Petrel repository
+      - name: Prepare empty isolated workspace and check out pinned Petrel sibling
         run: |
           set -euo pipefail
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-audit.XXXXXX")"
+          cp -a . "${ws}/catbird-atproto"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
+          echo "CI_REPO=${ws}/catbird-atproto" >> "${GITHUB_ENV}"
 
       - name: Fetch jacquard from its GitHub mirror
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
 
       - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -64,6 +57,7 @@ jobs:
           tool: cargo-deny
 
       - name: Run cargo-deny policy check
+        working-directory: ${{ env.CI_REPO }}
         run: cargo-deny --workspace check
 
       - name: Install verified osv-scanner
@@ -77,4 +71,5 @@ jobs:
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
       - name: Run OSV-Scanner on Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
         run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml

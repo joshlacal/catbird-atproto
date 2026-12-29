@@ -17,6 +17,8 @@ name: Publish rustdoc
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - 'Scripts/build-docs-site.sh'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/checkout-siblings.sh'
       - '.github/workflows/rustdoc-pages.yml'
   workflow_dispatch:
 
@@ -39,15 +41,17 @@ jobs:
         with:
           path: catbird-atproto
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: joshlacal/Petrel
-          ref: bda23aaafbfed16454bc1f70c389302b42d8d1ae
-          path: Petrel
-          persist-credentials: false
+      - name: Prepare empty isolated workspace and check out pinned Petrel sibling
+        working-directory: catbird-atproto
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-rustdoc.XXXXXX")"
+          cp -a . "${ws}/catbird-atproto"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
+          echo "CI_REPO=${ws}/catbird-atproto" >> "${GITHUB_ENV}"
       - name: Install Rust toolchain
         shell: bash
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: |
           set -euo pipefail
           rustup install
@@ -59,14 +63,14 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the rustdoc site
         shell: bash
-        working-directory: catbird-atproto
+        working-directory: ${{ env.CI_REPO }}
         run: Scripts/build-docs-site.sh
       - name: Package the site for GitHub Pages
         shell: bash
         run: |
           set -euo pipefail
           # GitHub Pages takes one tar file in an artifact named github-pages.
-          tar -cf "$RUNNER_TEMP/artifact.tar" -C "catbird-atproto/_site" .
+          tar -cf "$RUNNER_TEMP/artifact.tar" -C "${CI_REPO}/_site" .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: github-pages
