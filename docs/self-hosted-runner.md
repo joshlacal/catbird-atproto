@@ -2,7 +2,7 @@
 
 **Ordinary contributors do not need to register a self-hosted runner.** All `pull_request` and `push` runs of `.github/workflows/mls-contracts.yml` (`contracts`) execute on GitHub-hosted `ubuntu-24.04` runners.
 
-Maintainers with write access may optionally run `.github/workflows/mls-contracts.yml` on a dedicated self-hosted runner via a trusted manual `workflow_dispatch` run.
+Maintainers with write access may optionally run `.github/workflows/mls-contracts.yml` on a dedicated self-hosted runner by manually dispatching the workflow from the default branch of `joshlacal/catbird-atproto`.
 
 ## Runner Selection & Default Fallback
 
@@ -10,8 +10,9 @@ Maintainers with write access may optionally run `.github/workflows/mls-contract
 - **Manual `workflow_dispatch` runs:** Default to `ubuntu-24.04` (`use_self_hosted: false`).
 - **Optional self-hosted execution:** Only activated when **all** of the following are true:
   1. The workflow is triggered manually via `workflow_dispatch` (trusted maintainer run).
-  2. The `use_self_hosted` workflow input is explicitly set to `true`.
-  3. The repository Actions variable `MLS_CONTRACTS_SELF_HOSTED_ENABLED` is set to `true`.
+  2. The selected ref is the default branch of `joshlacal/catbird-atproto`. Other branches, tags and forks use the hosted runner.
+  3. The `use_self_hosted` workflow input is explicitly set to `true`.
+  4. The repository Actions variable `MLS_CONTRACTS_SELF_HOSTED_ENABLED` is set to `true`.
 - **Fallback when absent:** If `MLS_CONTRACTS_SELF_HOSTED_ENABLED` is unset or not `'true'` (or `use_self_hosted` is `false`), the job automatically falls back to `ubuntu-24.04`.
 - **Dedicated runner labels:** `["self-hosted", "catbird-atproto-contracts"]` (never an unqualified `self-hosted` runner).
 - **Workflows always on GitHub-hosted runners:**
@@ -51,4 +52,4 @@ Install these tools on the machine hosting the dedicated runner:
    ./svc.sh install && ./svc.sh start
    ```
 5. In **Settings → Secrets and variables → Actions → Variables**, create the repository variable `MLS_CONTRACTS_SELF_HOSTED_ENABLED` with value `true`.
-6. Trigger **Actions → Validate MLS and Space contracts → Run workflow** with **Run on dedicated self-hosted runner** checked.
+6. Trigger **Actions → Validate MLS and Space contracts → Run workflow** on the default branch with **Run on dedicated self-hosted runner** checked.
