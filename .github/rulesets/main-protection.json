@@ -35,6 +35,9 @@
         "required_status_checks": [
           {
             "context": "contracts"
+          },
+          {
+            "context": "cargo-deny & OSV-Scanner"
           }
         ]
       }
