@@ -1,31 +1,33 @@
+use crate::capability::{MAX_COMPACT_JWT_BYTES, MAX_JTI_BYTES, SPACE_READ_CAP_TYP};
 use crate::{SpacesdError, SpacesdState};
-use atproto_spaces::http_signature::verify_credential_request;
-use atproto_spaces::signature_replay::check_presentation_replay;
-use atproto_spaces::tokens::{
-    inspect_untrusted_delegated_space_credential, verify_delegated_space_credential,
-    SpaceTokenClaims, SpaceVerifyingKey, CLIENT_ATTESTATION_JWT_TYP, CREDENTIAL_JWT_TYP,
-    DELEGATION_JWT_TYP, MAX_COMPACT_JWT_BYTES, MAX_JTI_BYTES,
-};
-use atproto_spaces::{is_valid_did, SpacesError, SPACE_READ_CAP_TYP};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use petrel_core::Did;
 use petrel_crypto::{
-    ATProtoKeyCurve, PublicKey as PetrelPublicKey, ServiceAuthAudience, ServiceAuthError,
+    ATProtoJWTVerificationKey, PublicKey as PetrelPublicKey, ServiceAuthAudience, ServiceAuthError,
     ServiceAuthMethodPolicy, ServiceAuthRequiredClaims, ServiceAuthVerifier,
     ServiceAuthVerifierConfig,
 };
+use petrel_spaces::{
+    check_presentation_replay, verify_http_signature_against_key, CredentialClaims, SpaceError,
+    CLIENT_ATTESTATION_JWT_TYP, CLOCK_SKEW_SECS, CREDENTIAL_JWT_TYP, DELEGATION_JWT_TYP,
+    MAX_CREDENTIAL_LIFETIME_SECS, MAX_HTTP_SIGNATURE_AGE_SECS, MAX_HTTP_SIGNATURE_SKEW_SECS,
+    MAX_NONCE_BYTES, SPACE_AUDIENCE_HEADER,
+};
 use rusqlite::{params, ErrorCode, Transaction};
 use serde::Deserialize;
-use std::future::Future;
-use std::pin::pin;
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
 use std::time::{Duration, UNIX_EPOCH};
 
 const OWNER_JWT_MAX_LIFETIME_SECS: i64 = 60;
 const OWNER_JWT_MAX_CLOCK_SKEW_SECS: i64 = 30;
 pub(crate) const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
+
+fn is_valid_did(did: &str) -> bool {
+    Did::parse(did).is_ok()
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedOwnerKey {
@@ -35,14 +37,14 @@ pub(crate) struct ResolvedOwnerKey {
 
 #[derive(Debug, Clone)]
 pub enum OwnerVerifyingKey {
-    Space(SpaceVerifyingKey),
+    Space(ATProtoJWTVerificationKey),
     Ed25519(EdVerifyingKey),
 }
 
 impl OwnerVerifyingKey {
     fn verify_raw(&self, alg: &str, signing_input: &[u8], sig_bytes: &[u8]) -> bool {
         match self {
-            Self::Space(vk) => vk.verify_raw(alg, signing_input, sig_bytes),
+            Self::Space(vk) => vk.verify(sig_bytes, signing_input, alg).unwrap_or(false),
             Self::Ed25519(vk) => {
                 if alg != "EdDSA" {
                     return false;
@@ -58,13 +60,7 @@ impl OwnerVerifyingKey {
 
     fn to_petrel_public_key(&self) -> Option<PetrelPublicKey> {
         match self {
-            Self::Space(SpaceVerifyingKey::P256(vk)) => {
-                PetrelPublicKey::from_sec1(ATProtoKeyCurve::P256, vk.to_sec1_bytes().as_ref()).ok()
-            }
-            Self::Space(SpaceVerifyingKey::K256(vk)) => {
-                PetrelPublicKey::from_sec1(ATProtoKeyCurve::Secp256k1, vk.to_sec1_bytes().as_ref())
-                    .ok()
-            }
+            Self::Space(vk) => vk.public_key().ok(),
             Self::Ed25519(_) => None,
         }
     }
@@ -359,7 +355,7 @@ async fn verify_owner_jwt(
     }
 
     // Spaces-specific owner proof path (`EdDSA`, `at+jwt`, or `atproto-space-delegation+jwt`),
-    // backed by `atproto_spaces::did_resolver::HttpDidResolver`.
+    // backed by `SpacesdState`'s bounded `RemoteOwnerKeyCache` and SSRF-hardened DID resolver.
     let payload_bytes = BASE64URL
         .decode(parts[1])
         .map_err(|e| SpacesdError::unauthorized("InvalidToken", format!("payload base64: {e}")))?;
@@ -747,7 +743,7 @@ async fn verify_with_owner_keys(
 async fn fetch_did_document_bytes(
     http_client: &reqwest::Client,
     url: String,
-) -> atproto_spaces::Result<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
     let mut resp = http_client
         .get(&url)
         .header(
@@ -756,20 +752,15 @@ async fn fetch_did_document_bytes(
         )
         .send()
         .await
-        .map_err(|e| SpacesError::DidResolution(format!("DID fetch: {e}")))?;
+        .map_err(|e| format!("DID fetch: {e}"))?;
     if !resp.status().is_success() {
-        return Err(SpacesError::DidResolution(format!(
-            "DID resolution HTTP {}",
-            resp.status().as_u16()
-        )));
+        return Err(format!("DID resolution HTTP {}", resp.status().as_u16()));
     }
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_DID_DOCUMENT_BYTES as u64)
     {
-        return Err(SpacesError::DidResolution(
-            "DID document exceeds 256 KiB".into(),
-        ));
+        return Err("DID document exceeds 256 KiB".to_string());
     }
     let initial_cap = resp
         .content_length()
@@ -777,15 +768,9 @@ async fn fetch_did_document_bytes(
         .map(|len| len.min(MAX_DID_DOCUMENT_BYTES))
         .unwrap_or(4096);
     let mut bytes = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| SpacesError::DidResolution(format!("DID body: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("DID body: {e}"))? {
         if bytes.len().saturating_add(chunk.len()) > MAX_DID_DOCUMENT_BYTES {
-            return Err(SpacesError::DidResolution(
-                "DID document exceeds 256 KiB".into(),
-            ));
+            return Err("DID document exceeds 256 KiB".to_string());
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -806,61 +791,330 @@ async fn resolve_remote_owner_keys(
         .await
 }
 
+fn normalize_did_fragment<'a>(expected_did: &str, id: &'a str) -> Option<&'a str> {
+    if id.starts_with('#') && id.len() > 1 {
+        return Some(id);
+    }
+    let rest = id.strip_prefix(expected_did)?;
+    if rest.starts_with('#') && rest.len() > 1 {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn push_ed25519_vm_keys(
+    frag: &str,
+    public_key_multibase: Option<&str>,
+    public_key_jwk: Option<&serde_json::Value>,
+    out: &mut Vec<ResolvedOwnerKey>,
+) {
+    if let Some(mb) = public_key_multibase {
+        if let Ok((_, raw)) = multibase::decode(mb) {
+            if raw.len() == 34 && raw[..2] == [0xed, 0x01] {
+                if let Ok(arr) = <[u8; 32]>::try_from(&raw[2..]) {
+                    if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
+                        out.push(ResolvedOwnerKey {
+                            kid: Some(frag.to_string()),
+                            key: OwnerVerifyingKey::Ed25519(vk),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(jwk) = public_key_jwk {
+        if jwk.get("crv").and_then(|v| v.as_str()) == Some("Ed25519") {
+            if let Some(x) = jwk.get("x").and_then(|v| v.as_str()) {
+                if let Ok(raw) = BASE64URL.decode(x) {
+                    if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                        if let Ok(vk) = EdVerifyingKey::from_bytes(&arr) {
+                            out.push(ResolvedOwnerKey {
+                                kid: Some(frag.to_string()),
+                                key: OwnerVerifyingKey::Ed25519(vk),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_ed25519_keys_from_did_doc(
+    expected_did: &str,
+    bytes: &[u8],
+    out: &mut Vec<ResolvedOwnerKey>,
+) {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WireDoc {
+        id: String,
+        #[serde(default)]
+        verification_method: Vec<WireVm>,
+        #[serde(default)]
+        authentication: Vec<WireAuthEntry>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireAuthEntry {
+        Ref(String),
+        Embedded(WireVm),
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WireVm {
+        id: String,
+        #[serde(default)]
+        public_key_multibase: Option<String>,
+        #[serde(default)]
+        public_key_jwk: Option<serde_json::Value>,
+    }
+
+    let Ok(doc) = serde_json::from_slice::<WireDoc>(bytes) else {
+        return;
+    };
+    if doc.id != expected_did {
+        return;
+    }
+
+    let mut auth_fragments = HashSet::new();
+    for entry in &doc.authentication {
+        match entry {
+            WireAuthEntry::Ref(reference) => {
+                if let Some(frag) = normalize_did_fragment(expected_did, reference) {
+                    auth_fragments.insert(frag.to_string());
+                }
+            }
+            WireAuthEntry::Embedded(vm) => {
+                if let Some(frag) = normalize_did_fragment(expected_did, &vm.id) {
+                    push_ed25519_vm_keys(
+                        frag,
+                        vm.public_key_multibase.as_deref(),
+                        vm.public_key_jwk.as_ref(),
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
+    for vm in &doc.verification_method {
+        let Some(frag) = normalize_did_fragment(expected_did, &vm.id) else {
+            continue;
+        };
+        if frag != "#atproto" && !auth_fragments.contains(frag) {
+            continue;
+        }
+        push_ed25519_vm_keys(
+            frag,
+            vm.public_key_multibase.as_deref(),
+            vm.public_key_jwk.as_ref(),
+            out,
+        );
+    }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, SpacesdError> {
+    let mut vals = headers.get_all(name).iter();
+    let Some(first) = vals.next() else {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            format!("missing {name} header"),
+        ));
+    };
+    if vals.next().is_some() {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            format!("duplicate {name} header"),
+        ));
+    }
+    first.to_str().map_err(|_| {
+        SpacesdError::unauthorized("InvalidSpaceSignature", format!("non-ASCII {name} header"))
+    })
+}
+
+fn joined_header_str(headers: &HeaderMap, name: &str) -> Result<String, SpacesdError> {
+    let mut parts = Vec::new();
+    for val in headers.get_all(name) {
+        let s = val.to_str().map_err(|_| {
+            SpacesdError::unauthorized("InvalidSpaceSignature", format!("non-ASCII {name} header"))
+        })?;
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            format!("missing {name} header"),
+        ));
+    }
+    Ok(parts.join(", "))
+}
+
+fn parse_delegated_credential_unverified(
+    raw_jwt: &str,
+) -> Result<(petrel_spaces::JwtHeader, CredentialClaims), SpacesdError> {
+    if raw_jwt.is_empty() || raw_jwt.len() > MAX_COMPACT_JWT_BYTES {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "empty or oversized credential JWT",
+        ));
+    }
+    let parts: Vec<&str> = raw_jwt.split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "malformed credential JWT",
+        ));
+    }
+    if parts[0].len() > 4096 || parts[1].len() > 4096 {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "oversized credential JWT segment",
+        ));
+    }
+    let hdr_bytes = BASE64URL.decode(parts[0]).map_err(|_| {
+        SpacesdError::unauthorized("InvalidSpaceSignature", "invalid credential header base64")
+    })?;
+    let payload_bytes = BASE64URL.decode(parts[1]).map_err(|_| {
+        SpacesdError::unauthorized("InvalidSpaceSignature", "invalid credential payload base64")
+    })?;
+    let hdr_obj: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&hdr_bytes)
+        .map_err(|_| {
+            SpacesdError::unauthorized("InvalidSpaceSignature", "malformed credential header JSON")
+        })?;
+    if ["jwk", "crit", "b64", "x5c", "jku"]
+        .iter()
+        .any(|k| hdr_obj.contains_key(*k))
+    {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "forbidden credential header parameter",
+        ));
+    }
+    let header: petrel_spaces::JwtHeader =
+        serde_json::from_value(hdr_obj.into()).map_err(|_| {
+            SpacesdError::unauthorized("InvalidSpaceSignature", "malformed credential header")
+        })?;
+    let claims: CredentialClaims = serde_json::from_slice(&payload_bytes).map_err(|_| {
+        SpacesdError::unauthorized("InvalidSpaceSignature", "malformed credential claims")
+    })?;
+    Ok((header, claims))
+}
+
+fn verify_self_issued_delegated_credential(
+    state: &SpacesdState,
+    raw_jwt: &str,
+    now_secs: i64,
+) -> Result<CredentialClaims, SpacesdError> {
+    let (header, claims) = parse_delegated_credential_unverified(raw_jwt)?;
+    if header.typ != CREDENTIAL_JWT_TYP {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "unexpected credential JWT typ",
+        ));
+    }
+    if claims.iss != state.service_did {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            format!(
+                "credential issuer {:?} != service DID {:?}",
+                claims.iss, state.service_did
+            ),
+        ));
+    }
+    if claims.jti.is_empty() || claims.jti.len() > MAX_JTI_BYTES {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "invalid credential jti",
+        ));
+    }
+    if claims.exp <= claims.iat
+        || claims.exp - claims.iat > MAX_CREDENTIAL_LIFETIME_SECS
+        || claims.iat > now_secs.saturating_add(CLOCK_SKEW_SECS)
+        || now_secs > claims.exp.saturating_add(CLOCK_SKEW_SECS)
+    {
+        return Err(SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "credential JWT outside validity window",
+        ));
+    }
+    if let Some(kid) = header.kid.as_deref() {
+        if kid != "#atproto" && kid != format!("{}#atproto", state.service_did) {
+            return Err(SpacesdError::unauthorized(
+                "InvalidSpaceSignature",
+                "unexpected credential JWT kid",
+            ));
+        }
+    }
+    let (signing_input, sig_b64) = raw_jwt.rsplit_once('.').ok_or_else(|| {
+        SpacesdError::unauthorized("InvalidSpaceSignature", "malformed credential JWT")
+    })?;
+    let sig_bytes = BASE64URL.decode(sig_b64).map_err(|_| {
+        SpacesdError::unauthorized(
+            "InvalidSpaceSignature",
+            "invalid credential signature base64",
+        )
+    })?;
+    let verify_key = ATProtoJWTVerificationKey::from_public_key(&state.signing_key.public_key());
+    let ok = verify_key
+        .verify(&sig_bytes, signing_input.as_bytes(), &header.alg)
+        .unwrap_or(false);
+    if !ok {
+        return Err(SpacesdError::from_spaces_error(
+            StatusCode::UNAUTHORIZED,
+            SpaceError::InvalidSignature,
+        ));
+    }
+    Ok(claims)
+}
+
 /// Authenticate a read request (`getRecord`, `listRecords`, `listWriters`, `getSpace`) using
-/// RFC 9421 PoP + `atproto-space-credential+jwt` verified against `state.service_did` via
-/// `atproto_spaces::tokens::verify_delegated_space_credential`.
+/// RFC 9421 PoP + `atproto-space-credential+jwt` verified against `state.signing_key`.
 pub(crate) async fn authenticate_read_credential(
     state: &SpacesdState,
     headers: &HeaderMap,
     expected_space_uri: &str,
     now_secs: u64,
-) -> Result<SpaceTokenClaims, SpacesdError> {
-    let auth_hdr = headers
-        .get(AUTHORIZATION)
-        .ok_or_else(|| {
-            SpacesdError::unauthorized("InvalidSpaceSignature", "missing Authorization header")
-        })?
-        .to_str()
-        .map_err(|_| {
-            SpacesdError::unauthorized("InvalidSpaceSignature", "non-ASCII Authorization header")
-        })?
-        .trim_matches([' ', '\t']);
+) -> Result<CredentialClaims, SpacesdError> {
+    let now_i64 = i64::try_from(now_secs).unwrap_or(i64::MAX);
+    let auth_raw = header_str(headers, AUTHORIZATION.as_str())?;
+    let auth_trimmed = auth_raw.trim_matches([' ', '\t']);
 
     let prefix = "atproto-space-credential ";
-    if auth_hdr.len() <= prefix.len() || !auth_hdr[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if auth_trimmed.len() <= prefix.len()
+        || !auth_trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
         return Err(SpacesdError::unauthorized(
             "InvalidSpaceSignature",
             "Authorization must use Atproto-Space-Credential scheme",
         ));
     }
-    let raw_jwt = auth_hdr[prefix.len()..].trim_matches([' ', '\t']);
+    let raw_jwt = auth_trimmed[prefix.len()..].trim_matches([' ', '\t']);
 
-    let (_, untrusted_claims) =
-        inspect_untrusted_delegated_space_credential(raw_jwt, &state.service_did, now_secs)
-            .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
-    let cnf_kid = untrusted_claims.cnf_kid.as_deref().ok_or_else(|| {
-        SpacesdError::unauthorized("InvalidSpaceSignature", "credential missing cnf.kid")
-    })?;
+    let (_, untrusted_claims) = parse_delegated_credential_unverified(raw_jwt)?;
+    let cnf_kid = &untrusted_claims.cnf.kid;
 
-    let verified_sig = verify_credential_request(headers, cnf_kid, now_secs)
-        .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
-    if verified_sig.audience_did != state.service_did {
-        return Err(SpacesdError::unauthorized(
-            "InvalidSpaceSignature",
-            format!(
-                "Atproto-Space-Audience {:?} != {:?}",
-                verified_sig.audience_did, state.service_did
-            ),
-        ));
-    }
+    let audience_raw = header_str(headers, SPACE_AUDIENCE_HEADER)?;
+    let sig_input_raw = joined_header_str(headers, "signature-input")?;
+    let sig_raw = joined_header_str(headers, "signature")?;
 
-    let claims = poll_ready_sync(verify_delegated_space_credential(
-        &verified_sig.credential_jwt,
+    let verified_sig = verify_http_signature_against_key(
+        auth_raw,
+        audience_raw,
+        &sig_input_raw,
+        &sig_raw,
         &state.service_did,
-        &state.self_key_resolver,
-        now_secs,
-    ))
+        cnf_kid,
+        now_i64,
+        MAX_HTTP_SIGNATURE_AGE_SECS,
+        MAX_HTTP_SIGNATURE_SKEW_SECS,
+        MAX_NONCE_BYTES,
+    )
     .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
+
+    let claims =
+        verify_self_issued_delegated_credential(state, &verified_sig.credential_jwt, now_i64)?;
 
     if claims.sub != expected_space_uri {
         return Err(SpacesdError::forbidden(
@@ -871,10 +1125,17 @@ pub(crate) async fn authenticate_read_credential(
 
     check_presentation_replay(
         &state.signature_replay_cache,
-        &claims,
-        &verified_sig,
-        now_secs,
+        &claims.iss,
+        verified_sig.nonce.as_deref(),
+        verified_sig.created,
+        verified_sig.expires,
+        claims.exp,
+        MAX_HTTP_SIGNATURE_AGE_SECS,
+        MAX_HTTP_SIGNATURE_SKEW_SECS,
+        CLOCK_SKEW_SECS,
+        now_i64,
     )
+    .await
     .map_err(|e| SpacesdError::from_spaces_error(StatusCode::UNAUTHORIZED, e))?;
 
     state
@@ -884,19 +1145,9 @@ pub(crate) async fn authenticate_read_credential(
     Ok(claims)
 }
 
-fn poll_ready_sync<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut fut = pin!(fut);
-    match fut.as_mut().poll(&mut cx) {
-        Poll::Ready(out) => out,
-        Poll::Pending => panic!("self_key_resolver unexpectedly yielded Poll::Pending"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atproto_spaces::did_resolver::parse_ed25519_auth_keys;
     use ed25519_dalek::SigningKey;
     use petrel_crypto::{P256Keypair, ServiceJWT, ServiceJWTMintOptions, ServiceJWTSigningKey};
     use serde_json::json;
@@ -909,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_ed25519_auth_keys_restricts_to_atproto_and_authentication() {
+    fn extract_ed25519_keys_restricts_to_atproto_and_authentication() {
         let did = "did:web:alice.example";
         let atproto_sk = SigningKey::from_bytes(&[0x01; 32]);
         let auth_ref_sk = SigningKey::from_bytes(&[0x02; 32]);
@@ -949,9 +1200,10 @@ mod tests {
             ]
         });
 
-        let keys = parse_ed25519_auth_keys(did, &serde_json::to_vec(&doc).unwrap());
+        let mut keys = Vec::new();
+        extract_ed25519_keys_from_did_doc(did, &serde_json::to_vec(&doc).unwrap(), &mut keys);
 
-        let kids: Vec<&str> = keys.iter().map(|(kid, _)| kid.as_str()).collect();
+        let kids: Vec<&str> = keys.iter().filter_map(|k| k.kid.as_deref()).collect();
         assert_eq!(kids.len(), 3);
         assert!(kids.contains(&"#atproto"));
         assert!(kids.contains(&"#auth-ref"));
@@ -987,11 +1239,10 @@ mod tests {
         let state = SpacesdState::new("did:web:spaces.catbird.blue", ":memory:").unwrap();
         let owner_did = "did:plc:aliceaaaaaaaaaaaaaaaaaaa";
         let keypair = P256Keypair::generate().unwrap();
-        let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(
-            &keypair.public_key().uncompressed_representation(),
-        )
-        .unwrap();
-        state.register_owner_space_key(owner_did, SpaceVerifyingKey::P256(vk));
+        state.register_owner_space_key(
+            owner_did,
+            ATProtoJWTVerificationKey::from_public_key(keypair.public_key()),
+        );
 
         let now = std::time::SystemTime::now();
         let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;

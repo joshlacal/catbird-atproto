@@ -131,12 +131,12 @@ jobs:
           if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
             exit 1
           fi
-      - name: Test the standalone Spaces service
+      - name: Test the standalone Spaces service and verify dependency isolation
         working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test --locked -p atproto-spacesd
           tree=$(cargo tree --locked -p atproto-spacesd -e normal,build)
-          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
+          if grep -E 'jacquard[- ]|catbird-atproto v|atproto-spaces v' <<< "$tree"; then
             exit 1
           fi
       - name: Compile the matching native client against this SDK
