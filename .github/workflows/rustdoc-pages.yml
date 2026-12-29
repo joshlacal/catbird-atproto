@@ -10,6 +10,16 @@ name: Publish rustdoc
   push:
     branches: [main]
   pull_request:
+    paths:
+      - '**/*.rs'
+      - 'Cargo.toml'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'Scripts/build-docs-site.sh'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/checkout-siblings.sh'
+      - '.github/workflows/rustdoc-pages.yml'
   workflow_dispatch:
 
 permissions:

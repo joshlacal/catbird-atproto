@@ -69,7 +69,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      security-events: write
     steps:
       - name: Checkout catbird-atproto
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,19 +80,10 @@ jobs:
         with:
           scan-type: 'config'
           scan-ref: './atproto-spacesd/Dockerfile'
-          format: 'sarif'
-          output: 'trivy-dockerfile-results.sarif'
+          format: 'table'
           version: 'v0.71.0'
           severity: 'CRITICAL,HIGH'
-          limit-severities-for-sarif: true
           exit-code: '1'
-
-      - name: Upload Trivy Dockerfile results to GitHub Security
-        if: ${{ (success() || failure()) && hashFiles('trivy-dockerfile-results.sarif') != '' }}
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
-        with:
-          sarif_file: 'trivy-dockerfile-results.sarif'
-          category: 'trivy-dockerfile-atproto-spacesd'
 
   build:
     name: Build & Push atproto-spacesd
@@ -164,7 +154,7 @@ jobs:
             atproto-spacesd:release-validate)"
           trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 30); do
-            status="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/health || true)"
+            status="$(curl --connect-timeout 1 --max-time 2 -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/health || true)"
             if [ "${status}" = "200" ]; then
               echo "atproto-spacesd /health returned HTTP 200"
               exit 0
@@ -254,7 +244,6 @@ jobs:
     permissions:
       contents: read
       packages: read
-      security-events: write
     steps:
       - name: Checkout catbird-atproto
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -272,20 +261,11 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ needs.build.outputs.image_ref }}
-          format: 'sarif'
-          output: 'trivy-image-results.sarif'
+          format: 'table'
           version: 'v0.71.0'
           ignore-unfixed: true
           severity: 'CRITICAL,HIGH'
-          limit-severities-for-sarif: true
           exit-code: '1'
-
-      - name: Upload Trivy container image results to GitHub Security
-        if: ${{ (success() || failure()) && hashFiles('trivy-image-results.sarif') != '' }}
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
-        with:
-          sarif_file: 'trivy-image-results.sarif'
-          category: 'trivy-image-atproto-spacesd'
 
   release:
     name: Publish GitHub Release

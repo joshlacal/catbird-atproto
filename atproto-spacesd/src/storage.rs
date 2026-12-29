@@ -251,15 +251,16 @@ mod tests {
         authorize_space_sync_inner, delete_account_data_inner, delete_record_inner,
         put_record_inner, register_capability_inner, revoke_capability_inner,
     };
-    use crate::{now_unix_i64, SpacesdDb, SpacesdState};
-    use atproto_spaces::kem::{encode_p256_did_key, P256SecretKey};
-    use atproto_spaces::{
-        derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
+    use crate::{
+        derive_space_read_capability_keypair, mint_space_read_cap_jwt, now_unix_i64,
+        SpaceReadCapClaims, SpacesdDb, SpacesdState,
     };
     use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
     use ed25519_dalek::{Signer as _, SigningKey};
-    use p256::elliptic_curve::Generate;
+    use p256::elliptic_curve::{sec1::ToSec1Point, Generate};
+    use p256::SecretKey as P256SecretKey;
+    use petrel_spaces::encode_p256_did_key;
     use serde_json::{json, Value};
 
     const ALICE: &str = "did:plc:alice00000000000000000000";
@@ -422,7 +423,13 @@ mod tests {
         .unwrap();
         let body = serde_json::to_vec(&json!({
             "space": space(did, name),
-            "credentialKey": encode_p256_did_key(&P256SecretKey::generate().public_key()),
+            "credentialKey": encode_p256_did_key(
+                P256SecretKey::generate()
+                    .public_key()
+                    .to_sec1_point(true)
+                    .as_bytes(),
+            )
+            .unwrap(),
             "capabilityProof": proof,
         }))
         .unwrap();
