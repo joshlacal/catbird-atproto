@@ -1,7 +1,7 @@
-use crate::{storage, SpacesdError};
-use atproto_spaces::lthash::{
+use crate::lthash::{
     compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
 };
+use crate::{storage, SpacesdError};
 use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -604,7 +604,7 @@ pub(crate) fn next_monotonic_tid(now_secs: u64, prev_rev: Option<&str>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atproto_spaces::lthash::{compute_inventory_element_hash, LtHash, LTHASH_BYTES};
+    use crate::lthash::{compute_inventory_element_hash, LtHash, STATE_BYTES as LTHASH_BYTES};
     use rusqlite::Connection;
 
     fn explain_plan(conn: &Connection, sql: &str) -> Vec<String> {
