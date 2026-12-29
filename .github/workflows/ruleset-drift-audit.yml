@@ -28,7 +28,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/sync-rulesets.py \
+          python3 .github/scripts/check-ruleset-drift.py \
             --repo "${GITHUB_REPOSITORY}" \
-            --ruleset-file .github/rulesets/main-protection.json \
-            --check
+            --ruleset-file .github/rulesets/main-protection.json

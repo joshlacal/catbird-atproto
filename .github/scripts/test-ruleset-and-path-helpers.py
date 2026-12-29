@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Unit tests for check-changed-paths.py and sync-rulesets.py."""
+"""Unit tests for check-changed-paths.py and check-ruleset-drift.py."""
 
 from __future__ import annotations
 
+import contextlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import textwrap
 import threading
 import unittest
+from unittest import mock
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -30,7 +34,7 @@ def _load_module(name: str, filename: str):
 
 
 check_paths = _load_module("check_changed_paths", "check-changed-paths.py")
-sync_rulesets = _load_module("sync_rulesets", "sync-rulesets.py")
+check_ruleset_drift = _load_module("check_ruleset_drift", "check-ruleset-drift.py")
 
 
 class PathFilterTests(unittest.TestCase):
@@ -89,14 +93,12 @@ class PathFilterTests(unittest.TestCase):
 
 
 class _MockGitHubState:
-    def __init__(self, rulesets: dict[int, dict], legacy_protection: bool = False) -> None:
+    def __init__(self, rulesets: dict[int, dict]) -> None:
         self.rulesets = rulesets
-        self.legacy_protection = legacy_protection
-        self.requests: list[tuple[str, str, dict | None]] = []
-        self.next_id = 100
+        self.requests: list[tuple[str, str]] = []
 
 
-def _make_handler(state: _MockGitHubState):
+def _make_readonly_handler(state: _MockGitHubState):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
@@ -110,17 +112,20 @@ def _make_handler(state: _MockGitHubState):
             if raw:
                 self.wfile.write(raw)
 
-        def _read_json(self) -> dict | None:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not length:
-                return None
-            return json.loads(self.rfile.read(length).decode("utf-8"))
+        def _reject_write(self, method: str) -> None:
+            state.requests.append((method, self.path))
+            self._send(405, {"message": f"Write method {method} is forbidden"})
 
         def do_GET(self) -> None:  # noqa: N802
-            state.requests.append(("GET", self.path, None))
+            state.requests.append(("GET", self.path))
             if self.path.startswith("/repos/owner/repo/rulesets?"):
                 summaries = [
-                    {"id": rid, "name": rs["name"], "target": rs["target"], "enforcement": rs["enforcement"]}
+                    {
+                        "id": rid,
+                        "name": rs["name"],
+                        "target": rs["target"],
+                        "enforcement": rs["enforcement"],
+                    }
                     for rid, rs in state.rulesets.items()
                 ]
                 self._send(200, summaries)
@@ -135,44 +140,21 @@ def _make_handler(state: _MockGitHubState):
             self._send(404, {"message": "Unknown route"})
 
         def do_POST(self) -> None:  # noqa: N802
-            payload = self._read_json()
-            state.requests.append(("POST", self.path, payload))
-            if self.path == "/repos/owner/repo/rulesets" and payload is not None:
-                rid = state.next_id
-                state.next_id += 1
-                stored = {**payload, "id": rid, "source_type": "Repository"}
-                state.rulesets[rid] = stored
-                self._send(201, stored)
-                return
-            self._send(404, {"message": "Unknown route"})
+            self._reject_write("POST")
 
         def do_PUT(self) -> None:  # noqa: N802
-            payload = self._read_json()
-            state.requests.append(("PUT", self.path, payload))
-            if self.path.startswith("/repos/owner/repo/rulesets/") and payload is not None:
-                rid = int(self.path.rsplit("/", 1)[-1])
-                if rid in state.rulesets:
-                    stored = {**payload, "id": rid, "source_type": "Repository"}
-                    state.rulesets[rid] = stored
-                    self._send(200, stored)
-                    return
-            self._send(404, {"message": "Unknown route"})
+            self._reject_write("PUT")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._reject_write("PATCH")
 
         def do_DELETE(self) -> None:  # noqa: N802
-            state.requests.append(("DELETE", self.path, None))
-            if self.path == "/repos/owner/repo/branches/main/protection":
-                if state.legacy_protection:
-                    state.legacy_protection = False
-                    self._send(204, None)
-                else:
-                    self._send(404, {"message": "Branch not protected"})
-                return
-            self._send(404, {"message": "Unknown route"})
+            self._reject_write("DELETE")
 
     return Handler
 
 
-class RulesetSyncTests(unittest.TestCase):
+class RulesetDriftCheckTests(unittest.TestCase):
     SAMPLE_SPEC = {
         "name": "Protect main",
         "target": "branch",
@@ -206,78 +188,141 @@ class RulesetSyncTests(unittest.TestCase):
         "bypass_actors": [],
     }
 
-    def _with_server(self, state: _MockGitHubState):
-        server = HTTPServer(("127.0.0.1", 0), _make_handler(state))
+    def _run_default_cli(
+        self,
+        state: _MockGitHubState,
+        spec: dict | None = None,
+    ) -> tuple[int, str, str]:
+        server = HTTPServer(("127.0.0.1", 0), _make_readonly_handler(state))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         url = f"http://127.0.0.1:{server.server_port}"
-        return server, sync_rulesets.GitHubClient(token="test-token", api_url=url)
-
-    def test_check_fails_when_missing_then_apply_creates_and_second_apply_is_noop(self):
-        state = _MockGitHubState(rulesets={})
-        server, client = self._with_server(state)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
         try:
-            rc = sync_rulesets.sync_ruleset(client, "owner/repo", self.SAMPLE_SPEC, check_only=True)
-            self.assertEqual(rc, 1)
-
-            rc = sync_rulesets.sync_ruleset(client, "owner/repo", self.SAMPLE_SPEC, check_only=False)
-            self.assertEqual(rc, 0)
-            self.assertEqual([m for m, _, _ in state.requests if m in ("POST", "PUT")], ["POST"])
-
-            # GitHub returns extra metadata and null integration_id on GET.
-            created = state.rulesets[100]
-            created["node_id"] = "RRS_123"
-            created["rules"][3]["parameters"]["required_status_checks"] = [
-                {"context": "cargo-deny & OSV-Scanner", "integration_id": None},
-                {"context": "contracts", "integration_id": None},
-            ]
-
-            rc = sync_rulesets.sync_ruleset(client, "owner/repo", self.SAMPLE_SPEC, check_only=True)
-            self.assertEqual(rc, 0)
-
-            rc = sync_rulesets.sync_ruleset(client, "owner/repo", self.SAMPLE_SPEC, check_only=False)
-            self.assertEqual(rc, 0)
-            # Still only the single initial POST; second apply was a no-op.
-            self.assertEqual([m for m, _, _ in state.requests if m in ("POST", "PUT")], ["POST"])
+            with tempfile.TemporaryDirectory() as tmpdir:
+                spec_path = Path(tmpdir) / "main-protection.json"
+                spec_path.write_text(
+                    json.dumps(spec if spec is not None else self.SAMPLE_SPEC),
+                    encoding="utf-8",
+                )
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    rc = check_ruleset_drift.main(
+                        [
+                            "--repo",
+                            "owner/repo",
+                            "--ruleset-file",
+                            str(spec_path),
+                            "--api-url",
+                            url,
+                            "--token",
+                            "test-token",
+                        ]
+                    )
+                return rc, stdout.getvalue(), stderr.getvalue()
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_drift_detected_and_updated_with_put_and_legacy_protection_removed(self):
+    def test_default_invocation_passes_when_in_sync_and_makes_only_get_requests(self):
+        live = json.loads(json.dumps(self.SAMPLE_SPEC))
+        live["id"] = 42
+        live["node_id"] = "RRS_123"
+        live["source_type"] = "Repository"
+        live["rules"][3]["parameters"]["required_status_checks"] = [
+            {"context": "cargo-deny & OSV-Scanner", "integration_id": None},
+            {"context": "contracts", "integration_id": None},
+        ]
+        state = _MockGitHubState(rulesets={42: live})
+
+        rc, stdout, stderr = self._run_default_cli(state)
+        self.assertEqual(rc, 0)
+        self.assertIn("OK: Ruleset 'Protect main' on owner/repo (id=42)", stdout)
+        self.assertEqual(stderr, "")
+        self.assertEqual(
+            state.requests,
+            [
+                ("GET", "/repos/owner/repo/rulesets?includes_parents=false"),
+                ("GET", "/repos/owner/repo/rulesets/42"),
+            ],
+        )
+
+    def test_default_invocation_reports_missing_ruleset_without_writing(self):
+        state = _MockGitHubState(rulesets={})
+
+        rc, stdout, stderr = self._run_default_cli(state)
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("DRIFT: Ruleset 'Protect main' does not exist on owner/repo.", stderr)
+        self.assertEqual(
+            state.requests,
+            [("GET", "/repos/owner/repo/rulesets?includes_parents=false")],
+        )
+        self.assertEqual(state.rulesets, {})
+
+    def test_default_invocation_reports_drift_without_writing(self):
         drifted = json.loads(json.dumps(self.SAMPLE_SPEC))
         drifted["id"] = 42
         drifted["rules"][3]["parameters"]["required_status_checks"] = [{"context": "contracts"}]
-        state = _MockGitHubState(rulesets={42: drifted}, legacy_protection=True)
-        server, client = self._with_server(state)
-        try:
-            rc = sync_rulesets.sync_ruleset(client, "owner/repo", self.SAMPLE_SPEC, check_only=True)
-            self.assertEqual(rc, 1)
+        before_snapshot = json.loads(json.dumps(drifted))
+        state = _MockGitHubState(rulesets={42: drifted})
 
-            rc = sync_rulesets.sync_ruleset(
-                client,
-                "owner/repo",
-                self.SAMPLE_SPEC,
-                check_only=False,
-                remove_legacy_branch_protection=True,
-            )
-            self.assertEqual(rc, 0)
-            self.assertFalse(state.legacy_protection)
-            methods = [m for m, _, _ in state.requests]
-            self.assertIn("PUT", methods)
-            self.assertIn("DELETE", methods)
+        rc, stdout, stderr = self._run_default_cli(state)
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("DRIFT: Ruleset 'Protect main' on owner/repo (id=42) differs", stderr)
+        self.assertIn("cargo-deny & OSV-Scanner", stderr)
+        self.assertEqual(
+            state.requests,
+            [
+                ("GET", "/repos/owner/repo/rulesets?includes_parents=false"),
+                ("GET", "/repos/owner/repo/rulesets/42"),
+            ],
+        )
+        self.assertEqual(state.rulesets[42], before_snapshot)
 
-            # Second removal handles 404 cleanly.
-            rc = sync_rulesets.sync_ruleset(
-                client,
-                "owner/repo",
-                self.SAMPLE_SPEC,
-                check_only=False,
-                remove_legacy_branch_protection=True,
+    def test_default_invocation_reports_duplicate_rulesets_without_writing(self):
+        first = json.loads(json.dumps(self.SAMPLE_SPEC))
+        first["id"] = 41
+        second = json.loads(json.dumps(self.SAMPLE_SPEC))
+        second["id"] = 42
+        state = _MockGitHubState(rulesets={41: first, 42: second})
+
+        rc, stdout, stderr = self._run_default_cli(state)
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("Multiple rulesets named 'Protect main'", stderr)
+        self.assertEqual(
+            state.requests,
+            [("GET", "/repos/owner/repo/rulesets?includes_parents=false")],
+        )
+
+    def test_cli_is_strictly_readonly_and_ignores_administration_token_env(self):
+        for forbidden_attr in (
+            "create_ruleset",
+            "update_ruleset",
+            "delete_legacy_branch_protection",
+        ):
+            self.assertFalse(hasattr(check_ruleset_drift.GitHubClient, forbidden_attr))
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"RULESET_SYNC_TOKEN": "should-not-be-used"}, clear=True),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = check_ruleset_drift.main(
+                [
+                    "--repo",
+                    "owner/repo",
+                    "--ruleset-file",
+                    str(RULESETS_DIR / "main-protection.json"),
+                ]
             )
-            self.assertEqual(rc, 0)
-        finally:
-            server.shutdown()
-            server.server_close()
+        self.assertEqual(rc, 2)
+        self.assertIn("GITHUB_TOKEN", stderr.getvalue())
 
 
 def _extract_contracts_aggregate_script(workflow_text: str) -> str:
@@ -323,7 +368,11 @@ class WorkflowInvariantsTests(unittest.TestCase):
         workflow_text = (WORKFLOWS_DIR / "mls-contracts.yml").read_text(encoding="utf-8")
         script = _extract_contracts_aggregate_script(workflow_text)
 
-        def run_gate(changes_result: str, code_changed: str, contracts_result: str) -> subprocess.CompletedProcess[str]:
+        def run_gate(
+            changes_result: str,
+            code_changed: str,
+            contracts_result: str,
+        ) -> subprocess.CompletedProcess[str]:
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "CHANGES_RESULT": changes_result,
@@ -357,21 +406,28 @@ class WorkflowInvariantsTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, f"Expected failure for code={bad_code!r}")
                 self.assertIn("Invalid or empty code output", proc.stderr)
 
-    def test_scheduled_drift_audit_is_readonly_and_separated_from_apply(self):
+    def test_ruleset_drift_audit_is_strictly_readonly_with_no_apply_workflow(self):
         self.assertFalse((WORKFLOWS_DIR / "ruleset-sync.yml").exists())
+        self.assertFalse((WORKFLOWS_DIR / "ruleset-apply.yml").exists())
+        self.assertFalse((SCRIPTS_DIR / "sync-rulesets.py").exists())
 
         audit_text = (WORKFLOWS_DIR / "ruleset-drift-audit.yml").read_text(encoding="utf-8")
         self.assertIn("schedule:", audit_text)
-        self.assertIn("--check", audit_text)
+        self.assertIn("check-ruleset-drift.py", audit_text)
+        self.assertIn("GITHUB_TOKEN", audit_text)
         self.assertNotIn("RULESET_SYNC_TOKEN", audit_text)
         self.assertNotIn("apply", audit_text.lower())
 
-        apply_text = (WORKFLOWS_DIR / "ruleset-apply.yml").read_text(encoding="utf-8")
-        self.assertIn("workflow_dispatch:", apply_text)
-        self.assertNotIn("schedule:", apply_text)
-        self.assertNotIn("pull_request:", apply_text)
-        self.assertNotIn("push:", apply_text)
-        self.assertIn("RULESET_SYNC_TOKEN", apply_text)
+        for workflow_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+            text = workflow_path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "RULESET_SYNC_TOKEN",
+                text,
+                f"Unexpected RULESET_SYNC_TOKEN reference in {workflow_path.name}",
+            )
+
+        cli_text = (SCRIPTS_DIR / "check-ruleset-drift.py").read_text(encoding="utf-8")
+        self.assertNotIn("RULESET_SYNC_TOKEN", cli_text)
 
     def test_required_security_audit_remains_unconditional(self):
         ruleset = json.loads((RULESETS_DIR / "main-protection.json").read_text(encoding="utf-8"))

@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
-"""Idempotent GitHub Rulesets sync and drift-detection CLI.
+"""Read-only GitHub Rulesets drift-detection CLI.
 
 Reads a committed repository ruleset JSON file (default:
-`.github/rulesets/main-protection.json`) and synchronizes it with GitHub via
-the Repository Rulesets REST API:
+`.github/rulesets/main-protection.json`) and compares it against the live
+ruleset on GitHub using read-only `GET` requests against the Repository
+Rulesets REST API:
 
-  - `--check`: Read-only drift audit. Exits 0 if the live ruleset matches the
-    committed JSON, or exits 1 with a unified diff (or missing-ruleset error).
-  - Default (apply): Creates the ruleset with `POST` if absent, updates it with
-    `PUT` if drifted, or exits 0 with no write if already in sync.
-  - `--remove-legacy-branch-protection`: After verifying the target ruleset is
-    active on GitHub, removes legacy branch protection on `main` via
-    `DELETE /repos/{owner}/{repo}/branches/main/protection` (treating HTTP 404
-    as already removed).
+  - Exits 0 if the live ruleset matches the committed JSON specification.
+  - Exits 1 with a unified diff (or missing-ruleset message) if the live
+    ruleset is missing or differs from the committed JSON specification.
+
+This script never creates, modifies, or deletes repository rulesets or branch
+protection settings.
 
 Authentication:
-  Reads a bearer token from `RULESET_SYNC_TOKEN`, `GITHUB_TOKEN`, or `--token`.
-  Note that GitHub's default `GITHUB_TOKEN` cannot create or edit repository
-  rulesets; apply mode requires a GitHub App installation token or fine-grained
-  PAT with `Administration: Read and write` permission.
+  Reads a bearer token from `--token` or `GITHUB_TOKEN`.
 """
 
 from __future__ import annotations
@@ -31,14 +27,13 @@ from pathlib import Path
 import sys
 from typing import Any
 import urllib.error
-import urllib.parse
 import urllib.request
 
 
 API_VERSION = "2022-11-28"
 DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_RULESET_FILE = Path(".github/rulesets/main-protection.json")
-USER_AGENT = "catbird-ruleset-sync/1.0"
+USER_AGENT = "catbird-ruleset-drift-check/1.0"
 
 
 class GitHubApiError(RuntimeError):
@@ -51,16 +46,13 @@ class GitHubApiError(RuntimeError):
 
 
 class GitHubClient:
+    """Strictly read-only GitHub REST API client (GET requests only)."""
+
     def __init__(self, token: str, api_url: str = DEFAULT_API_URL) -> None:
         self.token = token
         self.api_url = api_url.rstrip("/")
 
-    def request(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, Any] | None = None,
-    ) -> tuple[int, Any]:
+    def get_json(self, path: str) -> Any:
         url = f"{self.api_url}{path}"
         headers = {
             "Accept": "application/vnd.github+json",
@@ -68,53 +60,26 @@ class GitHubClient:
             "X-GitHub-Api-Version": API_VERSION,
             "User-Agent": USER_AGENT,
         }
-        data: bytes | None = None
-        if payload is not None:
-            data = json.dumps(payload).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = resp.read().decode("utf-8")
-                return resp.status, json.loads(raw) if raw.strip() else None
+                return json.loads(raw) if raw.strip() else None
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
-            raise GitHubApiError(method, url, exc.code, raw) from exc
+            raise GitHubApiError("GET", url, exc.code, raw) from exc
 
     def list_rulesets(self, repo: str) -> list[dict[str, Any]]:
-        _, data = self.request("GET", f"/repos/{repo}/rulesets?includes_parents=false")
+        data = self.get_json(f"/repos/{repo}/rulesets?includes_parents=false")
         if not isinstance(data, list):
             raise RuntimeError(f"Expected list from rulesets endpoint, got {type(data).__name__}")
         return data
 
     def get_ruleset(self, repo: str, ruleset_id: int) -> dict[str, Any]:
-        _, data = self.request("GET", f"/repos/{repo}/rulesets/{ruleset_id}")
+        data = self.get_json(f"/repos/{repo}/rulesets/{ruleset_id}")
         if not isinstance(data, dict):
             raise RuntimeError(f"Expected object from ruleset endpoint, got {type(data).__name__}")
         return data
-
-    def create_ruleset(self, repo: str, spec: dict[str, Any]) -> dict[str, Any]:
-        _, data = self.request("POST", f"/repos/{repo}/rulesets", payload=spec)
-        if not isinstance(data, dict):
-            raise RuntimeError(f"Expected object from create ruleset, got {type(data).__name__}")
-        return data
-
-    def update_ruleset(self, repo: str, ruleset_id: int, spec: dict[str, Any]) -> dict[str, Any]:
-        _, data = self.request("PUT", f"/repos/{repo}/rulesets/{ruleset_id}", payload=spec)
-        if not isinstance(data, dict):
-            raise RuntimeError(f"Expected object from update ruleset, got {type(data).__name__}")
-        return data
-
-    def delete_legacy_branch_protection(self, repo: str, branch: str = "main") -> bool:
-        encoded_branch = urllib.parse.quote(branch, safe="")
-        try:
-            self.request("DELETE", f"/repos/{repo}/branches/{encoded_branch}/protection")
-            return True
-        except GitHubApiError as exc:
-            if exc.status == 404:
-                return False
-            raise
 
 
 def _normalize_status_check(entry: dict[str, Any]) -> dict[str, Any]:
@@ -224,62 +189,33 @@ def find_ruleset_by_name(rulesets: list[dict[str, Any]], name: str) -> dict[str,
     return matches[0] if matches else None
 
 
-def sync_ruleset(
+def check_ruleset_drift(
     client: GitHubClient,
     repo: str,
     spec: dict[str, Any],
-    *,
-    check_only: bool = False,
-    remove_legacy_branch_protection: bool = False,
-    legacy_branch: str = "main",
 ) -> int:
     name = spec["name"]
     existing_summary = find_ruleset_by_name(client.list_rulesets(repo), name)
     desired_norm = normalize_ruleset(spec, reference_spec=spec)
 
     if existing_summary is None:
-        if check_only:
-            print(f"DRIFT: Ruleset {name!r} does not exist on {repo}.", file=sys.stderr)
-            return 1
-        created = client.create_ruleset(repo, spec)
-        print(f"Created ruleset {name!r} on {repo} (id={created.get('id')}, enforcement={created.get('enforcement')}).")
-        live_after = created
-    else:
-        ruleset_id = int(existing_summary["id"])
-        live_full = client.get_ruleset(repo, ruleset_id)
-        live_norm = normalize_ruleset(live_full, reference_spec=spec)
-        diff = format_diff(desired_norm, live_norm)
-        if not diff:
-            print(f"OK: Ruleset {name!r} on {repo} (id={ruleset_id}) matches committed specification.")
-            live_after = live_full
-        elif check_only:
-            print(f"DRIFT: Ruleset {name!r} on {repo} (id={ruleset_id}) differs from committed specification:", file=sys.stderr)
-            print(diff, file=sys.stderr, end="")
-            return 1
-        else:
-            updated = client.update_ruleset(repo, ruleset_id, spec)
-            print(f"Updated ruleset {name!r} on {repo} (id={ruleset_id}):")
-            print(diff, end="")
-            live_after = updated
+        print(f"DRIFT: Ruleset {name!r} does not exist on {repo}.", file=sys.stderr)
+        return 1
 
-    if remove_legacy_branch_protection:
-        if check_only:
-            print("Skipping legacy branch protection removal in --check mode.")
-        else:
-            if live_after.get("enforcement") != "active":
-                print(
-                    f"Refusing to remove legacy branch protection on {repo}:{legacy_branch}: "
-                    f"ruleset {name!r} enforcement is {live_after.get('enforcement')!r}, not 'active'.",
-                    file=sys.stderr,
-                )
-                return 1
-            removed = client.delete_legacy_branch_protection(repo, branch=legacy_branch)
-            if removed:
-                print(f"Removed legacy branch protection on {repo}:{legacy_branch}.")
-            else:
-                print(f"No legacy branch protection present on {repo}:{legacy_branch} (already clean).")
+    ruleset_id = int(existing_summary["id"])
+    live_full = client.get_ruleset(repo, ruleset_id)
+    live_norm = normalize_ruleset(live_full, reference_spec=spec)
+    diff = format_diff(desired_norm, live_norm)
+    if not diff:
+        print(f"OK: Ruleset {name!r} on {repo} (id={ruleset_id}) matches committed specification.")
+        return 0
 
-    return 0
+    print(
+        f"DRIFT: Ruleset {name!r} on {repo} (id={ruleset_id}) differs from committed specification:",
+        file=sys.stderr,
+    )
+    print(diff, file=sys.stderr, end="")
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -296,21 +232,6 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Path to ruleset JSON specification (default: {DEFAULT_RULESET_FILE}).",
     )
     parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Read-only drift detection mode; exit non-zero if live ruleset differs or is missing.",
-    )
-    parser.add_argument(
-        "--remove-legacy-branch-protection",
-        action="store_true",
-        help="Delete legacy branch protection on --legacy-branch after verifying ruleset is active.",
-    )
-    parser.add_argument(
-        "--legacy-branch",
-        default="main",
-        help="Branch name for --remove-legacy-branch-protection (default: main).",
-    )
-    parser.add_argument(
         "--api-url",
         default=os.environ.get("GITHUB_API_URL", DEFAULT_API_URL),
         help=f"GitHub REST API base URL (default: {DEFAULT_API_URL}).",
@@ -318,18 +239,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--token",
         default=None,
-        help="GitHub bearer token (defaults to $RULESET_SYNC_TOKEN then $GITHUB_TOKEN).",
+        help="GitHub bearer token (defaults to $GITHUB_TOKEN).",
     )
     args = parser.parse_args(argv)
 
     if not args.repo or "/" not in args.repo:
-        print("Error: --repo must be specified in 'owner/name' format (or set GITHUB_REPOSITORY).", file=sys.stderr)
+        print(
+            "Error: --repo must be specified in 'owner/name' format (or set GITHUB_REPOSITORY).",
+            file=sys.stderr,
+        )
         return 2
 
-    token = args.token or os.environ.get("RULESET_SYNC_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    token = args.token or os.environ.get("GITHUB_TOKEN")
     if not token:
         print(
-            "Error: Missing GitHub token. Set RULESET_SYNC_TOKEN (or GITHUB_TOKEN for --check).",
+            "Error: Missing GitHub token. Set GITHUB_TOKEN or pass --token.",
             file=sys.stderr,
         )
         return 2
@@ -341,14 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = json.loads(args.ruleset_file.read_text(encoding="utf-8"))
     client = GitHubClient(token=token, api_url=args.api_url)
     try:
-        return sync_ruleset(
-            client,
-            args.repo,
-            spec,
-            check_only=args.check,
-            remove_legacy_branch_protection=args.remove_legacy_branch_protection,
-            legacy_branch=args.legacy_branch,
-        )
+        return check_ruleset_drift(client, args.repo, spec)
     except (GitHubApiError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
