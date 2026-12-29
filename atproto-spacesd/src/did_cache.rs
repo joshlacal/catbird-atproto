@@ -1,13 +1,13 @@
 //! Bounded remote owner key caching, negative caching, per-DID singleflight
 //! deduplication, and global outbound concurrency limiting for `atproto-spacesd`.
 
-use crate::auth::{OwnerVerifyingKey, ResolvedOwnerKey, MAX_DID_DOCUMENT_BYTES};
-use crate::SpacesdError;
-use atproto_spaces::did_resolver::{
-    parse_ed25519_auth_keys, DidDocument, DEFAULT_PLC_DIRECTORY_URL,
+use crate::auth::{
+    extract_ed25519_keys_from_did_doc, OwnerVerifyingKey, ResolvedOwnerKey, MAX_DID_DOCUMENT_BYTES,
 };
-use atproto_spaces::did_url::did_resolution_url;
-use std::collections::{BTreeMap, HashMap};
+use crate::did_url::did_resolution_url;
+use crate::SpacesdError;
+use petrel_spaces::{extract_signing_key, SpaceDidDocument, DEFAULT_PLC_DIRECTORY_URL};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -452,7 +452,7 @@ impl RemoteOwnerKeyResolver {
     ) -> ResolveResult
     where
         F: FnOnce(String) -> Fut,
-        Fut: Future<Output = atproto_spaces::Result<Vec<u8>>>,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
     {
         // Fast path: check positive/negative caches before acquiring inflight lock.
         {
@@ -606,32 +606,23 @@ fn parse_owner_keys_from_did_doc(did: &str, bytes: &[u8]) -> Result<Vec<Resolved
     if bytes.len() > MAX_DID_DOCUMENT_BYTES {
         return Err("DID document exceeds 256 KiB".to_string());
     }
-    let ed25519_keys = parse_ed25519_auth_keys(did, bytes);
-    let doc = match DidDocument::parse_json(did, bytes) {
-        Ok(doc) => doc,
-        Err(_) if !ed25519_keys.is_empty() => DidDocument {
-            id: did.to_string(),
-            atproto_key: None,
-            atproto_kem_did_key: None,
-            services: BTreeMap::new(),
-        },
-        Err(err) => return Err(err.to_string()),
-    };
-
     let mut keys = Vec::new();
-    if let Some(k) = doc.atproto_key {
-        keys.push(ResolvedOwnerKey {
-            kid: Some("#atproto".to_string()),
-            key: OwnerVerifyingKey::Space(k),
-        });
+    let doc_res = SpaceDidDocument::from_json_bytes(bytes);
+    if let Ok(doc) = &doc_res {
+        if doc.id.as_str() == did {
+            if let Ok(k) = extract_signing_key(doc, "#atproto") {
+                keys.push(ResolvedOwnerKey {
+                    kid: Some("#atproto".to_string()),
+                    key: OwnerVerifyingKey::Space(k),
+                });
+            }
+        }
     }
-    for (frag, vk) in ed25519_keys {
-        keys.push(ResolvedOwnerKey {
-            kid: Some(frag),
-            key: OwnerVerifyingKey::Ed25519(vk),
-        });
-    }
+    extract_ed25519_keys_from_did_doc(did, bytes, &mut keys);
     if keys.is_empty() {
+        if let Err(err) = doc_res {
+            return Err(err.to_string());
+        }
         return Err("DID document contains no supported verification key".to_string());
     }
     Ok(keys)
@@ -640,20 +631,14 @@ fn parse_owner_keys_from_did_doc(did: &str, bytes: &[u8]) -> Result<Vec<Resolved
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atproto_spaces::kem::encode_p256_did_key;
-    use atproto_spaces::tokens::{SpaceSigningKey, SpaceVerifyingKey};
-    use atproto_spaces::SpacesError;
+    use petrel_crypto::ATProtoJWTVerificationKey;
+    use petrel_spaces::SigningKeyPair;
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
 
-    fn sample_did_doc_bytes(did: &str, sk: &SpaceSigningKey) -> Vec<u8> {
-        let pk_multibase = match sk.verifying_key() {
-            SpaceVerifyingKey::P256(vk) => {
-                let dk = encode_p256_did_key(&p256::PublicKey::from(&vk));
-                dk.strip_prefix("did:key:").unwrap().to_string()
-            }
-            _ => unreachable!(),
-        };
+    fn sample_did_doc_bytes(did: &str, sk: &SigningKeyPair) -> Vec<u8> {
+        let dk = sk.did_key().unwrap();
+        let pk_multibase = dk.strip_prefix("did:key:").unwrap().to_string();
         serde_json::to_vec(&json!({
             "id": did,
             "verificationMethod": [{
@@ -667,10 +652,12 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_resolved_keys(sk: &SpaceSigningKey) -> Arc<Vec<ResolvedOwnerKey>> {
+    fn sample_resolved_keys(sk: &SigningKeyPair) -> Arc<Vec<ResolvedOwnerKey>> {
         Arc::new(vec![ResolvedOwnerKey {
             kid: Some("#atproto".to_string()),
-            key: OwnerVerifyingKey::Space(sk.verifying_key()),
+            key: OwnerVerifyingKey::Space(ATProtoJWTVerificationKey::from_public_key(
+                &sk.public_key(),
+            )),
         }])
     }
 
@@ -680,7 +667,7 @@ mod tests {
             RemoteOwnerKeyResolverConfig::default(),
         ));
         let did = "did:web:burst.example";
-        let sk = SpaceSigningKey::random_p256();
+        let sk = SigningKeyPair::generate_p256().unwrap();
         let doc_bytes = Arc::new(sample_did_doc_bytes(did, &sk));
         let fetch_calls = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(50));
@@ -735,7 +722,7 @@ mod tests {
             let active = Arc::clone(&active);
             let max_observed = Arc::clone(&max_observed);
             let did = format!("did:web:slow-{i}.example");
-            let sk = SpaceSigningKey::random_p256();
+            let sk = SigningKeyPair::generate_p256().unwrap();
             let doc_bytes = sample_did_doc_bytes(&did, &sk);
             handles.push(tokio::spawn(async move {
                 let start = Instant::now();
@@ -795,7 +782,7 @@ mod tests {
             let res = resolver
                 .resolve_with(did_timeout, false, |_| async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(SpacesError::DidResolution("request timed out".into()))
+                    Err("request timed out".to_string())
                 })
                 .await;
             assert!(res.is_err());
@@ -811,7 +798,7 @@ mod tests {
             let res = resolver
                 .resolve_with(did_status, false, |_| async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(SpacesError::DidResolution("DID resolution HTTP 404".into()))
+                    Err("DID resolution HTTP 404".to_string())
                 })
                 .await;
             assert!(res.is_err());
@@ -866,7 +853,7 @@ mod tests {
         let t0 = Instant::now();
 
         let owner_did = "did:web:verified-owner.example";
-        let owner_sk = SpaceSigningKey::random_p256();
+        let owner_sk = SigningKeyPair::generate_p256().unwrap();
         let owner_keys = sample_resolved_keys(&owner_sk);
 
         // Fetch owner -> lands in probationary, then promote after signature verification.
@@ -879,7 +866,7 @@ mod tests {
         assert!(!cache.is_in_probationary(owner_did));
 
         // Flood 2,000 distinct unauthenticated DIDs into probationary.
-        let flood_sk = SpaceSigningKey::random_p256();
+        let flood_sk = SigningKeyPair::generate_p256().unwrap();
         let flood_keys = sample_resolved_keys(&flood_sk);
         for i in 0..2_000 {
             let did = format!("did:web:flood-{i}.example");
@@ -904,7 +891,7 @@ mod tests {
         };
         let resolver = RemoteOwnerKeyResolver::new(config);
         let did = "did:web:cooldown.example";
-        let sk = SpaceSigningKey::random_p256();
+        let sk = SigningKeyPair::generate_p256().unwrap();
         let doc_bytes = sample_did_doc_bytes(did, &sk);
         let calls = Arc::new(AtomicUsize::new(0));
 
@@ -931,7 +918,7 @@ mod tests {
                 let calls = Arc::clone(&calls);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(SpacesError::DidResolution("DID resolution HTTP 503".into()))
+                    Err("DID resolution HTTP 503".to_string())
                 }
             })
             .await;
@@ -945,7 +932,7 @@ mod tests {
                 let calls = Arc::clone(&calls);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(SpacesError::DidResolution("should not be called".into()))
+                    Err("should not be called".to_string())
                 }
             })
             .await
@@ -976,7 +963,7 @@ mod tests {
                 let calls = Arc::clone(&calls);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(SpacesError::DidResolution("should not be called".into()))
+                    Err("should not be called".to_string())
                 }
             })
             .await
@@ -1006,7 +993,7 @@ mod tests {
                 let _ = resolver
                     .resolve_with(&did, false, |_| async move {
                         started.notify_one();
-                        std::future::pending::<atproto_spaces::Result<Vec<u8>>>().await
+                        std::future::pending::<Result<Vec<u8>, String>>().await
                     })
                     .await;
             }));

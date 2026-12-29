@@ -5,14 +5,13 @@
 //! records exist nowhere else. [`ServiceConfig::from_env_with`] therefore refuses to start such a
 //! process without key files and a database file.
 
-use crate::{SpacesdDb, SpacesdError, SpacesdState, StorageLimits};
-use atproto_spaces::is_atproto_did;
-use atproto_spaces::kem::P256SecretKey;
-use atproto_spaces::tokens::{SpaceSigningKey, ATPROTO_KEY_ID};
+use crate::{is_atproto_did, SpacesdDb, SpacesdError, SpacesdState, StorageLimits};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use p256::SecretKey as P256SecretKey;
+use petrel_spaces::SigningKeyPair;
 use serde_json::json;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -137,12 +136,11 @@ impl ServiceConfig {
             .service_did
             .unwrap_or_else(|| format!("did:web:127.0.0.1%3A{}", local_addr.port()));
         let mut state = match self.keys {
-            Some((signing, kem)) => SpacesdState::with_keys(
-                service_did,
-                SpaceSigningKey::from_p256_secret(&signing, ATPROTO_KEY_ID),
-                kem,
-                self.db,
-            )?,
+            Some((signing, kem)) => {
+                let signing_key = SigningKeyPair::from_p256_bytes(&signing.to_bytes())
+                    .map_err(|e| SpacesdError::Config(format!("invalid P-256 signing key: {e}")))?;
+                SpacesdState::with_keys(service_did, signing_key, kem, self.db)?
+            }
             None => SpacesdState::new(service_did, self.db)?,
         };
         state.set_storage_limits(self.storage_limits);
@@ -390,12 +388,10 @@ mod tests {
         for _ in 0..2 {
             let state = load(&settings).unwrap().into_state(addr).unwrap();
             assert_eq!(
-                state.signing_key.verifying_key(),
-                SpaceSigningKey::from_p256_secret(
-                    &P256SecretKey::from_slice(&SIGNING).unwrap(),
-                    ATPROTO_KEY_ID
-                )
-                .verifying_key()
+                state.signing_key.public_key(),
+                SigningKeyPair::from_p256_bytes(&SIGNING)
+                    .unwrap()
+                    .public_key()
             );
             assert_eq!(state.kem_key, P256SecretKey::from_slice(&KEM).unwrap());
             assert_eq!(
