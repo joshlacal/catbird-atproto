@@ -20,8 +20,83 @@ env:
   PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
 
 jobs:
+  test:
+    name: Test atproto-spaces & atproto-spacesd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_NET_RETRY: '10'
+      GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+      GIT_HTTP_LOW_SPEED_TIME: '60'
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Petrel sibling repository
+        run: |
+          set -euo pipefail
+          git init -q ../Petrel
+          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
+          git -C ../Petrel checkout -q FETCH_HEAD
+
+      - name: Fetch jacquard from its GitHub mirror
+        run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup install
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          rustup default "${toolchain}"
+
+      - name: Run atproto-spaces and atproto-spacesd tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p atproto-spaces
+          cargo test --locked -p atproto-spacesd
+
+  security-scan-config:
+    name: Security Scanning (Dockerfile)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Trivy Dockerfile misconfiguration scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'config'
+          scan-ref: './atproto-spacesd/Dockerfile'
+          format: 'sarif'
+          output: 'trivy-dockerfile-results.sarif'
+          version: 'v0.71.0'
+          severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Upload Trivy Dockerfile results to GitHub Security
+        if: ${{ (success() || failure()) && hashFiles('trivy-dockerfile-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
+        with:
+          sarif_file: 'trivy-dockerfile-results.sarif'
+          category: 'trivy-dockerfile-atproto-spacesd'
+
   build:
     name: Build & Push atproto-spacesd
+    needs: [test, security-scan-config]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -120,6 +195,31 @@ jobs:
               run: $run}' > release/atproto-spacesd-release-manifest.json
           cat release/atproto-spacesd-release-manifest.json
 
+      - name: Smoke test atproto-spacesd /health endpoint
+        env:
+          IMAGE_REF: ${{ steps.image_ref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d \
+            -p 127.0.0.1:4100:4100 \
+            -e SPACESD_BIND=0.0.0.0:4100 \
+            "${IMAGE_REF}")"
+          cleanup() {
+            docker rm -f "${cid}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            status="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/health || true)"
+            if [ "${status}" = "200" ]; then
+              echo "atproto-spacesd /health returned HTTP 200"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: atproto-spacesd /health did not return HTTP 200 within 30s" >&2
+          docker logs "${cid}" >&2 || true
+          exit 1
+
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -135,11 +235,53 @@ jobs:
             release/atproto-spacesd-release-manifest.json
             release/atproto-spacesd.sbom.spdx.json
 
+  security-scan-image:
+    name: Security Scanning (Container Image)
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Trivy container image vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ needs.build.outputs.image_ref }}
+          format: 'sarif'
+          output: 'trivy-image-results.sarif'
+          version: 'v0.71.0'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Upload Trivy container image results to GitHub Security
+        if: ${{ (success() || failure()) && hashFiles('trivy-image-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
+        with:
+          sarif_file: 'trivy-image-results.sarif'
+          category: 'trivy-image-atproto-spacesd'
+
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [build, security-scan-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: read
