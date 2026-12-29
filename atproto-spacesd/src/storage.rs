@@ -102,12 +102,17 @@ fn refund_trigger_sql(spec: &ChargedTable) -> String {
     )
 }
 
-/// Create `space_bulk_delete_owners` and install refund triggers that skip per-row updates while
-/// an owner is being deleted in chunks.
+/// Create `space_bulk_delete_owners` and `space_pending_account_deletions`, and install refund
+/// triggers that skip per-row updates while an owner is being deleted in chunks.
 pub(crate) fn create_bulk_delete_support(conn: &Connection) -> Result<(), SpacesdError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS space_bulk_delete_owners (
              owner_did TEXT PRIMARY KEY
+         ) WITHOUT ROWID;
+
+         CREATE TABLE IF NOT EXISTS space_pending_account_deletions (
+             owner_did TEXT PRIMARY KEY,
+             request_iat INTEGER NOT NULL
          ) WITHOUT ROWID;",
     )?;
     for spec in &CHARGED_TABLES {
@@ -136,6 +141,11 @@ pub(crate) fn create_storage_accounting(conn: &Connection) -> Result<(), Spacesd
 
          CREATE TABLE IF NOT EXISTS space_bulk_delete_owners (
              owner_did TEXT PRIMARY KEY
+         ) WITHOUT ROWID;
+
+         CREATE TABLE IF NOT EXISTS space_pending_account_deletions (
+             owner_did TEXT PRIMARY KEY,
+             request_iat INTEGER NOT NULL
          ) WITHOUT ROWID;",
     )?;
 
@@ -238,18 +248,27 @@ pub(crate) fn within_storage_limits<T>(
     Ok(changed)
 }
 
-/// Record the deletion tombstone for `owner_did` before removing its rows.
+/// Record the deletion tombstone and durable in-progress marker for `owner_did` before removing
+/// its rows in batches.
 ///
-/// `request_iat` is when the account's own server signed the deletion request. It is kept until
-/// every request signed by then has expired, so that a delayed write cannot bring data back —
-/// including between chunks of a multi-transaction deletion.
-pub(crate) fn record_account_deletion(
+/// `request_iat` is when the account's own server signed the deletion request. It is kept in
+/// `space_account_deletions` until every request signed by then has expired, so that a delayed
+/// write cannot bring data back. `space_pending_account_deletions` is kept until every Space row
+/// for `owner_did` has been deleted, preventing newer writes from succeeding between chunks and
+/// then being silently removed, and enabling resumption across process restarts.
+pub(crate) fn begin_account_deletion(
     conn: &Connection,
     owner_did: &str,
     request_iat: i64,
 ) -> Result<(), SpacesdError> {
     conn.execute(
         "INSERT INTO space_account_deletions (owner_did, request_iat) VALUES (?1, ?2)
+             ON CONFLICT (owner_did) DO UPDATE
+                 SET request_iat = max(request_iat, excluded.request_iat)",
+        params![owner_did, request_iat],
+    )?;
+    conn.execute(
+        "INSERT INTO space_pending_account_deletions (owner_did, request_iat) VALUES (?1, ?2)
              ON CONFLICT (owner_did) DO UPDATE
                  SET request_iat = max(request_iat, excluded.request_iat)",
         params![owner_did, request_iat],
@@ -312,13 +331,24 @@ fn delete_charged_chunk(
 /// the caller's write transaction, applying at most one usage update each to `space_account_usage`
 /// and `space_total_usage`.
 ///
-/// Returns `Ok(true)` once all five tables have zero matching rows and `space_account_usage` has
-/// been cleaned up (when `stored_bytes <= 0`).
+/// Only runs while `owner_did` is durably marked in `space_pending_account_deletions`, preventing
+/// a trailing concurrent deletion task from removing post-deletion writes. Returns `Ok(true)` once
+/// all five tables have zero matching rows, `space_account_usage` has been cleaned up (when
+/// `stored_bytes <= 0`), and `owner_did` has been removed from `space_pending_account_deletions`.
 pub(crate) fn delete_account_data_chunk(
     conn: &Connection,
     owner_did: &str,
     batch_size: usize,
 ) -> Result<bool, SpacesdError> {
+    let is_pending: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM space_pending_account_deletions WHERE owner_did = ?1)",
+        )?
+        .query_row(params![owner_did], |row| row.get(0))?;
+    if !is_pending {
+        return Ok(true);
+    }
+
     // Every Space URI of this account starts with `at:space/{did}/`, and `0` is the character after
     // `/`, so this range holds the account's Spaces and nobody else's.
     let first = format!("at:space/{owner_did}/");
@@ -412,6 +442,10 @@ pub(crate) fn delete_account_data_chunk(
             "DELETE FROM space_account_usage WHERE owner_did = ?1 AND stored_bytes <= 0",
             params![owner_did],
         )?;
+        conn.execute(
+            "DELETE FROM space_pending_account_deletions WHERE owner_did = ?1",
+            params![owner_did],
+        )?;
         Ok(true)
     } else {
         Ok(false)
@@ -442,7 +476,54 @@ pub(crate) async fn delete_account_data_in_batches(
     }
 }
 
-/// Refuse a request that was signed no later than the account's last deletion.
+/// List all accounts whose chunked deletion was interrupted before completion.
+pub(crate) fn pending_account_deletions(conn: &Connection) -> Result<Vec<String>, SpacesdError> {
+    let mut stmt = conn
+        .prepare("SELECT owner_did FROM space_pending_account_deletions ORDER BY owner_did ASC")?;
+    let owners = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(owners)
+}
+
+/// Resume and finish every interrupted account deletion in bounded write transactions so unrelated
+/// accounts remain writable during recovery. Returns the number of pending accounts processed.
+pub(crate) async fn resume_pending_account_deletions(
+    db: &DbPool,
+    batch_size: usize,
+) -> Result<usize, SpacesdError> {
+    let owners = db.read(pending_account_deletions).await?;
+    let count = owners.len();
+    for owner_did in owners {
+        delete_account_data_in_batches(db, &owner_did, batch_size).await?;
+    }
+    Ok(count)
+}
+
+/// Refuse writes for an account whose whole-account deletion is still draining in batches.
+///
+/// Unrelated accounts are unaffected and remain writable between deletion chunks.
+pub(crate) fn ensure_no_account_deletion_in_progress(
+    conn: &Connection,
+    owner_did: &str,
+) -> Result<(), SpacesdError> {
+    let in_progress: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM space_pending_account_deletions WHERE owner_did = ?1)",
+        )?
+        .query_row(params![owner_did], |row| row.get(0))?;
+    if in_progress {
+        return Err(SpacesdError::Http {
+            status: StatusCode::CONFLICT,
+            code: "AccountDeletionInProgress",
+            message: "account data deletion is in progress; retry after deletion completes".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a request that was signed no later than the account's last deletion, or while a
+/// whole-account deletion for `owner_did` is still in progress.
 pub(crate) fn ensure_signed_after_deletion(
     conn: &Connection,
     owner_did: &str,
@@ -458,7 +539,7 @@ pub(crate) fn ensure_signed_after_deletion(
             "owner JWT was issued before this account's data was deleted",
         ));
     }
-    Ok(())
+    ensure_no_account_deletion_in_progress(conn, owner_did)
 }
 
 #[cfg(test)]
@@ -1173,12 +1254,13 @@ mod tests {
         let now = now_unix_i64();
         let delete_iat = now - 5;
 
-        // Simulate transaction 1 (tombstone recorded) followed by a single partial chunk before a crash.
+        // Simulate transaction 1 (tombstone + durable in-progress state) followed by a single
+        // partial chunk before a crash.
         state
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                record_account_deletion(&tx, ALICE, delete_iat)?;
+                begin_account_deletion(&tx, ALICE, delete_iat)?;
                 tx.commit()?;
                 Ok(())
             })
@@ -1197,12 +1279,16 @@ mod tests {
             .unwrap();
         assert!(!done, "first small chunk should leave remaining rows");
 
-        // Mid-deletion invariants: accounting is exact and bulk guard is clean.
+        // Mid-deletion invariants: accounting is exact, bulk guard is clean, and pending state is durable.
         assert_eq!(bulk_delete_owners_count(&state).await, 0);
+        assert_eq!(
+            state.db.read(pending_account_deletions).await.unwrap(),
+            vec![ALICE.to_string()]
+        );
         assert_usage_matches_rows(&state).await;
         assert!(usage(&state, ALICE).await > 0);
 
-        // Delayed writes signed at or before delete_iat are already rejected between chunks.
+        // Delayed writes signed at or before delete_iat are rejected with InvalidToken.
         let delayed_headers = signed_at(&state, ALICE, "putRecord", delete_iat);
         assert_eq!(
             outcome(
@@ -1211,17 +1297,53 @@ mod tests {
             Err((StatusCode::UNAUTHORIZED, "InvalidToken"))
         );
 
-        // Retrying deletion finishes cleanly.
+        // Newer same-owner writes arriving between batches are rejected with Conflict so they can
+        // never succeed and then be silently removed by subsequent chunks.
+        let in_progress = Err((StatusCode::CONFLICT, "AccountDeletionInProgress"));
+        let newer_put = signed_at(&state, ALICE, "putRecord", now);
+        assert_eq!(
+            outcome(
+                put_record_inner(&state, &newer_put, &put_body(ALICE, "fresh", "r1", 200)).await
+            ),
+            in_progress
+        );
+        let newer_del = signed_at(&state, ALICE, "deleteRecord", now);
+        let del_body = serde_json::to_vec(&json!({
+            "space": space(ALICE, "a"),
+            "repo": ALICE,
+            "collection": COLLECTION,
+            "rkey": "r0",
+        }))
+        .unwrap();
+        assert_eq!(
+            outcome(delete_record_inner(&state, &newer_del, &del_body).await),
+            in_progress
+        );
+        assert_eq!(
+            capability(&state, ALICE, "fresh", 15, true).await,
+            in_progress
+        );
+        assert_eq!(capability(&state, ALICE, "a", 5, false).await, in_progress);
+        // Unrelated owner remains writable between batches.
+        put(&state, BOB, "b", "r2", 100).await.unwrap();
+
+        // Resuming deletion finishes cleanly and clears the pending marker.
         delete_account_data_in_batches(&state.db, ALICE, 7)
             .await
             .unwrap();
         assert_eq!(rows(&state, ALICE).await, [0; 5]);
         assert!(!has_account_usage_row(&state, ALICE).await);
         assert_eq!(bulk_delete_owners_count(&state).await, 0);
+        assert!(state
+            .db
+            .read(pending_account_deletions)
+            .await
+            .unwrap()
+            .is_empty());
         assert_usage_matches_rows(&state).await;
 
-        // If a new write signed after delete_iat arrives and stored_bytes > 0 when final cleanup
-        // runs, space_account_usage must be preserved.
+        // Once deletion finishes, a new write signed after delete_iat succeeds, persists, and is
+        // immune to any trailing delete_account_data_chunk call.
         let fresh_headers = signed_at(&state, ALICE, "putRecord", now);
         outcome(
             put_record_inner(&state, &fresh_headers, &put_body(ALICE, "fresh", "r1", 200)).await,
@@ -1229,20 +1351,209 @@ mod tests {
         .unwrap();
         let fresh_usage = usage(&state, ALICE).await;
         assert!(fresh_usage > 0);
-        state
+        let trailing_done = state
             .db
             .write(|conn| {
-                conn.execute(
-                    "DELETE FROM space_account_usage WHERE owner_did = ?1 AND stored_bytes <= 0",
-                    params![ALICE],
-                )?;
-                Ok(())
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let done = delete_account_data_chunk(&tx, ALICE, 7)?;
+                tx.commit()?;
+                Ok(done)
             })
             .await
             .unwrap();
+        assert!(trailing_done);
+        assert_eq!(rows(&state, ALICE).await, [1, 1, 1, 0, 0]);
         assert!(has_account_usage_row(&state, ALICE).await);
         assert_eq!(usage(&state, ALICE).await, fresh_usage);
         assert_usage_matches_rows(&state).await;
+    }
+
+    #[tokio::test]
+    async fn process_restart_midway_resumes_deletion_and_recovers_quota_while_other_owners_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart-mid-delete.sqlite");
+
+        let now = now_unix_i64();
+        let delete_iat = now - 5;
+        let bob_usage_initial;
+        let host_limit;
+
+        {
+            let state = state_on(path.clone(), NO_LIMITS);
+            for name in ["s1", "s2"] {
+                put(&state, ALICE, name, "r0", 512).await.unwrap();
+                capability(&state, ALICE, name, 4, true).await.unwrap();
+                credential(&state, ALICE, name, 4).await.unwrap();
+            }
+            seed_records(&state, ALICE, "s1", 40).await;
+            put(&state, BOB, "b", "r0", 256).await.unwrap();
+            bob_usage_initial = usage(&state, BOB).await;
+            let alice_usage_initial = usage(&state, ALICE).await;
+            assert!(alice_usage_initial > 10_000);
+            // Set a host total limit that has room for Bob + a small write, but NOT for Bob + a
+            // large write while Alice's data is still only partially deleted.
+            host_limit = (bob_usage_initial + alice_usage_initial) as u64;
+
+            // Begin deletion and complete only one small chunk before simulating process exit.
+            state
+                .db
+                .write(move |conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    begin_account_deletion(&tx, ALICE, delete_iat)?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let done = state
+                .db
+                .write(|conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let done = delete_account_data_chunk(&tx, ALICE, 5)?;
+                    tx.commit()?;
+                    Ok(done)
+                })
+                .await
+                .unwrap();
+            assert!(!done);
+            assert!(usage(&state, ALICE).await > 0);
+            assert_usage_matches_rows(&state).await;
+            // Drop `state` to simulate process crash/restart midway.
+        }
+
+        // Restart process on the same SQLite database with the tight host storage limit.
+        let restarted = state_on(
+            path.clone(),
+            StorageLimits {
+                account_bytes: u64::MAX,
+                total_bytes: host_limit,
+            },
+        );
+
+        // Durable in-progress state survived restart: Alice's newer writes (including
+        // authorizeSpaceSync) are still blocked, while Bob can still write within remaining room.
+        assert_eq!(
+            restarted.db.read(pending_account_deletions).await.unwrap(),
+            vec![ALICE.to_string()]
+        );
+        let alice_newer = signed_at(&restarted, ALICE, "putRecord", now);
+        assert_eq!(
+            outcome(
+                put_record_inner(&restarted, &alice_newer, &put_body(ALICE, "s1", "new", 64)).await
+            ),
+            Err((StatusCode::CONFLICT, "AccountDeletionInProgress"))
+        );
+        let auth_sync_headers = signed_at(&restarted, ALICE, "authorizeSpaceSync", now);
+        let auth_sync_body = serde_json::to_vec(&json!({
+            "space": space(ALICE, "s2"),
+            "credentialKey": encode_p256_did_key(&P256SecretKey::generate().public_key()),
+        }))
+        .unwrap();
+        assert_eq!(
+            outcome(
+                authorize_space_sync_inner(&restarted, &auth_sync_headers, &auth_sync_body).await
+            ),
+            Err((StatusCode::CONFLICT, "AccountDeletionInProgress"))
+        );
+        // Capability-based sync also fails (either capability already deleted or deletion in progress).
+        assert!(credential(&restarted, ALICE, "s2", 4).await.is_err());
+        put(&restarted, BOB, "b", "during-restart", 64)
+            .await
+            .unwrap();
+
+        // While Alice's partial data still occupies host quota, a large write by Bob hits HostStorageFull.
+        let big_payload = (host_limit as usize).saturating_sub(bob_usage_initial as usize + 16_000);
+        assert_eq!(
+            put(&restarted, BOB, "b", "big", big_payload).await,
+            Err((StatusCode::INSUFFICIENT_STORAGE, "HostStorageFull"))
+        );
+
+        // Resume pending deletions in bounded chunks while Bob writes concurrently.
+        let resumed = resume_pending_account_deletions(&restarted.db, 5)
+            .await
+            .unwrap();
+        assert_eq!(resumed, 1);
+
+        // Alice is fully deleted, pending marker is cleared, and final quota total is recovered.
+        assert_eq!(rows(&restarted, ALICE).await, [0; 5]);
+        assert_eq!(usage(&restarted, ALICE).await, 0);
+        assert!(!has_account_usage_row(&restarted, ALICE).await);
+        assert_eq!(bulk_delete_owners_count(&restarted).await, 0);
+        assert!(restarted
+            .db
+            .read(pending_account_deletions)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_usage_matches_rows(&restarted).await;
+
+        // With Alice's quota fully recovered, Bob's large write now fits and Alice can write again.
+        put(&restarted, BOB, "b", "big", big_payload).await.unwrap();
+        let alice_after = signed_at(&restarted, ALICE, "putRecord", now);
+        outcome(
+            put_record_inner(
+                &restarted,
+                &alice_after,
+                &put_body(ALICE, "s1", "after", 64),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(rows(&restarted, ALICE).await, [1, 1, 1, 0, 0]);
+        assert_usage_matches_rows(&restarted).await;
+    }
+
+    #[tokio::test]
+    async fn router_startup_automatically_resumes_interrupted_account_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto-resume.sqlite");
+        let now = now_unix_i64();
+
+        {
+            let state = state_on(path.clone(), NO_LIMITS);
+            put(&state, ALICE, "a", "r0", 128).await.unwrap();
+            seed_records(&state, ALICE, "a", 20).await;
+            put(&state, BOB, "b", "r0", 128).await.unwrap();
+            state
+                .db
+                .write(move |conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    begin_account_deletion(&tx, ALICE, now - 5)?;
+                    delete_account_data_chunk(&tx, ALICE, 4)?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        // Building the router on restart spawns background recovery automatically.
+        let restarted = std::sync::Arc::new(state_on(path, NO_LIMITS));
+        let _app = crate::router(std::sync::Arc::clone(&restarted));
+
+        for _ in 0..100 {
+            if restarted
+                .db
+                .read(pending_account_deletions)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert!(restarted
+            .db
+            .read(pending_account_deletions)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(rows(&restarted, ALICE).await, [0; 5]);
+        assert_eq!(usage(&restarted, ALICE).await, 0);
+        assert_eq!(rows(&restarted, BOB).await, [1, 1, 1, 0, 0]);
+        assert_usage_matches_rows(&restarted).await;
     }
 
     #[tokio::test]
@@ -1258,6 +1569,18 @@ mod tests {
         capability(&state, ALICE, "a", 3, true).await.unwrap();
         credential(&state, ALICE, "a", 3).await.unwrap();
         seed_records(&state, ALICE, "a", 400).await;
+
+        let now = now_unix_i64();
+        state
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                begin_account_deletion(&tx, ALICE, now)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         let deletion_finished = Arc::new(AtomicBool::new(false));
         let interleaved_bob_writes = Arc::new(AtomicUsize::new(0));

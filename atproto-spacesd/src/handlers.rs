@@ -613,6 +613,7 @@ pub(crate) async fn authorize_space_sync_inner(
             .map_err(|e| SpacesdError::Internal(e.to_string()));
 
     let space_uri_db = space_uri.to_string();
+    let space_authority = space.authority.clone();
     let prune_jtis = state.should_prune_used_jtis(now_i64);
     let prune_bindings = state.should_prune_credential_bindings(now_i64);
     let (cred_jwt, latest_rev): (String, Option<String>) = state
@@ -644,6 +645,7 @@ pub(crate) async fn authorize_space_sync_inner(
                 replay_message,
                 mint_result,
                 |conn, cred_jwt| {
+                    storage::ensure_no_account_deletion_in_progress(conn, &space_authority)?;
                     record_credential_binding_in_tx(
                         conn,
                         &cred_jti,
@@ -1122,7 +1124,7 @@ pub(crate) async fn delete_account_data_inner(
                 "InvalidToken",
                 "replayed owner JWT jti",
                 Ok(()),
-                |conn, ()| storage::record_account_deletion(conn, &proof.owner_did, proof.iat),
+                |conn, ()| storage::begin_account_deletion(conn, &proof.owner_did, proof.iat),
             )
         })
         .await?;

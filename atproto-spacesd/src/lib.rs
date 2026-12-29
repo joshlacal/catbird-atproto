@@ -221,6 +221,7 @@ pub struct SpacesdState {
     pub(crate) http_client: reqwest::Client,
     pub(crate) allow_insecure_http_did_web: bool,
     pub(crate) allow_loopback_dns: Arc<AtomicBool>,
+    pub(crate) pending_deletion_recovery_started: AtomicBool,
 }
 
 impl SpacesdState {
@@ -288,7 +289,39 @@ impl SpacesdState {
             http_client,
             allow_insecure_http_did_web: false,
             allow_loopback_dns,
+            pending_deletion_recovery_started: AtomicBool::new(false),
         })
+    }
+
+    /// Resume any account deletions that were interrupted before process restart, draining them in
+    /// bounded write transactions so unrelated accounts stay writable.
+    pub async fn resume_pending_account_deletions(&self) -> Result<usize, SpacesdError> {
+        storage::resume_pending_account_deletions(&self.db, storage::DELETE_ACCOUNT_BATCH_SIZE)
+            .await
+    }
+
+    /// Spawn background recovery for any account deletions left in progress before a restart.
+    /// Idempotent: calling more than once on the same `SpacesdState` only spawns one task.
+    pub fn spawn_pending_account_deletions(&self) {
+        if self
+            .pending_deletion_recovery_started
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let db = self.db.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(err) = storage::resume_pending_account_deletions(
+                    &db,
+                    storage::DELETE_ACCOUNT_BATCH_SIZE,
+                )
+                .await
+                {
+                    eprintln!("atproto-spacesd pending account deletion recovery failed: {err}");
+                }
+            });
+        }
     }
 
     pub fn set_storage_limits(&mut self, limits: StorageLimits) {
@@ -513,6 +546,7 @@ fn derive_default_endpoint(service_did: &str) -> String {
 }
 
 pub fn router(state: Arc<SpacesdState>) -> Router {
+    state.spawn_pending_account_deletions();
     Router::new()
         .route("/health", get(service::health))
         .route("/.well-known/did.json", get(handlers::did_document))

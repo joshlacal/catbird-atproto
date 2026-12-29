@@ -13,7 +13,9 @@ pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
+// Schema v3 is reserved for #84 (deleted Space record storage reclamation).
+// Schema v4 adds `idx_space_credential_bindings_space_uri` and durable chunked account deletion.
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
@@ -332,8 +334,9 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     if tx_version < 2 {
         storage::create_storage_accounting(&tx)?;
     }
-    if tx_version < 3 {
-        migrate_v2_to_v3(&tx)?;
+    // Schema version 3 is reserved for #84.
+    if tx_version < 4 {
+        migrate_to_v4(&tx)?;
     }
 
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
@@ -341,9 +344,9 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     Ok(())
 }
 
-/// Schema version 3: index `space_credential_bindings(space_uri)` and allow chunked account
-/// deletion to suppress per-row refund triggers in favor of one usage update per batch.
-fn migrate_v2_to_v3(tx: &Transaction<'_>) -> Result<(), SpacesdError> {
+/// Schema version 4: index `space_credential_bindings(space_uri)` and install durable, resumable
+/// chunked account deletion support (trigger suppression + pending deletion state).
+fn migrate_to_v4(tx: &Transaction<'_>) -> Result<(), SpacesdError> {
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_space_credential_bindings_space_uri
              ON space_credential_bindings (space_uri);",
@@ -936,155 +939,168 @@ mod tests {
     }
 
     #[test]
-    fn migration_v2_to_v3_adds_binding_index_and_bulk_delete_triggers() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let path = tmp.path().to_path_buf();
+    fn migration_to_v4_from_v2_and_v3_adds_binding_index_and_resumable_bulk_delete() {
+        for starting_version in [2i32, 3i32] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            let path = tmp.path().to_path_buf();
 
-        let owner = "did:plc:alice00000000000000000000";
-        let space = format!("at:space/{owner}/blue.catbird.partridge.conversation/conv-1");
+            let owner = "did:plc:alice00000000000000000000";
+            let space = format!("at:space/{owner}/blue.catbird.partridge.conversation/conv-1");
 
-        // Start from an initialized DB and downgrade it to schema version 2.
-        let initial_usage: i64 = {
+            // Start from an initialized DB and downgrade it to `starting_version` (v2 pre-#84 or
+            // v3 post-#84).
+            let initial_usage: i64 = {
+                let conn = init_connection(&SpacesdDb::File(path.clone())).unwrap();
+                conn.execute(
+                    "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
+                     VALUES (?1, ?2, 'app.bsky.feed.post', '3l2aaaaaaaaa1', '{\"seq\":1}', NULL, '3l2aaaaaaaaa1', 0, 1000)",
+                    params![space, owner],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO space_credential_bindings (cred_jti, space_uri, cap_pubkey_hex, expires_at)
+                     VALUES ('jti-1', ?1, 'aa', 9999999999)",
+                    params![space],
+                )
+                .unwrap();
+                let usage: i64 = conn
+                    .query_row(
+                        "SELECT stored_bytes FROM space_account_usage WHERE owner_did = ?1",
+                        params![owner],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+
+                // Revert v4 schema additions to simulate an existing v2 or v3 database.
+                conn.execute_batch(&format!(
+                    "DROP INDEX idx_space_credential_bindings_space_uri;
+                     DROP TABLE space_bulk_delete_owners;
+                     DROP TABLE space_pending_account_deletions;
+                     DROP TRIGGER space_records_refund;
+                     DROP TRIGGER space_writers_refund;
+                     DROP TRIGGER space_capabilities_refund;
+                     CREATE TRIGGER space_records_refund AFTER DELETE ON space_records BEGIN
+                         UPDATE space_account_usage SET stored_bytes = stored_bytes - 1
+                             WHERE owner_did = OLD.writer_did;
+                         UPDATE space_total_usage SET stored_bytes = stored_bytes - 1;
+                     END;
+                     CREATE TRIGGER space_writers_refund AFTER DELETE ON space_writers BEGIN
+                         UPDATE space_account_usage SET stored_bytes = stored_bytes - 1
+                             WHERE owner_did = OLD.writer_did;
+                         UPDATE space_total_usage SET stored_bytes = stored_bytes - 1;
+                     END;
+                     CREATE TRIGGER space_capabilities_refund AFTER DELETE ON space_capabilities BEGIN
+                         UPDATE space_account_usage SET stored_bytes = stored_bytes - 1
+                             WHERE owner_did = OLD.owner_did;
+                         UPDATE space_total_usage SET stored_bytes = stored_bytes - 1;
+                     END;
+                     PRAGMA user_version = {starting_version};"
+                ))
+                .unwrap();
+                usage
+            };
+
+            // Re-open to trigger migration to v4.
             let conn = init_connection(&SpacesdDb::File(path.clone())).unwrap();
-            conn.execute(
-                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
-                 VALUES (?1, ?2, 'app.bsky.feed.post', '3l2aaaaaaaaa1', '{\"seq\":1}', NULL, '3l2aaaaaaaaa1', 0, 1000)",
-                params![space, owner],
+            let version: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+            // Index on space_credential_bindings(space_uri) exists and is used by range deletes.
+            let idx_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_space_credential_bindings_space_uri')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(idx_exists);
+            let plan = explain_plan(
+                &conn,
+                "DELETE FROM space_credential_bindings WHERE space_uri >= 'a' AND space_uri < 'b'",
             )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO space_credential_bindings (cred_jti, space_uri, cap_pubkey_hex, expires_at)
-                 VALUES ('jti-1', ?1, 'aa', 9999999999)",
-                params![space],
-            )
-            .unwrap();
-            let usage: i64 = conn
+            .join(" | ");
+            assert!(plan.contains("SEARCH") && !plan.contains("SCAN "), "{plan}");
+
+            // Both bulk-delete and pending-deletion tables exist, and all three refund triggers
+            // guard on space_bulk_delete_owners.
+            for table in [
+                "space_bulk_delete_owners",
+                "space_pending_account_deletions",
+            ] {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        params![table],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    exists,
+                    "expected {table} to exist after migrating from v{starting_version}"
+                );
+            }
+            for trigger in [
+                "space_records_refund",
+                "space_writers_refund",
+                "space_capabilities_refund",
+            ] {
+                let sql: String = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                        params![trigger],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    sql.contains("space_bulk_delete_owners"),
+                    "expected {trigger} to guard on space_bulk_delete_owners, got: {sql}"
+                );
+            }
+
+            // Existing usage was preserved without re-charging rows.
+            let migrated_usage: i64 = conn
                 .query_row(
                     "SELECT stored_bytes FROM space_account_usage WHERE owner_did = ?1",
                     params![owner],
                     |r| r.get(0),
                 )
                 .unwrap();
+            assert_eq!(migrated_usage, initial_usage);
 
-            // Revert v3 schema additions to simulate an existing v2 database.
-            conn.execute_batch(
-                "DROP INDEX idx_space_credential_bindings_space_uri;
-                 DROP TABLE space_bulk_delete_owners;
-                 DROP TRIGGER space_records_refund;
-                 DROP TRIGGER space_writers_refund;
-                 DROP TRIGGER space_capabilities_refund;
-                 CREATE TRIGGER space_records_refund AFTER DELETE ON space_records BEGIN
-                     UPDATE space_account_usage SET stored_bytes = stored_bytes - 1
-                         WHERE owner_did = OLD.writer_did;
-                     UPDATE space_total_usage SET stored_bytes = stored_bytes - 1;
-                 END;
-                 CREATE TRIGGER space_writers_refund AFTER DELETE ON space_writers BEGIN
-                     UPDATE space_account_usage SET stored_bytes = stored_bytes - 1
-                         WHERE owner_did = OLD.writer_did;
-                     UPDATE space_total_usage SET stored_bytes = stored_bytes - 1;
-                 END;
-                 CREATE TRIGGER space_capabilities_refund AFTER DELETE ON space_capabilities BEGIN
-                     UPDATE space_account_usage SET stored_bytes = stored_bytes - 1
-                         WHERE owner_did = OLD.owner_did;
-                     UPDATE space_total_usage SET stored_bytes = stored_bytes - 1;
-                 END;
-                 PRAGMA user_version = 2;",
+            // While owner is in space_bulk_delete_owners, deleting a record suppresses the trigger.
+            conn.execute(
+                "INSERT INTO space_bulk_delete_owners (owner_did) VALUES (?1)",
+                params![owner],
             )
             .unwrap();
-            usage
-        };
-
-        // Re-open to trigger v2 -> v3 migration.
-        let conn = init_connection(&SpacesdDb::File(path.clone())).unwrap();
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, CURRENT_SCHEMA_VERSION);
-
-        // Index on space_credential_bindings(space_uri) exists and is used by range deletes.
-        let idx_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_space_credential_bindings_space_uri')",
-                [],
-                |r| r.get(0),
+            conn.execute(
+                "DELETE FROM space_records WHERE space_uri = ?1",
+                params![space],
             )
             .unwrap();
-        assert!(idx_exists);
-        let plan = explain_plan(
-            &conn,
-            "DELETE FROM space_credential_bindings WHERE space_uri >= 'a' AND space_uri < 'b'",
-        )
-        .join(" | ");
-        assert!(plan.contains("SEARCH") && !plan.contains("SCAN "), "{plan}");
-
-        // space_bulk_delete_owners exists and all three refund triggers check it.
-        let bulk_table_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='space_bulk_delete_owners')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(bulk_table_exists);
-        for trigger in [
-            "space_records_refund",
-            "space_writers_refund",
-            "space_capabilities_refund",
-        ] {
-            let sql: String = conn
+            let after_suppressed: i64 = conn
                 .query_row(
-                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
-                    params![trigger],
+                    "SELECT stored_bytes FROM space_account_usage WHERE owner_did = ?1",
+                    params![owner],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(
-                sql.contains("space_bulk_delete_owners"),
-                "expected {trigger} to guard on space_bulk_delete_owners, got: {sql}"
-            );
+            assert_eq!(after_suppressed, initial_usage);
+            conn.execute(
+                "DELETE FROM space_bulk_delete_owners WHERE owner_did = ?1",
+                params![owner],
+            )
+            .unwrap();
+            drop(conn);
+
+            // Re-opening is idempotent.
+            let conn2 = init_connection(&SpacesdDb::File(path)).unwrap();
+            let version2: i32 = conn2
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(version2, CURRENT_SCHEMA_VERSION);
         }
-
-        // Existing usage was preserved without re-charging rows.
-        let migrated_usage: i64 = conn
-            .query_row(
-                "SELECT stored_bytes FROM space_account_usage WHERE owner_did = ?1",
-                params![owner],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(migrated_usage, initial_usage);
-
-        // While owner is in space_bulk_delete_owners, deleting a record suppresses the trigger.
-        conn.execute(
-            "INSERT INTO space_bulk_delete_owners (owner_did) VALUES (?1)",
-            params![owner],
-        )
-        .unwrap();
-        conn.execute(
-            "DELETE FROM space_records WHERE space_uri = ?1",
-            params![space],
-        )
-        .unwrap();
-        let after_suppressed: i64 = conn
-            .query_row(
-                "SELECT stored_bytes FROM space_account_usage WHERE owner_did = ?1",
-                params![owner],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(after_suppressed, initial_usage);
-        conn.execute(
-            "DELETE FROM space_bulk_delete_owners WHERE owner_did = ?1",
-            params![owner],
-        )
-        .unwrap();
-        drop(conn);
-
-        // Re-opening is idempotent.
-        let conn2 = init_connection(&SpacesdDb::File(path)).unwrap();
-        let version2: i32 = conn2
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(version2, CURRENT_SCHEMA_VERSION);
     }
 }
