@@ -537,8 +537,16 @@ pub fn router(state: Arc<SpacesdState>) -> Router {
             post(handlers::delete_record),
         )
         .route(
+            "/xrpc/com.atproto.space.deleteSpace",
+            post(handlers::delete_space),
+        )
+        .route(
             "/xrpc/com.atproto.space.deleteAccountData",
             post(handlers::delete_account_data),
+        )
+        .route(
+            "/xrpc/com.atproto.space.getStorageUsage",
+            get(handlers::get_storage_usage),
         )
         .route(
             "/xrpc/com.atproto.space.getRecord",

@@ -13,7 +13,7 @@ pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
@@ -329,7 +329,12 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     if tx_version < 1 {
         create_space_tables(&tx)?;
     }
-    storage::create_storage_accounting(&tx)?;
+    if tx_version < 2 {
+        storage::create_storage_accounting(&tx)?;
+    }
+    if tx_version < 3 {
+        storage::purge_deleted_records_and_reconcile_usage(&tx)?;
+    }
 
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     tx.commit()?;
@@ -800,7 +805,7 @@ mod tests {
             assert!(exists, "expected index {expected_idx} to exist");
         }
 
-        // Verify CIDs backfilled on live records and NULL on deleted records.
+        // Verify CIDs backfilled on live records and pre-existing deleted tombstones purged by v3.
         let live_null_cids: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM space_records WHERE deleted = 0 AND cid IS NULL",
@@ -809,18 +814,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(live_null_cids, 0);
-        let deleted_non_null_cids: i64 = conn
+        let deleted_rows: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM space_records WHERE deleted != 0 AND cid IS NOT NULL",
+                "SELECT COUNT(*) FROM space_records WHERE deleted != 0",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(deleted_non_null_cids, 0);
+        assert_eq!(
+            deleted_rows, 0,
+            "v3 migration must purge deleted tombstones"
+        );
 
-        // Verify materialized commitments match full recomputation for both spaces.
+        // Verify materialized commitments match full recomputation of live records, while
+        // retaining writer latest_rev from pre-purge tombstones (Alice=3l2aaaaaaaaa5, Carol=3l2aaaaaaaaa6).
         for space in [space_a, space_b] {
-            let (expected_writers, expected_inv) = full_recompute_commitments(&conn, space);
+            let (live_writers, _) = full_recompute_commitments(&conn, space);
             let mut stmt = conn
                 .prepare(
                     "SELECT writer_did, latest_rev, lthash_state, commitment
@@ -842,8 +851,29 @@ mod tests {
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
-            assert_eq!(actual_writers, expected_writers);
+            for (did, (actual_rev, actual_commit)) in &actual_writers {
+                if let Some((live_rev, live_commit)) = live_writers.get(did) {
+                    assert_eq!(actual_commit, live_commit);
+                    assert!(actual_rev >= live_rev);
+                } else {
+                    // Carol had only a tombstone; commitment is empty LtHash.
+                    assert_eq!(actual_commit, &LtHash::empty().commitment());
+                }
+            }
+            if space == space_a {
+                assert_eq!(actual_writers[alice].0, "3l2aaaaaaaaa5");
+                assert_eq!(actual_writers[carol].0, "3l2aaaaaaaaa6");
+            }
 
+            let mut expected_inv_lt = LtHash::empty();
+            let mut expected_inv_rev = String::new();
+            for (did, (rev, commit)) in &actual_writers {
+                if rev > &expected_inv_rev {
+                    expected_inv_rev = rev.clone();
+                }
+                let elem = compute_inventory_element_hash(did, rev, rev, commit).unwrap();
+                expected_inv_lt.add(&elem);
+            }
             let (inv_rev, inv_count, inv_state, inv_commit): (String, i64, Vec<u8>, Vec<u8>) = conn
                 .query_row(
                     "SELECT latest_rev, writer_count, lthash_state, commitment
@@ -855,7 +885,14 @@ mod tests {
                 .unwrap();
             assert_eq!(inv_state.len(), LTHASH_BYTES);
             let inv_arr: [u8; LTHASH_COMMITMENT_BYTES] = inv_commit.try_into().unwrap();
-            assert_eq!(Some((inv_rev, inv_count, inv_arr)), expected_inv);
+            assert_eq!(
+                (inv_rev, inv_count, inv_arr),
+                (
+                    expected_inv_rev,
+                    actual_writers.len() as i64,
+                    expected_inv_lt.commitment()
+                )
+            );
         }
         drop(conn);
 

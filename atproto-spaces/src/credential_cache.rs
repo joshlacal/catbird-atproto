@@ -514,6 +514,8 @@ pub(crate) fn parse_xrpc_error(status: u16, body: &[u8]) -> SpacesError {
             return SpacesError::BadSpaceSignature(msg);
         }
         Some("FutureRev") => return SpacesError::FutureRev(msg),
+        Some("StorageLimitExceeded") => return SpacesError::StorageLimitExceeded(msg),
+        Some("HostStorageFull") => return SpacesError::HostStorageFull(msg),
         Some("AccountNotAuthorized")
         | Some("UserNotAuthorized")
         | Some("AppNotAuthorized")
@@ -523,6 +525,7 @@ pub(crate) fn parse_xrpc_error(status: u16, body: &[u8]) -> SpacesError {
 
     match status {
         403 => SpacesError::Forbidden(msg),
+        507 if code.is_none() => SpacesError::HostStorageFull(msg),
         _ => SpacesError::Transport {
             status: Some(status),
             code,
@@ -626,6 +629,35 @@ mod tests {
             parse_xrpc_error(403, b""),
             SpacesError::Forbidden("HTTP 403".into())
         );
+    }
+
+    #[test]
+    fn parse_xrpc_error_maps_storage_quota_errors() {
+        let account_full = parse_xrpc_error(
+            400,
+            br#"{"error":"StorageLimitExceeded","message":"this account stores 100 bytes and may store 100; delete records to make room"}"#,
+        );
+        assert_eq!(
+            account_full,
+            SpacesError::StorageLimitExceeded(
+                "this account stores 100 bytes and may store 100; delete records to make room"
+                    .into()
+            )
+        );
+        assert_eq!(account_full.atproto_error_name(), "StorageLimitExceeded");
+
+        let host_full = parse_xrpc_error(
+            507,
+            br#"{"error":"HostStorageFull","message":"this Space host has no storage left"}"#,
+        );
+        assert_eq!(
+            host_full,
+            SpacesError::HostStorageFull("this Space host has no storage left".into())
+        );
+        assert_eq!(host_full.atproto_error_name(), "HostStorageFull");
+
+        let bare_507 = parse_xrpc_error(507, b"");
+        assert_eq!(bare_507, SpacesError::HostStorageFull("HTTP 507".into()));
     }
 
     #[test]
