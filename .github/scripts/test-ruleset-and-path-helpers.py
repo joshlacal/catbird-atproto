@@ -6,12 +6,19 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
+import textwrap
 import threading
 import unittest
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+GITHUB_DIR = SCRIPTS_DIR.parent
+WORKFLOWS_DIR = GITHUB_DIR / "workflows"
+RULESETS_DIR = GITHUB_DIR / "rulesets"
 
 
 def _load_module(name: str, filename: str):
@@ -271,6 +278,116 @@ class RulesetSyncTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+def _extract_contracts_aggregate_script(workflow_text: str) -> str:
+    match = re.search(
+        r"(?ms)^  contracts:\n.*?^        run: \|\n((?:          .*\n| *\n)+)",
+        workflow_text,
+    )
+    assert match is not None, "Could not locate contracts aggregate job run script"
+    return textwrap.dedent(match.group(1))
+
+
+def _extract_contract_include_patterns(workflow_text: str) -> list[str]:
+    return re.findall(r"--include '([^']+)'", workflow_text)
+
+
+class WorkflowInvariantsTests(unittest.TestCase):
+    def test_contract_change_detector_includes_pins_scripts_and_regenerate(self):
+        workflow_text = (WORKFLOWS_DIR / "mls-contracts.yml").read_text(encoding="utf-8")
+        patterns = _extract_contract_include_patterns(workflow_text)
+        self.assertIn(".github/sibling-pins.json", patterns)
+        self.assertIn(".github/scripts/**", patterns)
+        self.assertIn("Scripts/regenerate.py", patterns)
+
+        for path in [
+            ".github/sibling-pins.json",
+            ".github/scripts/check-sibling-pins.py",
+            ".github/scripts/checkout-siblings.sh",
+            "Scripts/regenerate.py",
+        ]:
+            with self.subTest(path=path):
+                changed, triggers = check_paths.evaluate_changed_files([path], include=patterns)
+                self.assertTrue(changed)
+                self.assertEqual(triggers, [path])
+
+        changed, triggers = check_paths.evaluate_changed_files(
+            ["README.md", "docs/notes.md"],
+            include=patterns,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(triggers, [])
+
+    def test_contracts_aggregate_job_rejects_empty_and_malformed_code_outputs(self):
+        workflow_text = (WORKFLOWS_DIR / "mls-contracts.yml").read_text(encoding="utf-8")
+        script = _extract_contracts_aggregate_script(workflow_text)
+
+        def run_gate(changes_result: str, code_changed: str, contracts_result: str) -> subprocess.CompletedProcess[str]:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "CHANGES_RESULT": changes_result,
+                "CODE_CHANGED": code_changed,
+                "CONTRACTS_RESULT": contracts_result,
+            }
+            return subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Valid pass cases
+        self.assertEqual(run_gate("success", "true", "success").returncode, 0)
+        self.assertEqual(run_gate("success", "false", "skipped").returncode, 0)
+        self.assertEqual(run_gate("success", "false", "success").returncode, 0)
+
+        # Valid failure cases
+        self.assertNotEqual(run_gate("success", "true", "failure").returncode, 0)
+        self.assertNotEqual(run_gate("success", "true", "skipped").returncode, 0)
+        self.assertNotEqual(run_gate("success", "true", "cancelled").returncode, 0)
+        self.assertNotEqual(run_gate("success", "false", "failure").returncode, 0)
+        self.assertNotEqual(run_gate("failure", "false", "skipped").returncode, 0)
+
+        # Empty and malformed code outputs must fail even when contracts-run was skipped
+        for bad_code in ["", " ", "TRUE", "FALSE", "yes", "no", "1", "0", "false ", "true\n"]:
+            with self.subTest(bad_code=bad_code):
+                proc = run_gate("success", bad_code, "skipped")
+                self.assertNotEqual(proc.returncode, 0, f"Expected failure for code={bad_code!r}")
+                self.assertIn("Invalid or empty code output", proc.stderr)
+
+    def test_scheduled_drift_audit_is_readonly_and_separated_from_apply(self):
+        self.assertFalse((WORKFLOWS_DIR / "ruleset-sync.yml").exists())
+
+        audit_text = (WORKFLOWS_DIR / "ruleset-drift-audit.yml").read_text(encoding="utf-8")
+        self.assertIn("schedule:", audit_text)
+        self.assertIn("--check", audit_text)
+        self.assertNotIn("RULESET_SYNC_TOKEN", audit_text)
+        self.assertNotIn("apply", audit_text.lower())
+
+        apply_text = (WORKFLOWS_DIR / "ruleset-apply.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", apply_text)
+        self.assertNotIn("schedule:", apply_text)
+        self.assertNotIn("pull_request:", apply_text)
+        self.assertNotIn("push:", apply_text)
+        self.assertIn("RULESET_SYNC_TOKEN", apply_text)
+
+    def test_required_security_audit_remains_unconditional(self):
+        ruleset = json.loads((RULESETS_DIR / "main-protection.json").read_text(encoding="utf-8"))
+        required_contexts = [
+            check["context"]
+            for rule in ruleset["rules"]
+            if rule["type"] == "required_status_checks"
+            for check in rule["parameters"]["required_status_checks"]
+        ]
+        self.assertIn("cargo-deny & OSV-Scanner", required_contexts)
+
+        audit_text = (WORKFLOWS_DIR / "security-audit.yml").read_text(encoding="utf-8")
+        self.assertIn("name: cargo-deny & OSV-Scanner", audit_text)
+        # No path filters on pull_request and no conditional `if:` gating the audit job
+        self.assertNotRegex(audit_text, r"(?m)^\s+paths(?:-ignore)?:")
+        self.assertNotRegex(audit_text, r"(?m)^    if:")
 
 
 if __name__ == "__main__":

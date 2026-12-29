@@ -48,6 +48,7 @@ jobs:
             --include 'rust-toolchain.toml' \
             --include 'rustfmt.toml' \
             --include 'clippy.toml' \
+            --include 'Scripts/regenerate.py' \
             --include '.github/sibling-pins.json' \
             --include '.github/scripts/**' \
             --include '.github/workflows/mls-contracts.yml'
@@ -166,8 +167,21 @@ jobs:
             echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
             exit 1
           fi
-          if [ "${CODE_CHANGED}" = "true" ]; then
-            [ "${CONTRACTS_RESULT}" = "success" ] || exit 1
-          else
-            [ "${CONTRACTS_RESULT}" = "skipped" ] || [ "${CONTRACTS_RESULT}" = "success" ] || exit 1
-          fi
+          case "${CODE_CHANGED}" in
+            true)
+              if [ "${CONTRACTS_RESULT}" != "success" ]; then
+                echo "Contracts validation did not succeed (${CONTRACTS_RESULT})." >&2
+                exit 1
+              fi
+              ;;
+            false)
+              if [ "${CONTRACTS_RESULT}" != "skipped" ] && [ "${CONTRACTS_RESULT}" != "success" ]; then
+                echo "Unexpected contracts-run result when code=false (${CONTRACTS_RESULT})." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Invalid or empty code output from changes job: '${CODE_CHANGED}'." >&2
+              exit 1
+              ;;
+          esac
