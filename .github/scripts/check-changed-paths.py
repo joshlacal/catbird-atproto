@@ -10,7 +10,7 @@ Supports two mutually exclusive modes matching GitHub Actions `paths` and
     does NOT match any PATTERN, otherwise `code=false`.
 
 When `--files` is not provided, changed files are discovered with:
-  git diff --name-only <base>...<head>
+  git diff --no-renames --name-only -z <base>...<head>
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def glob_to_regex(pattern: str) -> re.Pattern[str]:
             parts.append(re.escape(normalized[i]))
             i += 1
     parts.append("$")
-    return re.compile("".join(parts))
+    return re.compile("".join(parts), re.DOTALL)
 
 
 def matches_any(path: str, patterns: list[re.Pattern[str]]) -> bool:
@@ -74,7 +74,7 @@ def evaluate_changed_files(
     if bool(include) == bool(ignore):
         raise ValueError("Specify exactly one of include or ignore patterns")
 
-    cleaned = [f.strip() for f in files if f.strip()]
+    cleaned = [f for f in files if f]
     if include:
         compiled = [glob_to_regex(p) for p in include]
         matched = [f for f in cleaned if matches_any(f, compiled)]
@@ -90,9 +90,10 @@ def git_changed_files(base: str, head: str = "HEAD", repo: Path | None = None) -
     cmd = ["git"]
     if repo is not None:
         cmd.extend(["-C", str(repo)])
-    cmd.extend(["diff", "--name-only", f"{base}...{head}"])
+    # Compare both sides of a rename and retain non-ASCII and multi-line paths.
+    cmd.extend(["diff", "--no-renames", "--name-only", "-z", f"{base}...{head}", "--"])
     result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    return [line for line in result.stdout.splitlines() if line.strip()]
+    return [path for path in result.stdout.split("\0") if path]
 
 
 def main(argv: list[str] | None = None) -> int:

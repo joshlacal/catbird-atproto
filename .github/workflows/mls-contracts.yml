@@ -138,6 +138,9 @@ jobs:
           workspaces: catbird-atproto
           shared-key: mls-contracts
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify generated module surface
+        working-directory: catbird-atproto
+        run: python3 Scripts/regenerate.py verify-surface
       - name: Check Rust formatting
         working-directory: ${{ env.CI_REPO }}
         run: cargo fmt --all --check
@@ -158,17 +161,83 @@ jobs:
           if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
             exit 1
           fi
-      - name: Test the standalone Spaces service
+      - name: Test the standalone Spaces service and verify dependency isolation
         working-directory: ${{ env.CI_REPO }}
         run: |
           cargo test --locked -p atproto-spacesd
           tree=$(cargo tree --locked -p atproto-spacesd -e normal,build)
-          if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
+          if grep -E 'jacquard[- ]|catbird-atproto v|atproto-spaces v' <<< "$tree"; then
             exit 1
           fi
       - name: Compile the matching native client against this SDK
         working-directory: ${{ env.CI_MLS_REPO }}
         run: cargo check --lib
+
+  docker-validate:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    name: Validate atproto-spacesd Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Petrel sibling repository
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-docker-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
+
+      - name: Run Trivy Dockerfile misconfiguration scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'config'
+          scan-ref: './atproto-spacesd/Dockerfile'
+          format: 'table'
+          version: 'v0.71.0'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build atproto-spacesd Docker image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.14.0
+        with:
+          context: .
+          file: ./atproto-spacesd/Dockerfile
+          build-contexts: |
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+          tags: atproto-spacesd:ci
+          push: false
+          load: true
+          platforms: linux/amd64
+
+      - name: Smoke test atproto-spacesd /health endpoint
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d \
+            -p 127.0.0.1:4100:4100 \
+            -e SPACESD_BIND=0.0.0.0:4100 \
+            atproto-spacesd:ci)"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            status="$(curl --connect-timeout 1 --max-time 2 -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/health || true)"
+            if [ "${status}" = "200" ]; then
+              echo "atproto-spacesd /health returned HTTP 200"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: atproto-spacesd /health did not return HTTP 200 within 30s" >&2
+          docker logs "${cid}" >&2 || true
+          exit 1
 
   contracts:
     needs: [changes, contracts-run]

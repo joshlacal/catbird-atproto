@@ -38,6 +38,21 @@ check_ruleset_drift = _load_module("check_ruleset_drift", "check-ruleset-drift.p
 
 
 class PathFilterTests(unittest.TestCase):
+    def test_renamed_source_and_non_ascii_paths_trigger_validation(self):
+        paths = ["src/old.rs", "docs/new.md", "tests/naïve\ncase.rs"]
+        with mock.patch.object(check_paths.subprocess, "run") as run:
+            run.return_value.stdout = "\0".join(paths) + "\0"
+            changed = check_paths.git_changed_files("origin/main")
+            self.assertIn("--no-renames", run.call_args.args[0])
+            self.assertIn("-z", run.call_args.args[0])
+        self.assertEqual(changed, paths)
+        code, matches = check_paths.evaluate_changed_files(
+            changed, include=["src/**", "tests/**"]
+        )
+        self.assertTrue(code)
+        self.assertEqual(matches, [paths[0], paths[2]])
+
+
     def test_ignore_mode_skips_docs_and_markdown_only_prs(self):
         changed, triggers = check_paths.evaluate_changed_files(
             ["README.md", "docs/ARCHITECTURE.md", "docs/diagrams/flow.svg"],
