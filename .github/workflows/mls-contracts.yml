@@ -9,6 +9,7 @@ on:
       - 'atproto-spaces/**'
       - 'atproto-spacesd/**'
       - 'tests/**'
+      - 'Scripts/regenerate.py'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'rustfmt.toml'
@@ -94,6 +95,9 @@ jobs:
             catbird-mls
           shared-key: mls-contracts
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify generated module surface
+        working-directory: catbird-atproto
+        run: python3 Scripts/regenerate.py verify-surface
       - name: Check Rust formatting
         working-directory: catbird-atproto
         run: cargo fmt --all --check

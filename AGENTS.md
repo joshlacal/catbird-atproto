@@ -73,9 +73,10 @@ cargo build --locked --manifest-path ../mls-ds/Cargo.toml -p mls-codegen --bin g
 GEN=../mls-ds/target/debug/gen-lexicons   # or "$CARGO_TARGET_DIR/debug/gen-lexicons"
 python3 Scripts/regenerate.py generate --generator "$GEN"
 python3 Scripts/regenerate.py check --generator "$GEN"   # second run must match byte for byte
+python3 Scripts/regenerate.py verify-surface             # checks src/generated/ against src/lib.rs (runs in CI)
 ```
 
-From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh generate` and `./scripts/regenerate-atproto-types.sh check` build `gen-lexicons` and invoke `Scripts/regenerate.py`. Never run `mls-codegen` directly into `src/generated/`: doing so skips the `namespace-atproto-space` feature gate, `rustfmt --edition 2021`, and rustdoc comment formatting.
+From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh generate` and `./scripts/regenerate-atproto-types.sh check` build `gen-lexicons` and invoke `Scripts/regenerate.py`. Never run `mls-codegen` directly into `src/generated/`: doing so skips allowlist pruning, the `namespace-atproto-space` feature gate, `rustfmt --edition 2021`, and rustdoc comment formatting.
 
 After regenerating: inspect `jj diff`, run `cargo fmt --all --check`, `cargo test --locked --features streaming,namespace-atproto-space`, `cargo test --locked -p atproto-spaces -p atproto-spacesd`, and `cargo clippy --workspace --all-targets --all-features`, then verify downstream consumers.
 
@@ -93,15 +94,11 @@ catbird-atproto/
       com_atproto/          repo, sync, identity, server + feature-gated space/memberspace/managedspace/personalspace
       site_standard/        site.standard.* [feature = "namespace-site-standard"]
       app_bsky/             Bluesky feed/actor/graph/notification types [DEFAULT]
-      chat_bsky/            Generated on disk; module declaration in src/lib.rs intentionally deferred
-      tools_ozone/          Generated on disk; unwired
-      place_stream/         Generated on disk; unwired
-      com_germnetwork/      Generated on disk; unwired
   atproto-spaces/           Petrel-backed Proposal 0016 Spaces library (#![forbid(unsafe_code)])
   atproto-spacesd/          Standalone #atproto_spaces sidecar daemon (#![forbid(unsafe_code)])
 ```
 
-Not every namespace directory under `src/generated/` is wired into the compiled surface — the inline `pub mod generated` block in `src/lib.rs` controls what compiles.
+`Scripts/regenerate.py` runs `gen-lexicons` over both lexicon trees so cross-namespace schema references resolve, then prunes staged output to the five compiled top-level modules (`app_bsky`, `blue_catbird`, `builder_types`, `com_atproto`, `site_standard`) matching `pub mod generated` in `src/lib.rs` (removing unwired namespaces and `src/generated/lib.rs`). CI enforces this invariant via `python3 Scripts/regenerate.py verify-surface`.
 
 ## Positioning & Consumers
 
@@ -113,7 +110,7 @@ Not every namespace directory under `src/generated/` is wired into the compiled 
 
 - **`#![forbid(unsafe_code)]` is workspace-wide.** `src/lib.rs`, `atproto-spaces/src/lib.rs`, and `atproto-spacesd/src/{lib,main}.rs` all forbid `unsafe`. Do not introduce `unsafe` blocks or FFI wrappers here.
 - **Jacquard struct evolution breaks downstream literal init.** Adding even an `Option<T>` field to a Lexicon breaks `Foo { ... }` struct literals in Jacquard consumers. Prefer builder APIs or `catbird::` aliases when constructing Jacquard types.
-- **`chat_bsky` is generated on disk but not wired in `src/lib.rs`.** Wire it behind a feature flag only if a Jacquard consumer explicitly requires `chat.bsky.*`.
+- **Unwired namespaces are pruned during regeneration.** Namespaces not compiled by `src/lib.rs` (such as `chat_bsky`, `tools_ozone`, `place_stream`, `network_bsky`, and `com_germnetwork`) and the generator's `src/generated/lib.rs` are pruned by `ALLOWED_TOP_LEVEL_MODULES` in `Scripts/regenerate.py`. To enable a pruned namespace for a Jacquard consumer, add it to `ALLOWED_TOP_LEVEL_MODULES`, declare a Cargo feature in `Cargo.toml` and `pub mod generated` in `src/lib.rs`, and regenerate.
 - **Always checkpoint with `jj new` before regenerating**, and never run mutating `git` commands (`jj` is the sole VCS writer).
 
 ## Coding Style

@@ -6,7 +6,7 @@ Current reproduction details are recorded below; historical provenance follows. 
 
 ## Canonical regeneration
 
-There is one canonical regeneration command: `Scripts/regenerate.py`, run with the `gen-lexicons` binary built from mls-ds `codegen/` (the `mls-codegen` crate). Run it from this repository with `Petrel`, `PetrelCatbird` and `mls-ds` checked out beside it; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default. From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh check` builds the binary and delegates to `Scripts/regenerate.py check`. Use `generate` for an intentional update after checkpointing this repository. Running `mls-codegen` directly into `src/generated` skips the namespace gate and the wrapper’s `rustfmt --edition 2021` step.
+There is one canonical regeneration command: `Scripts/regenerate.py`, run with the `gen-lexicons` binary built from mls-ds `codegen/` (the `mls-codegen` crate). Run it from this repository with `Petrel`, `PetrelCatbird` and `mls-ds` checked out beside it; the script reads `../Petrel/generator/lexicons` and `../PetrelCatbird/lexicons` by default. From the Catbird workspace root, `./scripts/regenerate-atproto-types.sh check` builds the binary and delegates to `Scripts/regenerate.py check`. Use `generate` for an intentional update after checkpointing this repository. Running `mls-codegen` directly into `src/generated` skips allowlist pruning, the namespace gate, and the wrapper’s `rustfmt --edition 2021` step.
 
 The generator must come from mls-ds at or after all three of these generator fixes (mls-ds main `2df124d6` contains them):
 
@@ -23,20 +23,17 @@ cargo build --locked --manifest-path ../mls-ds/Cargo.toml -p mls-codegen --bin g
 GEN=../mls-ds/target/debug/gen-lexicons   # or "$CARGO_TARGET_DIR/debug/gen-lexicons"
 python3 Scripts/regenerate.py generate --generator "$GEN"
 python3 Scripts/regenerate.py check --generator "$GEN"
+python3 Scripts/regenerate.py verify-surface
 cargo fmt --check
 cargo test --locked --features streaming,namespace-atproto-space
 cargo clippy --locked --all-targets --all-features
 ```
 
-`Scripts/regenerate.py` runs the generator into temporary staging. It then gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` modules in `com_atproto.rs` behind the `namespace-atproto-space` feature. The generator has no option to put a module behind a Cargo feature. The wrapper then formats the files with `rustfmt --edition 2021` and marks up schema labels, quoted placeholders and example URLs in `///` comments for rustdoc. `generate` then replaces `src/generated` and keeps the previous tree in the temporary directory. `check` compares every generated file, including unexpected stale files, with the committed tree and changes nothing.
+`Scripts/regenerate.py` runs the generator over both `--lexdir` inputs into temporary staging so cross-namespace schema references resolve during code generation. Before formatting, it prunes staged output to the compiled allowlist (`ALLOWED_TOP_LEVEL_MODULES`: `app_bsky`, `blue_catbird`, `builder_types`, `com_atproto`, and `site_standard`), removing unwired namespace directories, their root `.rs` files, and the orphaned `lib.rs`. It then gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` modules in `com_atproto.rs` behind the `namespace-atproto-space` feature. The generator has no option to put a module behind a Cargo feature. The wrapper then formats the allowlisted files with `rustfmt --edition 2021` and marks up schema labels, quoted placeholders and example URLs in `///` comments for rustdoc. `generate` then replaces `src/generated` and keeps the previous tree in the temporary directory. `check` compares every pruned generated file, including unexpected stale files, with the committed tree and changes nothing. `verify-surface` runs standalone (and in CI without `gen-lexicons`) to assert that top-level entries in `src/generated/` match `pub mod generated` in `src/lib.rs` and `ALLOWED_TOP_LEVEL_MODULES`.
 
-## Current generation (device approval limit, 2026-12-27)
+## Current generation (pruned allowlist projection, 2026-12-29)
 
-The delivery service can reject a device approval when the account reaches
-its active device limit. The generated `ApproveDeviceError` now preserves that
-response as `DeviceLimitReached`, including the server's optional message.
-Compared with catbird-atproto `0b43830f634b74e1d1bafccdd2c494ba2b736943`,
-only `blue_catbird/chat/approve_device.rs` changed among the 706 generated files.
+Using the same Lexicon corpus and generator inputs as the 2026-12-27 device approval limit generation below, `Scripts/regenerate.py` now prunes staged output to the five compiled modules (`app_bsky`, `blue_catbird`, `builder_types`, `com_atproto`, `site_standard`), reducing `src/generated/` from 706 files to 456 compiled `.rs` files by removing the 250 uncompiled files (`tools_ozone`, `chat_bsky`, `place_stream`, `network_bsky`, `com_germnetwork`, and `src/generated/lib.rs`). All 456 kept files are byte-identical to the 2026-12-27 generation.
 
 To reproduce this projection, use Petrel `75784f9d7a3b1219fb97143b9fca90e3ca1985f4`
 and PetrelCatbird `eaa758b614a20cd8ed9e375b6d3b98417f87e9e1` as in the
@@ -48,6 +45,20 @@ file is identical to the initial input at `13da32d5ccd50839e935e892c2908c33f84e9
 Use the canonical command above with the generator and lockfile from mls-ds
 `a385af968f3df4636bda307668f25bc45b0158b9`. Newer core and overlay
 snapshots would also change the Bluesky and Circles APIs.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| `blue.catbird.chat.approveDevice.json` | `42d2c5d03a0aa8baaf472518fe8d3798695c3a8754520427781886d2817fd1a5` |
+| `Scripts/regenerate.py` | `1b38b0b806c4d943e1075df856bc24bc31d5c35c58935034506025dd87da9fa0` |
+| Generated tree (456 files) | `170c6b8c1e013c92b22a172347b185f86aaa29b7ef1d813020a381af7febaf27` |
+
+## Previous generation (device approval limit, 2026-12-27)
+
+The delivery service can reject a device approval when the account reaches
+its active device limit. The generated `ApproveDeviceError` now preserves that
+response as `DeviceLimitReached`, including the server's optional message.
+Compared with catbird-atproto `0b43830f634b74e1d1bafccdd2c494ba2b736943`,
+only `blue_catbird/chat/approve_device.rs` changed among the 706 generated files.
 
 | Input or output | SHA-256 |
 | --- | --- |
