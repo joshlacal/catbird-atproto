@@ -3,7 +3,9 @@ use crate::auth::{
     verify_owner_request, VerifiedOwnerProof,
 };
 use crate::db::{decode_tid_raw, next_monotonic_tid};
-use crate::storage::{self, ensure_signed_after_deletion, within_storage_limits};
+use crate::storage::{
+    self, ensure_signed_after_deletion, ensure_space_signed_after_deletion, within_storage_limits,
+};
 use crate::{
     now_unix_i64, now_unix_u64, record_credential_binding_in_tx, SpacesdError, SpacesdState,
 };
@@ -200,17 +202,19 @@ where
 }
 
 /// Run one signed owner request against the database: consume its `jti`, refuse it if the account
-/// deleted its data after signing it, and hold `mutation` to the storage limits.
-async fn owner_write<I, T, F>(
+/// or target Space was deleted after it was signed, and hold `mutation` to the storage limits.
+async fn owner_write<I, T, S, F>(
     state: &SpacesdState,
     proof: VerifiedOwnerProof,
     validated_input: Result<I, SpacesdError>,
+    space_uri: S,
     now_secs: i64,
     mutation: F,
 ) -> Result<T, SpacesdError>
 where
     I: Send + 'static,
     T: Send + 'static,
+    S: FnOnce(&I) -> &str + Send + 'static,
     F: FnOnce(&Connection, I) -> Result<T, SpacesdError> + Send + 'static,
 {
     let limits = state.storage_limits;
@@ -230,6 +234,7 @@ where
                 validated_input,
                 |conn, input| {
                     ensure_signed_after_deletion(conn, &proof.owner_did, proof.iat)?;
+                    ensure_space_signed_after_deletion(conn, space_uri(&input), proof.iat)?;
                     within_storage_limits(conn, &proof.owner_did, limits, || mutation(conn, input))
                 },
             )
@@ -272,6 +277,7 @@ pub(crate) async fn register_capability_inner(
         state,
         proof,
         validated,
+        |(space_str, _)| space_str.as_str(),
         now_i64,
         move |conn, (space_str, cap_pubkey_hex)| {
             conn.execute(
@@ -345,6 +351,7 @@ pub(crate) async fn revoke_capability_inner(
         state,
         proof,
         validated,
+        |(space_str, _)| space_str.as_str(),
         now_i64,
         move |conn, (space_str, cap_pubkey_hex)| {
             let n = conn.execute(
@@ -964,8 +971,13 @@ pub(crate) async fn put_record_inner(
     })();
 
     let owner_did = proof.owner_did.clone();
-    let (record_uri, cid_str, rev) =
-        owner_write(state, proof, validated, now_i64, move |conn, v| {
+    let (record_uri, cid_str, rev) = owner_write(
+        state,
+        proof,
+        validated,
+        |v| v.space_str.as_str(),
+        now_i64,
+        move |conn, v| {
             let rev = apply_materialized_record_mutation(
                 conn,
                 &v.space_str,
@@ -981,8 +993,9 @@ pub(crate) async fn put_record_inner(
                 },
             )?;
             Ok((v.record_uri, v.cid_str, rev))
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     Ok((
         StatusCode::OK,
@@ -1061,20 +1074,27 @@ pub(crate) async fn delete_record_inner(
     })();
 
     let owner_did = proof.owner_did.clone();
-    owner_write(state, proof, validated, now_i64, move |conn, v| {
-        apply_materialized_record_mutation(
-            conn,
-            &v.space_str,
-            &owner_did,
-            &v.collection,
-            &v.rkey,
-            now_i64,
-            now_u64,
-            v.explicit_rev.as_deref(),
-            RecordMutation::Delete,
-        )?;
-        Ok(())
-    })
+    owner_write(
+        state,
+        proof,
+        validated,
+        |v| v.space_str.as_str(),
+        now_i64,
+        move |conn, v| {
+            apply_materialized_record_mutation(
+                conn,
+                &v.space_str,
+                &owner_did,
+                &v.collection,
+                &v.rkey,
+                now_i64,
+                now_u64,
+                v.explicit_rev.as_deref(),
+                RecordMutation::Delete,
+            )?;
+            Ok(())
+        },
+    )
     .await?;
 
     Ok((StatusCode::OK, Json(json!({}))).into_response())
@@ -1115,7 +1135,7 @@ pub(crate) async fn delete_space_inner(
             .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
         if space.authority != proof.owner_did {
             return Err(SpacesdError::forbidden(
-                "AccountNotAuthorized",
+                "NotAuthorized",
                 "only the Space authority owner may delete a Space",
             ));
         }
@@ -1138,59 +1158,14 @@ pub(crate) async fn delete_space_inner(
                 validated,
                 |conn, space_str| {
                     ensure_signed_after_deletion(conn, &proof.owner_did, proof.iat)?;
-                    storage::delete_space_data(conn, &space_str, &proof.owner_did)
+                    ensure_space_signed_after_deletion(conn, &space_str, proof.iat)?;
+                    storage::delete_space_data(conn, &space_str, &proof.owner_did, proof.iat)
                 },
             )
         })
         .await?;
 
     Ok((StatusCode::OK, Json(json!({}))).into_response())
-}
-
-pub(crate) async fn get_storage_usage(
-    State(state): State<Arc<SpacesdState>>,
-    headers: HeaderMap,
-) -> Response {
-    match get_storage_usage_inner(&state, &headers).await {
-        Ok(resp) => resp,
-        Err(err) => err.into_response(),
-    }
-}
-
-/// Return the signing account's current storage usage, quota limit, remaining bytes, and per-Space
-/// breakdown.
-pub(crate) async fn get_storage_usage_inner(
-    state: &SpacesdState,
-    headers: &HeaderMap,
-) -> Result<Response, SpacesdError> {
-    let now_i64 = now_unix_i64();
-    let proof =
-        verify_owner_request(state, headers, "com.atproto.space.getStorageUsage", now_i64).await?;
-
-    let limits = state.storage_limits;
-    let prune_jtis = state.should_prune_used_jtis(now_i64);
-    let usage = state
-        .db
-        .write(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            commit_with_consumed_jti(
-                tx,
-                &proof.jti,
-                proof.exp,
-                now_i64,
-                prune_jtis,
-                "InvalidToken",
-                "replayed owner JWT jti",
-                Ok(()),
-                |conn, ()| {
-                    ensure_signed_after_deletion(conn, &proof.owner_did, proof.iat)?;
-                    storage::get_storage_usage(conn, &proof.owner_did, limits)
-                },
-            )
-        })
-        .await?;
-
-    Ok((StatusCode::OK, Json(usage)).into_response())
 }
 
 pub(crate) async fn delete_account_data(

@@ -15,6 +15,10 @@ const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
 pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
 
+/// Named migration identifier for PR #84 so concurrent v3 schema migrations (e.g. PR #86) can
+/// each run exactly once regardless of merge order or existing `user_version`.
+pub(crate) const RECLAIM_DELETED_SPACE_STORAGE_MIGRATION: &str = "v3_reclaim_deleted_space_storage";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
     Memory,
@@ -313,15 +317,34 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
     Ok(conn)
 }
 
+fn has_applied_migration(conn: &Connection, name: &str) -> Result<bool, SpacesdError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM space_schema_migrations WHERE name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )?)
+}
+
 fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= CURRENT_SCHEMA_VERSION {
+    if version >= CURRENT_SCHEMA_VERSION
+        && has_applied_migration(conn, RECLAIM_DELETED_SPACE_STORAGE_MIGRATION)?
+    {
         return Ok(());
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let tx_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if tx_version >= CURRENT_SCHEMA_VERSION {
+    let reclaim_applied = has_applied_migration(&tx, RECLAIM_DELETED_SPACE_STORAGE_MIGRATION)?;
+    if tx_version >= CURRENT_SCHEMA_VERSION && reclaim_applied {
         tx.commit()?;
         return Ok(());
     }
@@ -332,11 +355,22 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     if tx_version < 2 {
         storage::create_storage_accounting(&tx)?;
     }
-    if tx_version < 3 {
-        storage::purge_deleted_records_and_reconcile_usage(&tx)?;
+    if !reclaim_applied {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS space_schema_migrations (
+                 name TEXT PRIMARY KEY
+             ) WITHOUT ROWID;",
+        )?;
+        storage::migrate_reclaim_deleted_space_storage(&tx)?;
+        tx.execute(
+            "INSERT INTO space_schema_migrations (name) VALUES (?1)",
+            params![RECLAIM_DELETED_SPACE_STORAGE_MIGRATION],
+        )?;
     }
 
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    if tx_version < CURRENT_SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -928,6 +962,8 @@ mod tests {
             "SELECT latest_rev FROM space_inventory_state WHERE space_uri = 's'",
             // (space_uri, rev) index check
             "SELECT MAX(rev) FROM space_records WHERE space_uri = 's'",
+            // per-Space deletion tombstone lookup
+            "SELECT request_iat FROM space_deletions WHERE space_uri = 's'",
         ];
 
         for sql in queries {
