@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   contracts:
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: '0'
@@ -36,6 +36,12 @@ jobs:
       CARGO_NET_RETRY: '10'
       GIT_HTTP_LOW_SPEED_LIMIT: '1000'
       GIT_HTTP_LOW_SPEED_TIME: '60'
+      # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
+      # 45 min and was cancelled). Apply the mirror redirect via env instead of
+      # mutating ~/.gitconfig on self-hosted runners.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: 'url.https://github.com/joshlacal/jacquard.insteadOf'
+      GIT_CONFIG_VALUE_0: 'https://tangled.org/nonbinary.computer/jacquard'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,18 +73,12 @@ jobs:
           ref: 2ef95a9fe4b2a6578d7c155811ffd070f19436f2
           path: labyrinth
           persist-credentials: false
-      - name: Fetch jacquard from its GitHub mirror
-        # tangled.org stalls or resets clones of jacquard (Nov 21 this job hung
-        # 45 min and was cancelled). Cargo.lock now takes jacquard from the
-        # joshlacal/jacquard fork; the redirect stays for any older lockfile.
-        run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
       - name: Install Rust toolchain
         working-directory: catbird-atproto
         run: |
           set -euo pipefail
           rustup install
           toolchain="$(rustup show active-toolchain | awk '{print $1}')"
-          rustup default "$toolchain"
           rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
@@ -87,6 +87,7 @@ jobs:
         working-directory: catbird-atproto
         run: cargo machete
       - name: Cache Cargo artifacts # zizmor: ignore[cache-poisoning] (test-only workflow; publishes no artifacts)
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
