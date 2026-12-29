@@ -1,4 +1,4 @@
-use crate::SpacesdError;
+use crate::{storage, SpacesdError};
 use atproto_spaces::lthash::{
     compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
 };
@@ -11,7 +11,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 1;
+const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
@@ -117,6 +119,8 @@ pub(crate) struct DbPool {
     writer: Arc<Mutex<Connection>>,
     write_sem: Arc<Semaphore>,
     readers: Option<ReaderPool>,
+    #[cfg(test)]
+    write_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl DbPool {
@@ -140,6 +144,8 @@ impl DbPool {
             writer: Arc::new(Mutex::new(writer)),
             write_sem: Arc::new(Semaphore::new(1)),
             readers,
+            #[cfg(test)]
+            write_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -196,6 +202,9 @@ impl DbPool {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, SpacesdError> + Send + 'static,
     {
+        #[cfg(test)]
+        self.write_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let permit = self
             .write_sem
             .clone()
@@ -212,6 +221,17 @@ impl DbPool {
         })
         .await
         .map_err(|e| SpacesdError::Internal(format!("blocking write task failed: {e}")))?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_count(&self) -> usize {
+        self.write_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_write_count(&self) {
+        self.write_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -285,6 +305,10 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
     };
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    // Overwrite deleted rows, so that a deleted record does not stay readable in the file or in
+    // later backups of it. Give the disk space of a large deletion's WAL back afterwards.
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)?;
     migrate_if_needed(&mut conn)?;
     Ok(conn)
 }
@@ -302,6 +326,18 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
         return Ok(());
     }
 
+    if tx_version < 1 {
+        create_space_tables(&tx)?;
+    }
+    storage::create_storage_accounting(&tx)?;
+
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Schema version 1: records, their materialized commitments, capabilities and replay state.
+fn create_space_tables(tx: &Transaction<'_>) -> Result<(), SpacesdError> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS space_records (
              space_uri TEXT NOT NULL,
@@ -348,7 +384,7 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
          );",
     )?;
 
-    if !table_has_column(&tx, "space_records", "cid")? {
+    if !table_has_column(tx, "space_records", "cid")? {
         tx.execute("ALTER TABLE space_records ADD COLUMN cid TEXT", [])?;
     }
 
@@ -375,11 +411,7 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
              ON space_credential_bindings (expires_at);",
     )?;
 
-    backfill_cids_and_commitments(&tx)?;
-
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
-    tx.commit()?;
-    Ok(())
+    backfill_cids_and_commitments(tx)
 }
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, SpacesdError> {

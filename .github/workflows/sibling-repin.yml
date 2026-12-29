@@ -50,9 +50,11 @@ jobs:
           ./.github/scripts/clone-sibling-heads.sh \
             --dest "${ws}" \
             --write-heads "${RUNNER_TEMP}/sibling-repin-candidate/sibling-pins.json"
-          echo "CI_REPO=${ws}/catbird-atproto" >> "${GITHUB_ENV}"
-          echo "CI_MLS_REPO=${ws}/catbird-mls" >> "${GITHUB_ENV}"
-          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-atproto/target" >> "${GITHUB_ENV}"
+          {
+            echo "CI_REPO=${ws}/catbird-atproto"
+            echo "CI_MLS_REPO=${ws}/catbird-mls"
+            echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/catbird-atproto/target"
+          } >> "${GITHUB_ENV}"
 
       - name: Fetch jacquard from its GitHub mirror
         run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
@@ -85,22 +87,22 @@ jobs:
       - name: Run root unit and integration contract tests
         working-directory: ${{ env.CI_REPO }}
         run: |
-          cargo test $CARGO_LOCKED --features streaming,namespace-atproto-space,namespace-site-standard
-          cargo check $CARGO_LOCKED --no-default-features
+          cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} --features streaming,namespace-atproto-space,namespace-site-standard
+          cargo check ${CARGO_LOCKED:+"$CARGO_LOCKED"} --no-default-features
 
       - name: Verify the Petrel-backed Spaces compatibility library
         working-directory: ${{ env.CI_REPO }}
         run: |
-          cargo test $CARGO_LOCKED -p atproto-spaces
-          RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check $CARGO_LOCKED --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
-          tree=$(cargo tree $CARGO_LOCKED -p atproto-spaces -e normal,build)
+          cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} -p atproto-spaces
+          RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check ${CARGO_LOCKED:+"$CARGO_LOCKED"} --target wasm32-unknown-unknown -p atproto-spaces --no-default-features
+          tree=$(cargo tree ${CARGO_LOCKED:+"$CARGO_LOCKED"} -p atproto-spaces -e normal,build)
           if grep -E 'jacquard[- ]|catbird-atproto v' <<< "$tree"; then
             exit 1
           fi
 
       - name: Test the standalone Spaces service
         working-directory: ${{ env.CI_REPO }}
-        run: cargo test $CARGO_LOCKED -p atproto-spacesd
+        run: cargo test ${CARGO_LOCKED:+"$CARGO_LOCKED"} -p atproto-spacesd
 
       - name: Compile the matching native client against this SDK
         working-directory: ${{ env.CI_MLS_REPO }}

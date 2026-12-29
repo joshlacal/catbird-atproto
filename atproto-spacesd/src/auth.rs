@@ -15,7 +15,7 @@ use petrel_crypto::{
     ServiceAuthMethodPolicy, ServiceAuthRequiredClaims, ServiceAuthVerifier,
     ServiceAuthVerifierConfig,
 };
-use rusqlite::{params, ErrorCode, TransactionBehavior};
+use rusqlite::{params, ErrorCode, Transaction};
 use serde::Deserialize;
 use std::future::Future;
 use std::pin::pin;
@@ -104,56 +104,58 @@ struct OwnerJwtClaims {
 pub(crate) struct VerifiedOwnerProof {
     pub owner_did: String,
     pub jti: String,
+    pub iat: i64,
     pub exp: i64,
 }
 
-/// Record a single-use JWT `jti` in `space_used_jtis`, pruning expired rows and rejecting replays.
-pub(crate) async fn consume_used_jti(
-    state: &SpacesdState,
+/// Record a single-use JWT `jti` in `space_used_jtis` inside an existing `BEGIN IMMEDIATE`
+/// transaction, optionally pruning expired rows and rejecting replays.
+pub(crate) fn consume_used_jti_in_tx(
+    tx: &Transaction<'_>,
     jti: &str,
     exp: i64,
     now_secs: i64,
+    prune_expired: bool,
     replay_code: &'static str,
     replay_message: &'static str,
 ) -> Result<(), SpacesdError> {
-    let jti = jti.to_string();
-    state
-        .db
-        .write(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
-                params![now_secs],
-            )?;
-            match tx.execute(
-                "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
-                params![jti, exp],
-            ) {
-                Ok(_) => {}
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.code == ErrorCode::ConstraintViolation =>
-                {
-                    return Err(SpacesdError::unauthorized(replay_code, replay_message));
-                }
-                Err(e) => return Err(e.into()),
-            }
-            tx.commit()?;
-            Ok(())
-        })
-        .await
+    if prune_expired {
+        tx.execute(
+            "DELETE FROM space_used_jtis WHERE expires_at <= ?1",
+            params![now_secs],
+        )?;
+        // Every request signed before one of these deletions has expired by now.
+        tx.execute(
+            "DELETE FROM space_account_deletions WHERE request_iat <= ?1",
+            params![now_secs.saturating_sub(OWNER_JWT_MAX_LIFETIME_SECS)],
+        )?;
+    }
+    match tx.execute(
+        "INSERT INTO space_used_jtis (jti, expires_at) VALUES (?1, ?2)",
+        params![jti, exp],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == ErrorCode::ConstraintViolation =>
+        {
+            Err(SpacesdError::unauthorized(replay_code, replay_message))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// Authenticate an owner request via `Authorization: Bearer <jwt>` (and optional matching
-/// `X-Space-Owner-Did` header). Never trusts `X-Space-Owner-Did` without a valid cryptographic signature.
-pub(crate) async fn authenticate_owner(
+/// Cryptographically verify an owner request's `Authorization: Bearer <jwt>` (and optional
+/// matching `X-Space-Owner-Did` header) without touching SQLite. Callers must record the
+/// returned `jti` via [`consume_used_jti_in_tx`] inside their mutation transaction.
+pub(crate) async fn verify_owner_request(
     state: &SpacesdState,
     headers: &HeaderMap,
     expected_lxm: &str,
     now_secs: i64,
-) -> Result<String, SpacesdError> {
+) -> Result<VerifiedOwnerProof, SpacesdError> {
     let header_owner_did = extract_optional_owner_header(headers)?;
     let jwt = extract_bearer_jwt(headers)?;
-    let proof = verify_owner_jwt(
+    verify_owner_jwt(
         state,
         jwt,
         header_owner_did.as_deref(),
@@ -162,17 +164,7 @@ pub(crate) async fn authenticate_owner(
         None,
         now_secs,
     )
-    .await?;
-    consume_used_jti(
-        state,
-        &proof.jti,
-        proof.exp,
-        now_secs,
-        "InvalidToken",
-        "replayed owner JWT jti",
-    )
-    .await?;
-    Ok(proof.owner_did)
+    .await
 }
 
 /// Verify an owner delegation or service-auth JWT inside `authorizeSpaceSync`.
@@ -527,6 +519,7 @@ async fn verify_owner_jwt(
     Ok(VerifiedOwnerProof {
         owner_did: claims.iss,
         jti,
+        iat,
         exp: claims.exp,
     })
 }
@@ -586,6 +579,11 @@ async fn verify_via_petrel_service_auth(
         ));
     }
 
+    let iat = inspection
+        .claims
+        .iat
+        .ok_or_else(|| SpacesdError::unauthorized("InvalidToken", "owner JWT missing iat"))?;
+
     let now = UNIX_EPOCH + Duration::from_secs(u64::try_from(now_secs).unwrap_or(0));
     let method = ServiceAuthMethodPolicy::Exactly(expected_lxm.to_owned());
 
@@ -612,6 +610,7 @@ async fn verify_via_petrel_service_auth(
                     Ok(Ok(VerifiedOwnerProof {
                         owner_did: verified.issuer,
                         jti: verified_jti,
+                        iat,
                         exp,
                     }))
                 }
