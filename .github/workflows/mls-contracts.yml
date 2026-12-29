@@ -125,8 +125,6 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    env:
-      PETREL_REV: bda23aaafbfed16454bc1f70c389302b42d8d1ae
     steps:
       - name: Checkout catbird-atproto
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,9 +134,9 @@ jobs:
       - name: Check out pinned Petrel sibling repository
         run: |
           set -euo pipefail
-          git init -q ../Petrel
-          git -C ../Petrel fetch -q --depth 1 https://github.com/joshlacal/Petrel "${PETREL_REV}"
-          git -C ../Petrel checkout -q FETCH_HEAD
+          dest="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-docker-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
 
       - name: Run Trivy Dockerfile misconfiguration scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -168,7 +166,7 @@ jobs:
           context: .
           file: ./atproto-spacesd/Dockerfile
           build-contexts: |
-            petrel=../Petrel/rust
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
           tags: atproto-spacesd:ci
           push: false
           load: true
