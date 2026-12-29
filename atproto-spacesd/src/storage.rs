@@ -256,6 +256,7 @@ mod tests {
     use atproto_spaces::{
         derive_space_read_capability_keypair, mint_space_read_cap_jwt, SpaceReadCapClaims,
     };
+    use axum::body::Bytes;
     use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
     use ed25519_dalek::{Signer as _, SigningKey};
@@ -338,15 +339,17 @@ mod tests {
         }
     }
 
-    fn put_body(did: &str, name: &str, rkey: &str, size: usize) -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "space": space(did, name),
-            "repo": did,
-            "collection": COLLECTION,
-            "rkey": rkey,
-            "record": { "$type": COLLECTION, "text": "x".repeat(size) },
-        }))
-        .unwrap()
+    fn put_body(did: &str, name: &str, rkey: &str, size: usize) -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": space(did, name),
+                "repo": did,
+                "collection": COLLECTION,
+                "rkey": rkey,
+                "record": { "$type": COLLECTION, "text": "x".repeat(size) },
+            }))
+            .unwrap(),
+        )
     }
 
     async fn put(
@@ -357,7 +360,7 @@ mod tests {
         size: usize,
     ) -> Result<(), Refusal> {
         let headers = signed(state, did, "putRecord");
-        outcome(put_record_inner(state, &headers, &put_body(did, name, rkey, size)).await)
+        outcome(put_record_inner(state, &headers, put_body(did, name, rkey, size)).await)
     }
 
     async fn delete(
@@ -710,7 +713,7 @@ mod tests {
         for iat in [now - 10, now - 5] {
             let headers = signed_at(&state, ALICE, "putRecord", iat);
             assert_eq!(
-                outcome(put_record_inner(&state, &headers, &body).await),
+                outcome(put_record_inner(&state, &headers, body.clone()).await),
                 refused
             );
         }
@@ -721,16 +724,16 @@ mod tests {
         outcome(delete_account_data_inner(&state, &older).await).unwrap();
         let headers = signed_at(&state, ALICE, "putRecord", now - 10);
         assert_eq!(
-            outcome(put_record_inner(&state, &headers, &body).await),
+            outcome(put_record_inner(&state, &headers, body.clone()).await),
             refused
         );
 
         // Other accounts are not affected, and the account itself can start again.
         let headers = signed_at(&state, BOB, "putRecord", now - 10);
         let bobs = put_body(BOB, "b", "r1", 10);
-        outcome(put_record_inner(&state, &headers, &bobs).await).unwrap();
+        outcome(put_record_inner(&state, &headers, bobs).await).unwrap();
         let headers = signed_at(&state, ALICE, "putRecord", now);
-        outcome(put_record_inner(&state, &headers, &body).await).unwrap();
+        outcome(put_record_inner(&state, &headers, body).await).unwrap();
     }
 
     #[tokio::test]
@@ -822,7 +825,7 @@ mod tests {
         assert_eq!(rows(&state, ALICE).await, [0; 5]);
         let headers = signed_at(&state, ALICE, "putRecord", now_unix_i64() - 2);
         assert_eq!(
-            outcome(put_record_inner(&state, &headers, &put_body(ALICE, "a", "r1", 1)).await),
+            outcome(put_record_inner(&state, &headers, put_body(ALICE, "a", "r1", 1)).await),
             Err((StatusCode::UNAUTHORIZED, "InvalidToken"))
         );
     }
