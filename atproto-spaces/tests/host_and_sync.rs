@@ -1,5 +1,5 @@
 use atproto_spaces::credential_cache::{CredentialCache, DelegationMinter};
-use atproto_spaces::did_resolver::{DidDocument, StaticDidResolver};
+use atproto_spaces::did_resolver::{DidDocument, SpaceDidResolver, StaticDidResolver};
 use atproto_spaces::host::{InMemorySpaceHostBackend, SpaceHost, SpaceRecordPolicy};
 use atproto_spaces::kem::{decapsulate_p256, encode_p256_did_key, P256SecretKey};
 use atproto_spaces::lthash::{compute_dagcbor_cid, compute_record_element_hash, LtHash};
@@ -10,7 +10,10 @@ use atproto_spaces::star::{write_star_repo, StarRecordEntry};
 use atproto_spaces::sync_engine::{
     HttpResponse, SpaceSyncEngine, SpaceTransport, SyncMode, WriterSyncState, WriterUpdateEntry,
 };
-use atproto_spaces::tokens::{mint_space_token, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind};
+use atproto_spaces::tokens::{
+    mint_space_token, SpaceKeyResolver, SpaceSigningKey, SpaceTokenClaims, SpaceTokenKind,
+    SpaceVerifyingKey,
+};
 use atproto_spaces::SpacesError;
 use http::{HeaderMap, HeaderValue, Method};
 use p256::elliptic_curve::Generate;
@@ -26,7 +29,7 @@ use petrel_core::Bytes;
 use petrel_core::SpaceRef;
 use petrel_core::{Did, Tid, Uri};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 struct StaticDelegationMinter {
@@ -174,12 +177,14 @@ impl MockRepoHost {
     }
 }
 
+type InjectedErrorQueue = Rc<RefCell<VecDeque<(u16, Vec<u8>)>>>;
+
 struct MockNetwork {
     space_host: Rc<SpaceHost<InMemorySpaceHostBackend, Rc<StaticDidResolver>>>,
     repos: Rc<RefCell<BTreeMap<String, MockRepoHost>>>,
     now_sec: u64,
     authorize_calls: Rc<RefCell<usize>>,
-    next_list_writers_error: Rc<RefCell<Option<(u16, String, String)>>>,
+    next_list_writers_errors: InjectedErrorQueue,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -214,17 +219,12 @@ impl SpaceTransport for MockNetwork {
                 }
             }
             (Method::GET, "/xrpc/com.atproto.space.listWriters") => {
-                if let Some((status, error, message)) =
-                    self.next_list_writers_error.borrow_mut().take()
+                if let Some((status, body)) = self.next_list_writers_errors.borrow_mut().pop_front()
                 {
                     return Ok(HttpResponse {
                         status,
                         headers: HeaderMap::new(),
-                        body: serde_json::to_vec(&serde_json::json!({
-                            "error": error,
-                            "message": message,
-                        }))
-                        .unwrap(),
+                        body,
                     });
                 }
                 let req = ListWriters {
@@ -720,7 +720,7 @@ fn nov12_cold_open_incremental_sync_notify_fanout_writer_removal_and_star_recove
             repos: repos.clone(),
             now_sec,
             authorize_calls: Rc::new(RefCell::new(0)),
-            next_list_writers_error: Rc::new(RefCell::new(None)),
+            next_list_writers_errors: Rc::new(RefCell::new(VecDeque::new())),
         });
 
         let bob_minter = Rc::new(StaticDelegationMinter {
@@ -995,7 +995,7 @@ fn build_sync_harness() -> SyncHarness {
         repos: repos.clone(),
         now_sec,
         authorize_calls: Rc::new(RefCell::new(0)),
-        next_list_writers_error: Rc::new(RefCell::new(None)),
+        next_list_writers_errors: Rc::new(RefCell::new(VecDeque::new())),
     });
 
     let bob_minter = Rc::new(StaticDelegationMinter {
@@ -1295,76 +1295,171 @@ fn incremental_sync_invalid_cursor_and_future_rev_trigger_star_recovery() {
 }
 
 #[test]
-fn send_authenticated_get_only_evicts_and_retries_on_credential_revoked() {
+fn send_authenticated_get_evicts_and_retries_once_on_retryable_401_errors() {
     pollster_block_on(async {
         let h = build_sync_harness();
 
-        // Warm credential cache: exactly 1 authorizeSpaceSync call
+        let xrpc_body = |code: &str, message: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "error": code,
+                "message": message,
+            }))
+            .unwrap()
+        };
+
+        // Warm credential cache: exactly 1 authorizeSpaceSync call.
         h.sync_engine
             .list_writers(h.space_uri, None, Some(10), h.now_sec)
             .await
             .expect("initial list_writers warms cache");
         assert_eq!(*h.network.authorize_calls.borrow(), 1);
+        let mut expected_auth_calls = 1usize;
 
-        // Non-revocation HTTP 401 errors must NOT map to CredentialRevoked and must NOT re-auth
-        for (code, message) in [
-            ("TokenExpired", "jwt expired"),
-            ("InvalidToken", "bad token"),
-            ("InvalidDelegationToken", "bad delegation"),
-            ("InvalidSpaceSignature", "clock skew"),
-        ] {
-            *h.network.next_list_writers_error.borrow_mut() =
-                Some((401, code.to_string(), message.to_string()));
+        // 1. Retryable HTTP 401 rejections MUST evict the cached credential, re-auth once,
+        // and succeed when the fresh credential works.
+        let retryable_cases: &[(&str, Vec<u8>)] = &[
+            (
+                "CredentialRevoked",
+                xrpc_body("CredentialRevoked", "credential was revoked"),
+            ),
+            (
+                "InvalidSpaceSignature",
+                xrpc_body("InvalidSpaceSignature", "clock skew or rotated host key"),
+            ),
+            (
+                "BadSpaceSignature",
+                xrpc_body("BadSpaceSignature", "invalid signature"),
+            ),
+            ("TokenExpired", xrpc_body("TokenExpired", "jwt expired")),
+            ("InvalidToken", xrpc_body("InvalidToken", "bad token")),
+            ("bare 401", Vec::new()),
+        ];
+
+        for (label, body) in retryable_cases {
+            h.network
+                .next_list_writers_errors
+                .borrow_mut()
+                .push_back((401, body.clone()));
+            h.sync_engine
+                .list_writers(h.space_uri, None, Some(10), h.now_sec)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{label} must evict cache, re-auth once, and succeed on retry: {e}")
+                });
+            expected_auth_calls += 1;
+            assert_eq!(
+                *h.network.authorize_calls.borrow(),
+                expected_auth_calls,
+                "{label} must trigger exactly one authorizeSpaceSync refresh"
+            );
+        }
+
+        // 2. Non-retryable errors MUST NOT evict the cached credential or retry authorizeSpaceSync.
+        let non_retryable_cases: &[(&str, u16, Vec<u8>)] = &[
+            (
+                "403 Forbidden (AccountNotAuthorized)",
+                403,
+                xrpc_body("AccountNotAuthorized", "not a member"),
+            ),
+            ("bare 403 Forbidden", 403, Vec::new()),
+            (
+                "401 InvalidDelegationToken",
+                401,
+                xrpc_body("InvalidDelegationToken", "bad delegation"),
+            ),
+            (
+                "401 InvalidClientAttestation",
+                401,
+                xrpc_body("InvalidClientAttestation", "bad attestation"),
+            ),
+            (
+                "404 SpaceNotFound",
+                404,
+                xrpc_body("SpaceNotFound", "missing space"),
+            ),
+            (
+                "410 SpaceDeleted",
+                410,
+                xrpc_body("SpaceDeleted", "deleted space"),
+            ),
+            (
+                "500 InternalServerError",
+                500,
+                xrpc_body("InternalServerError", "upstream error"),
+            ),
+        ];
+
+        for (label, status, body) in non_retryable_cases {
+            h.network
+                .next_list_writers_errors
+                .borrow_mut()
+                .push_back((*status, body.clone()));
             let err = h
                 .sync_engine
                 .list_writers(h.space_uri, None, Some(10), h.now_sec)
                 .await
-                .expect_err("injected HTTP 401 must fail");
-
-            assert!(
-                !matches!(err, SpacesError::CredentialRevoked),
-                "HTTP 401 {code} must not map to CredentialRevoked"
-            );
-            match code {
-                "TokenExpired" | "InvalidToken" => {
-                    assert_eq!(
+                .expect_err(&format!("expected error for {label}"));
+            match *status {
+                403 => assert!(
+                    matches!(err, SpacesError::Forbidden(_)),
+                    "{label} must return Forbidden, got {err:?}"
+                ),
+                401 if label.contains("Delegation") => assert!(
+                    matches!(err, SpacesError::InvalidDelegationToken(_)),
+                    "{label} must return InvalidDelegationToken, got {err:?}"
+                ),
+                401 if label.contains("Attestation") => assert!(
+                    matches!(err, SpacesError::InvalidClientAttestation(_)),
+                    "{label} must return InvalidClientAttestation, got {err:?}"
+                ),
+                404 => assert!(
+                    matches!(err, SpacesError::SpaceNotFound(_)),
+                    "{label} must return SpaceNotFound, got {err:?}"
+                ),
+                410 => assert!(
+                    matches!(err, SpacesError::SpaceDeleted(_)),
+                    "{label} must return SpaceDeleted, got {err:?}"
+                ),
+                500 => assert!(
+                    matches!(
                         err,
                         SpacesError::Transport {
-                            status: Some(401),
-                            code: Some(code.to_string()),
-                            message: message.to_string(),
+                            status: Some(500),
+                            ..
                         }
-                    );
-                }
-                "InvalidDelegationToken" => {
-                    assert_eq!(
-                        err,
-                        SpacesError::InvalidDelegationToken(message.to_string())
-                    );
-                }
-                "InvalidSpaceSignature" => {
-                    assert_eq!(err, SpacesError::BadSpaceSignature(message.to_string()));
-                }
+                    ),
+                    "{label} must return 500 Transport error, got {err:?}"
+                ),
                 _ => unreachable!(),
             }
             assert_eq!(
                 *h.network.authorize_calls.borrow(),
-                1,
-                "HTTP 401 {code} must not evict cache or retry authorizeSpaceSync"
+                expected_auth_calls,
+                "{label} must not evict cache or retry authorizeSpaceSync"
             );
         }
 
-        // Explicit HTTP 401 CredentialRevoked MUST evict cache and retry authorizeSpaceSync once
-        *h.network.next_list_writers_error.borrow_mut() = Some((
-            401,
-            "CredentialRevoked".to_string(),
-            "credential was revoked".to_string(),
-        ));
-        h.sync_engine
+        // 3. Two consecutive 401 failures MUST stop after one bounded retry and return the second error.
+        {
+            let mut q = h.network.next_list_writers_errors.borrow_mut();
+            q.push_back((401, xrpc_body("TokenExpired", "first 401")));
+            q.push_back((401, xrpc_body("InvalidSpaceSignature", "second 401")));
+        }
+        let second_err = h
+            .sync_engine
             .list_writers(h.space_uri, None, Some(10), h.now_sec)
             .await
-            .expect("CredentialRevoked must evict cache, re-auth once, and succeed on retry");
-        assert_eq!(*h.network.authorize_calls.borrow(), 2);
+            .expect_err("two consecutive 401s must fail after one retry");
+        assert_eq!(
+            second_err,
+            SpacesError::BadSpaceSignature("second 401".to_string())
+        );
+        expected_auth_calls += 1;
+        assert_eq!(
+            *h.network.authorize_calls.borrow(),
+            expected_auth_calls,
+            "two consecutive 401s must only re-auth once"
+        );
     });
 }
 
@@ -1725,7 +1820,7 @@ fn parallel_get_record_fanout_respects_concurrency_cap_preserves_order_and_reuse
             repos,
             now_sec,
             authorize_calls: Rc::new(RefCell::new(0)),
-            next_list_writers_error: Rc::new(RefCell::new(None)),
+            next_list_writers_errors: Rc::new(RefCell::new(VecDeque::new())),
         });
 
         let transport = Rc::new(ParallelObservingTransport {
@@ -1863,7 +1958,7 @@ fn parallel_get_record_fanout_tampered_mac_fails_closed_and_credential_revoked_r
             repos,
             now_sec,
             authorize_calls: Rc::new(RefCell::new(0)),
-            next_list_writers_error: Rc::new(RefCell::new(None)),
+            next_list_writers_errors: Rc::new(RefCell::new(VecDeque::new())),
         });
 
         let transport = Rc::new(ParallelObservingTransport {
@@ -1921,6 +2016,364 @@ fn parallel_get_record_fanout_tampered_mac_fails_closed_and_credential_revoked_r
         );
         let actual_rkeys: Vec<String> = recovered.iter().map(|r| r.rkey.clone()).collect();
         assert_eq!(actual_rkeys, expected_rkeys);
+    });
+}
+
+#[test]
+fn writer_sync_paths_refresh_did_once_on_mac_mismatch() {
+    struct RefreshableDidResolver {
+        cached: RefCell<BTreeMap<String, DidDocument>>,
+        upstream: RefCell<BTreeMap<String, DidDocument>>,
+        force_refresh_calls: RefCell<BTreeMap<String, usize>>,
+    }
+
+    impl RefreshableDidResolver {
+        fn new() -> Self {
+            Self {
+                cached: RefCell::new(BTreeMap::new()),
+                upstream: RefCell::new(BTreeMap::new()),
+                force_refresh_calls: RefCell::new(BTreeMap::new()),
+            }
+        }
+
+        fn insert_both(&self, doc: DidDocument) {
+            self.cached.borrow_mut().insert(doc.id.clone(), doc.clone());
+            self.upstream.borrow_mut().insert(doc.id.clone(), doc);
+        }
+
+        fn update_upstream_only(&self, doc: DidDocument) {
+            self.upstream.borrow_mut().insert(doc.id.clone(), doc);
+        }
+
+        fn force_refresh_count(&self, did: &str) -> usize {
+            *self.force_refresh_calls.borrow().get(did).unwrap_or(&0)
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SpaceKeyResolver for RefreshableDidResolver {
+        async fn resolve_atproto_key(
+            &self,
+            did_or_issuer: &str,
+            force_refresh: bool,
+        ) -> atproto_spaces::Result<SpaceVerifyingKey> {
+            let did = did_or_issuer.split('#').next().unwrap_or(did_or_issuer);
+            let doc = self.resolve_did(did, force_refresh).await?;
+            doc.atproto_key
+                .ok_or_else(|| SpacesError::DidResolution(format!("DID {did} has no #atproto key")))
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SpaceDidResolver for RefreshableDidResolver {
+        async fn resolve_did(
+            &self,
+            did: &str,
+            force_refresh: bool,
+        ) -> atproto_spaces::Result<DidDocument> {
+            if force_refresh {
+                *self
+                    .force_refresh_calls
+                    .borrow_mut()
+                    .entry(did.to_string())
+                    .or_insert(0) += 1;
+                if let Some(doc) = self.upstream.borrow().get(did).cloned() {
+                    self.cached
+                        .borrow_mut()
+                        .insert(did.to_string(), doc.clone());
+                    return Ok(doc);
+                }
+            }
+            if let Some(doc) = self.cached.borrow().get(did).cloned() {
+                return Ok(doc);
+            }
+            let doc = self
+                .upstream
+                .borrow()
+                .get(did)
+                .cloned()
+                .ok_or_else(|| SpacesError::DidResolution(format!("DID not found: {did}")))?;
+            self.cached
+                .borrow_mut()
+                .insert(did.to_string(), doc.clone());
+            Ok(doc)
+        }
+    }
+
+    struct CountingTransport {
+        inner: Rc<MockNetwork>,
+        path_counts: RefCell<BTreeMap<String, usize>>,
+    }
+
+    impl CountingTransport {
+        fn new(inner: Rc<MockNetwork>) -> Self {
+            Self {
+                inner,
+                path_counts: RefCell::new(BTreeMap::new()),
+            }
+        }
+
+        fn count(&self, path: &str) -> usize {
+            *self.path_counts.borrow().get(path).unwrap_or(&0)
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SpaceTransport for CountingTransport {
+        async fn send_http(
+            &self,
+            method: Method,
+            url: &str,
+            headers: &HeaderMap,
+            body: Option<&[u8]>,
+        ) -> atproto_spaces::Result<HttpResponse> {
+            let path = url::Url::parse(url).unwrap().path().to_string();
+            *self.path_counts.borrow_mut().entry(path).or_insert(0) += 1;
+            self.inner.send_http(method, url, headers, body).await
+        }
+    }
+
+    pollster_block_on(async {
+        let now_sec = 1_762_000_000u64;
+        let authority_did = "did:web:mls.catbird.blue";
+        let alice_did = "did:plc:alice00000000000000000000";
+        let bob_did = "did:plc:bob0000000000000000000000";
+        let space_uri =
+            "at:space/did:web:mls.catbird.blue/blue.catbird.partridge.conversation/01980a11";
+        let collection = "blue.catbird.partridge.batch";
+
+        let authority_sk = SpaceSigningKey::random_p256();
+        let alice_sk = SpaceSigningKey::random_p256();
+        let bob_sk = SpaceSigningKey::random_p256();
+        let alice_kem_v1 = P256SecretKey::generate();
+
+        let host_did_resolver = Rc::new(StaticDidResolver::new());
+        let client_did_resolver = Rc::new(RefreshableDidResolver::new());
+
+        let auth_doc = DidDocument::with_keys(
+            authority_did,
+            authority_sk.verifying_key(),
+            None,
+            "https://mls.catbird.blue",
+        );
+        let alice_doc_v1 = DidDocument::with_keys(
+            alice_did,
+            alice_sk.verifying_key(),
+            Some(encode_p256_did_key(&alice_kem_v1.public_key())),
+            "https://pds-alice.example",
+        );
+        let bob_doc = DidDocument::with_keys(
+            bob_did,
+            bob_sk.verifying_key(),
+            None,
+            "https://pds-bob.example",
+        );
+        for doc in [&auth_doc, &alice_doc_v1, &bob_doc] {
+            host_did_resolver.insert(doc.clone());
+            client_did_resolver.insert_both(doc.clone());
+        }
+
+        let backend = InMemorySpaceHostBackend::new();
+        backend.create_space(
+            space_uri,
+            authority_did,
+            SpaceRecordPolicy::Members(vec![alice_did.to_string(), bob_did.to_string()]),
+        );
+        let space_host = Rc::new(SpaceHost::new(
+            authority_did.to_string(),
+            authority_sk,
+            host_did_resolver,
+            backend,
+        ));
+
+        let mut alice_repo = MockRepoHost::new(alice_did, alice_kem_v1);
+        alice_repo.put_record(
+            collection,
+            "3l2aaaaaaaa01",
+            "3l2aaaaaaaaab",
+            serde_json::json!({ "$type": collection, "seq": 1 }),
+        );
+        let mut repo_map = BTreeMap::new();
+        repo_map.insert(alice_did.to_string(), alice_repo);
+        let repos = Rc::new(RefCell::new(repo_map));
+
+        let network = Rc::new(MockNetwork {
+            space_host,
+            repos: repos.clone(),
+            now_sec,
+            authorize_calls: Rc::new(RefCell::new(0)),
+            next_list_writers_errors: Rc::new(RefCell::new(VecDeque::new())),
+        });
+        let transport = Rc::new(CountingTransport::new(network));
+
+        let bob_minter = Rc::new(StaticDelegationMinter {
+            user_did: bob_did.to_string(),
+            user_signing_key: bob_sk,
+            fixed_jti: None,
+            now_sec,
+        });
+        let cred_cache = Rc::new(CredentialCache::new(
+            transport.clone(),
+            client_did_resolver.clone(),
+            bob_minter,
+        ));
+        let sync_engine =
+            SpaceSyncEngine::new(transport.clone(), client_did_resolver.clone(), cred_cache);
+
+        // --- 1. fetch_newest_records_verified ---
+        // (a) Writer rotates #atproto_kem on PDS and upstream DID doc, while client cache is stale.
+        let alice_kem_v2 = P256SecretKey::generate();
+        let alice_doc_v2 = DidDocument::with_keys(
+            alice_did,
+            alice_sk.verifying_key(),
+            Some(encode_p256_did_key(&alice_kem_v2.public_key())),
+            "https://pds-alice.example",
+        );
+        repos.borrow_mut().get_mut(alice_did).unwrap().kem_secret = alice_kem_v2;
+        client_did_resolver.update_upstream_only(alice_doc_v2);
+
+        let before_get_record = transport.count("/xrpc/com.atproto.space.getRecord");
+        let before_refresh = client_did_resolver.force_refresh_count(alice_did);
+        let recs = sync_engine
+            .fetch_newest_records_verified(space_uri, alice_did, collection, 10, now_sec)
+            .await
+            .expect("fetch_newest_records_verified must heal after writer #atproto_kem rotation");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            client_did_resolver.force_refresh_count(alice_did),
+            before_refresh + 1
+        );
+        assert_eq!(
+            transport.count("/xrpc/com.atproto.space.getRecord"),
+            before_get_record + 2
+        );
+
+        // (b) When #atproto_kem did NOT change (tampered MAC), return MacMismatch with NO second HTTP fetch.
+        repos
+            .borrow_mut()
+            .get_mut(alice_did)
+            .unwrap()
+            .tamper_next_record_mac = true;
+        let before_get_record = transport.count("/xrpc/com.atproto.space.getRecord");
+        let before_refresh = client_did_resolver.force_refresh_count(alice_did);
+        let err = sync_engine
+            .fetch_newest_records_verified(space_uri, alice_did, collection, 10, now_sec)
+            .await
+            .expect_err("unchanged #atproto_kem must return MacMismatch");
+        assert!(matches!(err, SpacesError::MacMismatch(_)));
+        assert_eq!(
+            client_did_resolver.force_refresh_count(alice_did),
+            before_refresh + 1
+        );
+        assert_eq!(
+            transport.count("/xrpc/com.atproto.space.getRecord"),
+            before_get_record + 1,
+            "unchanged #atproto_kem must not issue a second getRecord HTTP fetch"
+        );
+
+        // --- 2. sync_writer_repo (incremental listRepoOps) ---
+        // (a) Writer rotates #atproto_kem on PDS and upstream DID doc, while client cache is stale.
+        let alice_kem_v3 = P256SecretKey::generate();
+        let alice_doc_v3 = DidDocument::with_keys(
+            alice_did,
+            alice_sk.verifying_key(),
+            Some(encode_p256_did_key(&alice_kem_v3.public_key())),
+            "https://pds-alice.example",
+        );
+        repos.borrow_mut().get_mut(alice_did).unwrap().kem_secret = alice_kem_v3;
+        client_did_resolver.update_upstream_only(alice_doc_v3);
+
+        let mut inc_state = WriterSyncState::empty();
+        let before_list_ops = transport.count("/xrpc/com.atproto.space.listRepoOps");
+        let before_refresh = client_did_resolver.force_refresh_count(alice_did);
+        let inc_outcome = sync_engine
+            .sync_writer_repo(space_uri, alice_did, &mut inc_state, false, now_sec)
+            .await
+            .expect("sync_writer_repo must heal after writer #atproto_kem rotation");
+        assert_eq!(inc_outcome.mode, SyncMode::Incremental);
+        assert_eq!(inc_outcome.upserts.len(), 1);
+        assert_eq!(
+            client_did_resolver.force_refresh_count(alice_did),
+            before_refresh + 1
+        );
+        assert_eq!(
+            transport.count("/xrpc/com.atproto.space.listRepoOps"),
+            before_list_ops + 2
+        );
+
+        // (b) When #atproto_kem did NOT change (server uses unannounced/mismatched key),
+        // return MacMismatch without a second listRepoOps HTTP fetch and without mutating state.
+        let saved_inc_state = inc_state.clone();
+        repos.borrow_mut().get_mut(alice_did).unwrap().kem_secret = P256SecretKey::generate();
+        let before_list_ops = transport.count("/xrpc/com.atproto.space.listRepoOps");
+        let before_refresh = client_did_resolver.force_refresh_count(alice_did);
+        let err = sync_engine
+            .sync_writer_repo(space_uri, alice_did, &mut inc_state, false, now_sec)
+            .await
+            .expect_err("unchanged #atproto_kem must return MacMismatch on listRepoOps");
+        assert!(matches!(err, SpacesError::MacMismatch(_)));
+        assert_eq!(inc_state, saved_inc_state);
+        assert_eq!(
+            client_did_resolver.force_refresh_count(alice_did),
+            before_refresh + 1
+        );
+        assert_eq!(
+            transport.count("/xrpc/com.atproto.space.listRepoOps"),
+            before_list_ops + 1,
+            "unchanged #atproto_kem must not issue a second listRepoOps HTTP fetch"
+        );
+
+        // --- 3. recover_writer_repo_via_star (getRepo) ---
+        // (a) Writer rotates #atproto_kem on PDS and upstream DID doc, while client cache is stale.
+        let alice_kem_v4 = P256SecretKey::generate();
+        let alice_doc_v4 = DidDocument::with_keys(
+            alice_did,
+            alice_sk.verifying_key(),
+            Some(encode_p256_did_key(&alice_kem_v4.public_key())),
+            "https://pds-alice.example",
+        );
+        repos.borrow_mut().get_mut(alice_did).unwrap().kem_secret = alice_kem_v4;
+        client_did_resolver.update_upstream_only(alice_doc_v4);
+
+        let mut star_state = WriterSyncState::empty();
+        let before_get_repo = transport.count("/xrpc/com.atproto.space.getRepo");
+        let before_refresh = client_did_resolver.force_refresh_count(alice_did);
+        let star_outcome = sync_engine
+            .recover_writer_repo_via_star(space_uri, alice_did, &mut star_state, now_sec)
+            .await
+            .expect("recover_writer_repo_via_star must heal after writer #atproto_kem rotation");
+        assert_eq!(star_outcome.mode, SyncMode::StarRecovery);
+        assert_eq!(star_outcome.upserts.len(), 1);
+        assert_eq!(
+            client_did_resolver.force_refresh_count(alice_did),
+            before_refresh + 1
+        );
+        assert_eq!(
+            transport.count("/xrpc/com.atproto.space.getRepo"),
+            before_get_repo + 2
+        );
+
+        // (b) When #atproto_kem did NOT change, return MacMismatch without a second getRepo HTTP fetch
+        // and without mutating state.
+        let saved_star_state = star_state.clone();
+        repos.borrow_mut().get_mut(alice_did).unwrap().kem_secret = P256SecretKey::generate();
+        let before_get_repo = transport.count("/xrpc/com.atproto.space.getRepo");
+        let before_refresh = client_did_resolver.force_refresh_count(alice_did);
+        let err = sync_engine
+            .recover_writer_repo_via_star(space_uri, alice_did, &mut star_state, now_sec)
+            .await
+            .expect_err("unchanged #atproto_kem must return MacMismatch on getRepo");
+        assert!(matches!(err, SpacesError::MacMismatch(_)));
+        assert_eq!(star_state, saved_star_state);
+        assert_eq!(
+            client_did_resolver.force_refresh_count(alice_did),
+            before_refresh + 1
+        );
+        assert_eq!(
+            transport.count("/xrpc/com.atproto.space.getRepo"),
+            before_get_repo + 1,
+            "unchanged #atproto_kem must not issue a second getRepo HTTP fetch"
+        );
     });
 }
 
