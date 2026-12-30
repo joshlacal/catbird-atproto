@@ -562,40 +562,29 @@ fn backfill_cids_and_commitments(tx: &Transaction<'_>) -> Result<(), SpacesdErro
     Ok(())
 }
 
-const TID_CHARS: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+const MAX_TID_RAW_VALUE: u64 = (petrel_core::Tid::MAX_TIMESTAMP_MICROS << 10) | 0x3ff;
 
 pub(crate) fn encode_tid_raw(val: u64) -> String {
-    let masked = val & ((1u64 << 63) - 1);
-    let mut out = [b'2'; 13];
-    let mut cur = masked;
-    for i in (0..13).rev() {
-        out[i] = TID_CHARS[(cur & 0x1f) as usize];
-        cur >>= 5;
-    }
-    String::from_utf8(out.to_vec()).expect("TID_CHARS is valid ASCII")
+    let timestamp_micros = (val >> 10) & petrel_core::Tid::MAX_TIMESTAMP_MICROS;
+    let clock_id = (val & 0x3ff) as u16;
+    petrel_core::Tid::from_parts(timestamp_micros, clock_id)
+        .expect("53-bit timestamp and 10-bit clock ID always form a valid TID")
+        .into_string()
 }
 
 pub(crate) fn decode_tid_raw(tid: &str) -> Option<u64> {
-    if tid.len() != 13 {
-        return None;
-    }
-    let bytes = tid.as_bytes();
-    if !matches!(bytes[0], b'2'..=b'7' | b'a'..=b'j') {
-        return None;
-    }
-    let mut acc = 0u64;
-    for &b in bytes {
-        let digit = TID_CHARS.iter().position(|&c| c == b)? as u64;
-        acc = (acc << 5) | digit;
-    }
-    Some(acc)
+    petrel_core::Tid::parse(tid)
+        .ok()
+        .map(|parsed| parsed.value())
 }
 
 pub(crate) fn next_monotonic_tid(now_secs: u64, prev_rev: Option<&str>) -> String {
-    let now_micros = now_secs.saturating_mul(1_000_000);
-    let candidate = (now_micros << 10) & ((1u64 << 63) - 1);
+    let now_micros = now_secs
+        .saturating_mul(1_000_000)
+        .min(petrel_core::Tid::MAX_TIMESTAMP_MICROS);
+    let candidate = now_micros << 10;
     let next = match prev_rev.and_then(decode_tid_raw) {
-        Some(prev) if prev >= candidate => prev.saturating_add(1),
+        Some(prev) if prev >= candidate => prev.saturating_add(1).min(MAX_TID_RAW_VALUE),
         _ => candidate,
     };
     encode_tid_raw(next)
@@ -909,5 +898,38 @@ mod tests {
                 "unexpected TEMP B-TREE sort for `{sql}`, got: {joined}"
             );
         }
+    }
+
+    #[test]
+    fn tid_codec_enforces_53_bit_timestamp_and_rejects_malformed_leading_chars() {
+        assert_eq!(encode_tid_raw(0), "2222222222222");
+        assert_eq!(decode_tid_raw("2222222222222"), Some(0));
+        assert_eq!(encode_tid_raw(MAX_TID_RAW_VALUE), "bzzzzzzzzzzzz");
+        assert_eq!(decode_tid_raw("bzzzzzzzzzzzz"), Some(MAX_TID_RAW_VALUE));
+
+        // Bit 63 (above 53-bit timestamp + 10-bit clock ID) is stripped by encode_tid_raw.
+        let with_high_bit = (1u64 << 63) | (1_700_000_000_123_456u64 << 10) | 42;
+        let encoded = encode_tid_raw(with_high_bit);
+        let parsed = petrel_core::Tid::parse(&encoded).expect("canonical TID");
+        assert_eq!(parsed.timestamp_micros(), 1_700_000_000_123_456);
+        assert_eq!(parsed.clock_id(), 42);
+        assert_eq!(decode_tid_raw(&encoded), Some(parsed.value()));
+
+        // Malformed lengths, invalid alphabet, and leading chars 'c'..'j' / 'z' are rejected.
+        assert!(decode_tid_raw("short").is_none());
+        assert!(decode_tid_raw("zzzzzzzzzzzzz").is_none());
+        assert!(decode_tid_raw("c222222222222").is_none());
+        assert!(decode_tid_raw("jzzzzzzzzzzzz").is_none());
+        assert!(decode_tid_raw("0222222222222").is_none());
+
+        // Monotonicity strictly increases even when clock stalls or moves backward.
+        let t1 = next_monotonic_tid(1_700_000_000, None);
+        let t2 = next_monotonic_tid(1_700_000_000, Some(&t1));
+        let t3 = next_monotonic_tid(1_699_999_999, Some(&t2));
+        assert!(t2 > t1);
+        assert!(t3 > t2);
+        assert!(petrel_core::Tid::parse(&t1).is_ok());
+        assert!(petrel_core::Tid::parse(&t2).is_ok());
+        assert!(petrel_core::Tid::parse(&t3).is_ok());
     }
 }

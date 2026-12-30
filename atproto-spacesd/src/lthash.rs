@@ -108,3 +108,46 @@ pub fn compute_inventory_element_hash(
     hasher.finalize_xof().fill(&mut out);
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_inventory_shared_conformance_vector() {
+        let alice = compute_inventory_element_hash(
+            "did:plc:alice",
+            "3m2aaaaaaaaa2",
+            "3m2aaaaaaaab2",
+            &[0x11u8; 32],
+        )
+        .unwrap();
+        let bob = compute_inventory_element_hash(
+            "did:plc:bob",
+            "3m2aaaaaaaac2",
+            "3m2aaaaaaaad2",
+            &[0x22u8; 32],
+        )
+        .unwrap();
+
+        let mut ab = LtHash::empty();
+        ab.add(&alice);
+        ab.add(&bob);
+
+        let mut ba = LtHash::empty();
+        ba.add(&bob);
+        ba.add(&alice);
+
+        let expected: [u8; LTHASH_COMMITMENT_BYTES] = [
+            0x59, 0xf3, 0xff, 0xc1, 0x85, 0x19, 0xba, 0x4a, 0x64, 0xad, 0x1f, 0x90, 0xc9, 0x0d,
+            0x41, 0x6f, 0xa0, 0x6b, 0x96, 0x7c, 0x10, 0x69, 0x5b, 0xea, 0x70, 0xea, 0x27, 0x70,
+            0xe9, 0x09, 0xc6, 0xb8,
+        ];
+        assert_eq!(ab.commitment(), expected);
+        assert_eq!(ba.commitment(), expected);
+
+        ab.remove(&alice);
+        ab.remove(&bob);
+        assert_eq!(ab, LtHash::empty());
+    }
+}
