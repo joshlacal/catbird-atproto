@@ -578,16 +578,36 @@ pub(crate) fn decode_tid_raw(tid: &str) -> Option<u64> {
         .map(|parsed| parsed.value())
 }
 
-pub(crate) fn next_monotonic_tid(now_secs: u64, prev_rev: Option<&str>) -> String {
+pub(crate) fn next_monotonic_tid(
+    now_secs: u64,
+    prev_rev: Option<&str>,
+) -> Result<String, SpacesdError> {
     let now_micros = now_secs
         .saturating_mul(1_000_000)
         .min(petrel_core::Tid::MAX_TIMESTAMP_MICROS);
     let candidate = now_micros << 10;
-    let next = match prev_rev.and_then(decode_tid_raw) {
-        Some(prev) if prev >= candidate => prev.saturating_add(1).min(MAX_TID_RAW_VALUE),
-        _ => candidate,
+    let next = match prev_rev {
+        None => candidate,
+        Some(prev_str) => {
+            let prev = decode_tid_raw(prev_str).ok_or_else(|| {
+                SpacesdError::Internal(format!(
+                    "stored writer rev {prev_str:?} is not a canonical 13-character TID"
+                ))
+            })?;
+            if prev >= candidate {
+                prev.checked_add(1)
+                    .filter(|&v| v <= MAX_TID_RAW_VALUE)
+                    .ok_or_else(|| {
+                        SpacesdError::Internal(format!(
+                            "cannot allocate monotonic TID strictly greater than maximum rev {prev_str}"
+                        ))
+                    })?
+            } else {
+                candidate
+            }
+        }
     };
-    encode_tid_raw(next)
+    Ok(encode_tid_raw(next))
 }
 
 #[cfg(test)]
@@ -923,13 +943,47 @@ mod tests {
         assert!(decode_tid_raw("0222222222222").is_none());
 
         // Monotonicity strictly increases even when clock stalls or moves backward.
-        let t1 = next_monotonic_tid(1_700_000_000, None);
-        let t2 = next_monotonic_tid(1_700_000_000, Some(&t1));
-        let t3 = next_monotonic_tid(1_699_999_999, Some(&t2));
+        let t1 = next_monotonic_tid(1_700_000_000, None).expect("initial TID");
+        let t2 = next_monotonic_tid(1_700_000_000, Some(&t1)).expect("stalled clock TID");
+        let t3 = next_monotonic_tid(1_699_999_999, Some(&t2)).expect("backward clock TID");
         assert!(t2 > t1);
         assert!(t3 > t2);
         assert!(petrel_core::Tid::parse(&t1).is_ok());
         assert!(petrel_core::Tid::parse(&t2).is_ok());
         assert!(petrel_core::Tid::parse(&t3).is_ok());
+
+        // Normal clock-ID rollover: 0x3ff increments into the next microsecond with clock_id = 0.
+        let rollover_prev = encode_tid_raw((1_700_000_000_000_000u64 << 10) | 0x3ff);
+        let rollover_next =
+            next_monotonic_tid(1_700_000_000, Some(&rollover_prev)).expect("clock-id rollover");
+        let rollover_parsed = petrel_core::Tid::parse(&rollover_next).expect("canonical rollover");
+        assert!(rollover_next > rollover_prev);
+        assert_eq!(rollover_parsed.timestamp_micros(), 1_700_000_000_000_001);
+        assert_eq!(rollover_parsed.clock_id(), 0);
+
+        // One below the maximum advances to the maximum, and the next allocation fails explicitly.
+        let near_max = encode_tid_raw(MAX_TID_RAW_VALUE - 1);
+        let max_tid = next_monotonic_tid(1_700_000_000, Some(&near_max)).expect("advance to max");
+        assert_eq!(max_tid, "bzzzzzzzzzzzz");
+        assert!(matches!(
+            next_monotonic_tid(1_700_000_000, Some(&max_tid)),
+            Err(SpacesdError::Internal(ref msg)) if msg.contains("maximum rev")
+        ));
+        assert!(matches!(
+            next_monotonic_tid(u64::MAX, Some(&max_tid)),
+            Err(SpacesdError::Internal(ref msg)) if msg.contains("maximum rev")
+        ));
+
+        // Legacy noncanonical heads outside the 53-bit canonical range must fail explicitly rather
+        // than falling through to a smaller candidate TID.
+        for legacy in ["c222222222222", "zzzzzzzzzzzzz", "0222222222222", "short"] {
+            assert!(
+                matches!(
+                    next_monotonic_tid(1_700_000_000, Some(legacy)),
+                    Err(SpacesdError::Internal(ref msg)) if msg.contains("canonical 13-character TID")
+                ),
+                "expected legacy head {legacy:?} to fail explicitly"
+            );
+        }
     }
 }
