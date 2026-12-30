@@ -20,6 +20,7 @@ use web_time::{Duration, Instant};
 
 pub const DEFAULT_PLC_DIRECTORY_URL: &str = "https://plc.directory";
 pub const DEFAULT_DID_CACHE_TTL_SECS: u64 = 300;
+pub const DEFAULT_DID_REFRESH_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_DID_CACHE_MAX_ENTRIES: usize = 1024;
 const K256_MULTICODEC_PREFIX: [u8; 2] = [0xe7, 0x01];
 
@@ -223,7 +224,7 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
             plc_directory_url: DEFAULT_PLC_DIRECTORY_URL.to_string(),
             allow_insecure_http_did_web: false,
             ttl: Duration::from_secs(DEFAULT_DID_CACHE_TTL_SECS),
-            refresh_cooldown: Duration::ZERO,
+            refresh_cooldown: Duration::from_secs(DEFAULT_DID_REFRESH_COOLDOWN_SECS),
             max_cache_entries: DEFAULT_DID_CACHE_MAX_ENTRIES,
             cache: RwLock::new(BTreeMap::new()),
         }
@@ -310,6 +311,27 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         self.insert_cache_entry_with_ed25519(did, doc, Vec::new(), now);
     }
 
+    fn get_cached_entry(
+        &self,
+        did: &str,
+        force_refresh: bool,
+        now: Instant,
+    ) -> Option<CachedDidDocument> {
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(did)?;
+        if now >= entry.expires_at {
+            return None;
+        }
+        let within_cooldown = force_refresh
+            && !self.refresh_cooldown.is_zero()
+            && now.saturating_duration_since(entry.inserted_at) < self.refresh_cooldown;
+        if !force_refresh || within_cooldown {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
     /// Resolve a DID document along with any Ed25519 verification keys authorized for
     /// `#atproto` or `authentication`, using a caller-supplied async byte fetcher.
     ///
@@ -325,19 +347,8 @@ impl<T: SpaceTransport> HttpDidResolver<T> {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<Vec<u8>>>,
     {
-        let now = Instant::now();
-        {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(did) {
-                if now < entry.expires_at {
-                    let within_cooldown = force_refresh
-                        && !self.refresh_cooldown.is_zero()
-                        && now.saturating_duration_since(entry.inserted_at) < self.refresh_cooldown;
-                    if !force_refresh || within_cooldown {
-                        return Ok((entry.doc.clone(), entry.ed25519_auth_keys.clone(), true));
-                    }
-                }
-            }
+        if let Some(entry) = self.get_cached_entry(did, force_refresh, Instant::now()) {
+            return Ok((entry.doc, entry.ed25519_auth_keys, true));
         }
         let url = self.resolution_url(did)?;
         let bytes = fetch(url).await?;
@@ -384,13 +395,8 @@ impl<T: SpaceTransport> SpaceKeyResolver for HttpDidResolver<T> {
 #[async_trait::async_trait(?Send)]
 impl<T: SpaceTransport> SpaceDidResolver for HttpDidResolver<T> {
     async fn resolve_did(&self, did: &str, force_refresh: bool) -> Result<DidDocument> {
-        if !force_refresh {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(did) {
-                if Instant::now() < entry.expires_at {
-                    return Ok(entry.doc.clone());
-                }
-            }
+        if let Some(entry) = self.get_cached_entry(did, force_refresh, Instant::now()) {
+            return Ok(entry.doc);
         }
         let url = self.resolution_url(did)?;
         let mut headers = HeaderMap::new();
@@ -1034,5 +1040,184 @@ mod tests {
         let resolver_strict = HttpDidResolver::new(StaticBodyTransport(public_body));
         let strict_doc = block_on_ready(resolver_strict.resolve_did(public_did, false)).unwrap();
         assert!(strict_doc.space_host_endpoint().is_err());
+    }
+
+    #[test]
+    fn http_did_resolver_resolve_did_honors_refresh_cooldown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SequenceTransport {
+            bodies: Vec<Vec<u8>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl SpaceTransport for SequenceTransport {
+            async fn send_http(
+                &self,
+                _method: Method,
+                _url: &str,
+                _headers: &HeaderMap,
+                _body: Option<&[u8]>,
+            ) -> Result<HttpResponse> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let body = self
+                    .bodies
+                    .get(idx)
+                    .or_else(|| self.bodies.last())
+                    .expect("non-empty bodies")
+                    .clone();
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: HeaderMap::new(),
+                    body,
+                })
+            }
+        }
+
+        fn block_on_ready<F: Future>(fut: F) -> F::Output {
+            use std::pin::pin;
+            use std::task::{Context, Poll, Waker};
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut fut = pin!(fut);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => out,
+                Poll::Pending => panic!("expected immediately-ready future"),
+            }
+        }
+
+        let did = "did:web:writer.catbird.blue";
+        let kem_v1 =
+            encode_p256_did_key(&p256::SecretKey::from_slice(&[11; 32]).unwrap().public_key());
+        let kem_v2 =
+            encode_p256_did_key(&p256::SecretKey::from_slice(&[22; 32]).unwrap().public_key());
+        let make_doc_body = |kem_did_key: &str| {
+            let multibase_key = kem_did_key.strip_prefix("did:key:").unwrap();
+            serde_json::to_vec(&serde_json::json!({
+                "id": did,
+                "verificationMethod": [
+                    {
+                        "id": format!("{did}#atproto_kem"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": multibase_key,
+                    }
+                ],
+                "service": [
+                    {
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": "https://pds.catbird.blue",
+                    }
+                ],
+            }))
+            .unwrap()
+        };
+        let body_v1 = make_doc_body(&kem_v1);
+        let body_v2 = make_doc_body(&kem_v2);
+
+        // 1. Default HttpDidResolver::new sets a non-zero refresh_cooldown and suppresses
+        // immediate force_refresh HTTP fetches.
+        let default_resolver = HttpDidResolver::new(SequenceTransport {
+            bodies: vec![body_v1.clone(), body_v2.clone()],
+            calls: AtomicUsize::new(0),
+        });
+        assert_eq!(
+            default_resolver.refresh_cooldown,
+            Duration::from_secs(DEFAULT_DID_REFRESH_COOLDOWN_SECS)
+        );
+        let first = block_on_ready(default_resolver.resolve_did(did, false)).unwrap();
+        assert_eq!(first.atproto_kem_did_key.as_deref(), Some(kem_v1.as_str()));
+        assert_eq!(default_resolver.transport.calls.load(Ordering::SeqCst), 1);
+
+        let forced_within_default_cooldown =
+            block_on_ready(default_resolver.resolve_did(did, true)).unwrap();
+        assert_eq!(
+            forced_within_default_cooldown
+                .atproto_kem_did_key
+                .as_deref(),
+            Some(kem_v1.as_str())
+        );
+        assert_eq!(
+            default_resolver.transport.calls.load(Ordering::SeqCst),
+            1,
+            "force_refresh within default cooldown must not issue an HTTP fetch"
+        );
+
+        // 2. Once refresh_cooldown elapses, force_refresh fetches the rotated DID document and
+        // resets the cooldown window.
+        let short_cooldown_resolver = HttpDidResolver::new(SequenceTransport {
+            bodies: vec![body_v1.clone(), body_v2.clone()],
+            calls: AtomicUsize::new(0),
+        })
+        .with_refresh_cooldown(Duration::from_millis(25));
+
+        let d1 = block_on_ready(short_cooldown_resolver.resolve_did(did, false)).unwrap();
+        assert_eq!(d1.atproto_kem_did_key.as_deref(), Some(kem_v1.as_str()));
+        assert_eq!(
+            short_cooldown_resolver
+                .transport
+                .calls
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        let d1_cached = block_on_ready(short_cooldown_resolver.resolve_did(did, true)).unwrap();
+        assert_eq!(
+            d1_cached.atproto_kem_did_key.as_deref(),
+            Some(kem_v1.as_str())
+        );
+        assert_eq!(
+            short_cooldown_resolver
+                .transport
+                .calls
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        std::thread::sleep(Duration::from_millis(35));
+
+        let d2 = block_on_ready(short_cooldown_resolver.resolve_did(did, true)).unwrap();
+        assert_eq!(d2.atproto_kem_did_key.as_deref(), Some(kem_v2.as_str()));
+        assert_eq!(
+            short_cooldown_resolver
+                .transport
+                .calls
+                .load(Ordering::SeqCst),
+            2
+        );
+
+        // Cooldown resets after the refresh.
+        let d2_cached = block_on_ready(short_cooldown_resolver.resolve_did(did, true)).unwrap();
+        assert_eq!(
+            d2_cached.atproto_kem_did_key.as_deref(),
+            Some(kem_v2.as_str())
+        );
+        assert_eq!(
+            short_cooldown_resolver
+                .transport
+                .calls
+                .load(Ordering::SeqCst),
+            2
+        );
+
+        // 3. Explicit Duration::ZERO disables cooldown so force_refresh fetches immediately.
+        let zero_cooldown_resolver = HttpDidResolver::new(SequenceTransport {
+            bodies: vec![body_v1, body_v2],
+            calls: AtomicUsize::new(0),
+        })
+        .with_refresh_cooldown(Duration::ZERO);
+        let z1 = block_on_ready(zero_cooldown_resolver.resolve_did(did, false)).unwrap();
+        assert_eq!(z1.atproto_kem_did_key.as_deref(), Some(kem_v1.as_str()));
+        let z2 = block_on_ready(zero_cooldown_resolver.resolve_did(did, true)).unwrap();
+        assert_eq!(z2.atproto_kem_did_key.as_deref(), Some(kem_v2.as_str()));
+        assert_eq!(
+            zero_cooldown_resolver
+                .transport
+                .calls
+                .load(Ordering::SeqCst),
+            2
+        );
     }
 }

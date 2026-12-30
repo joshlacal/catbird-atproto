@@ -321,65 +321,64 @@ where
         now_sec: u64,
     ) -> Result<Vec<VerifiedSpaceRecord>> {
         let space = SpaceUri::parse(space_uri)?;
-        let canonical_space = space.as_str();
-        let writer_doc = self.did_resolver.resolve_did(writer_did, false).await?;
-        let pds_endpoint = writer_doc.pds_endpoint()?.to_string();
-        let kem_did_key = writer_doc.atproto_kem_did_key.ok_or_else(|| {
-            SpacesError::Kem(format!("writer DID {writer_did} has no #atproto_kem key"))
-        })?;
-
-        let mut list_url = Url::parse(&format!(
-            "{pds_endpoint}/xrpc/com.atproto.space.listRecords"
-        ))
-        .map_err(|e| SpacesError::Sync(format!("bad listRecords URL: {e}")))?;
-        {
-            let mut qp = list_url.query_pairs_mut();
-            qp.append_pair("space", canonical_space);
-            qp.append_pair("repo", writer_did);
-            qp.append_pair("collection", collection);
-            qp.append_pair("limit", &limit.to_string());
-            qp.append_pair("reverse", "true");
-            qp.append_pair("excludeValues", "true");
-        }
-
-        let list_resp = self
-            .send_authenticated_get(
-                canonical_space,
-                writer_did,
-                list_url.as_str(),
-                None,
-                now_sec,
-            )
-            .await?;
-        let listed: ListRecordsOutput = serde_json::from_slice(&list_resp.body)
-            .map_err(|e| SpacesError::Sync(format!("decode listRecords: {e}")))?;
-
-        if listed.records.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Decode the writer's #atproto_kem P-256 public key once before fan-out.
-        let kem_public_key = decode_p256_did_key(&kem_did_key)?;
-        let rkeys: Vec<String> = listed
-            .records
-            .into_iter()
-            .map(|stub| stub.rkey.as_str().to_string())
-            .collect();
-
         let space_ref = &space;
-        let pds_endpoint_ref = pds_endpoint.as_str();
-        let kem_public_key_ref = &kem_public_key;
+        let canonical_space = space.as_str();
 
-        run_bounded_ordered(rkeys, self.get_record_concurrency, move |rkey| async move {
-            self.fetch_single_record_verified(
-                space_ref,
-                writer_did,
-                collection,
-                rkey,
-                pds_endpoint_ref,
-                kem_public_key_ref,
-                now_sec,
-            )
+        self.with_writer_mac_retry(writer_did, |writer| async move {
+            let mut list_url = Url::parse(&format!(
+                "{}/xrpc/com.atproto.space.listRecords",
+                writer.pds_endpoint
+            ))
+            .map_err(|e| SpacesError::Sync(format!("bad listRecords URL: {e}")))?;
+            {
+                let mut qp = list_url.query_pairs_mut();
+                qp.append_pair("space", canonical_space);
+                qp.append_pair("repo", writer_did);
+                qp.append_pair("collection", collection);
+                qp.append_pair("limit", &limit.to_string());
+                qp.append_pair("reverse", "true");
+                qp.append_pair("excludeValues", "true");
+            }
+
+            let list_resp = self
+                .send_authenticated_get(
+                    canonical_space,
+                    writer_did,
+                    list_url.as_str(),
+                    None,
+                    now_sec,
+                )
+                .await?;
+            let listed: ListRecordsOutput = serde_json::from_slice(&list_resp.body)
+                .map_err(|e| SpacesError::Sync(format!("decode listRecords: {e}")))?;
+
+            if listed.records.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            // Decode the writer's #atproto_kem P-256 public key once before fan-out.
+            let kem_public_key = decode_p256_did_key(&writer.kem_did_key)?;
+            let rkeys: Vec<String> = listed
+                .records
+                .into_iter()
+                .map(|stub| stub.rkey.as_str().to_string())
+                .collect();
+
+            let pds_endpoint_ref = writer.pds_endpoint.as_str();
+            let kem_public_key_ref = &kem_public_key;
+
+            run_bounded_ordered(rkeys, self.get_record_concurrency, move |rkey| async move {
+                self.fetch_single_record_verified(
+                    space_ref,
+                    writer_did,
+                    collection,
+                    rkey,
+                    pds_endpoint_ref,
+                    kem_public_key_ref,
+                    now_sec,
+                )
+                .await
+            })
             .await
         })
         .await
@@ -474,176 +473,200 @@ where
         now_sec: u64,
     ) -> Result<SyncOutcome> {
         let space = SpaceUri::parse(space_uri)?;
+        let space_ref = &space;
         let canonical_space = space.as_str();
-        let writer_doc = self.did_resolver.resolve_did(writer_did, false).await?;
-        let pds_endpoint = writer_doc.pds_endpoint()?.to_string();
-        let kem_did_key = writer_doc.atproto_kem_did_key.ok_or_else(|| {
-            SpacesError::Kem(format!("writer DID {writer_did} has no #atproto_kem key"))
-        })?;
+        let initial_state: &WriterSyncState = state;
 
-        let mut staged_lt = state.lt_hash.clone();
-        let mut staged_cids = state.cid_by_path.clone();
-        let mut upserts_by_path: BTreeMap<String, VerifiedSpaceRecord> = BTreeMap::new();
-        let mut deletes_by_path: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let mut unresolved_paths: BTreeSet<String> = BTreeSet::new();
+        let (head_rev, staged_lt, staged_cids, outcome) = self
+            .with_writer_mac_retry(writer_did, |writer| async move {
+                let mut staged_lt = initial_state.lt_hash.clone();
+                let mut staged_cids = initial_state.cid_by_path.clone();
+                let mut upserts_by_path: BTreeMap<String, VerifiedSpaceRecord> = BTreeMap::new();
+                let mut deletes_by_path: BTreeMap<String, (String, String)> = BTreeMap::new();
+                let mut unresolved_paths: BTreeSet<String> = BTreeSet::new();
 
-        let mut cursor: Option<String> = None;
-        let mut page_count = 0usize;
+                let mut cursor: Option<String> = None;
+                let mut page_count = 0usize;
 
-        loop {
-            page_count += 1;
-            if page_count > 50 {
-                return Err(SpacesError::Sync(
-                    "listRepoOps pagination exceeded 50 pages".into(),
-                ));
-            }
-            let encap = encapsulate_p256(&kem_did_key)?;
-            let accept_sig = format_accept_signature(MacProfile::Commit, &encap.key_share_did_key)?;
-
-            let mut url = Url::parse(&format!(
-                "{pds_endpoint}/xrpc/com.atproto.space.listRepoOps"
-            ))
-            .map_err(|e| SpacesError::Sync(format!("bad listRepoOps URL: {e}")))?;
-            {
-                let mut qp = url.query_pairs_mut();
-                qp.append_pair("space", canonical_space);
-                qp.append_pair("repo", writer_did);
-                if let Some(since) = &state.latest_rev {
-                    qp.append_pair("since", since);
-                }
-                if let Some(c) = &cursor {
-                    qp.append_pair("cursor", c);
-                }
-            }
-
-            let resp = self
-                .send_authenticated_get(
-                    canonical_space,
-                    writer_did,
-                    url.as_str(),
-                    Some(&accept_sig),
-                    now_sec,
-                )
-                .await?;
-
-            // November 12 contract: every listRepoOps page MUST carry a commit authenticated by MAC
-            // BEFORE deserializing ops or applying anything to staged_lt!
-            let minimal_page: MinimalOpsPage = serde_json::from_slice(&resp.body)
-                .map_err(|e| SpacesError::Sync(format!("decode listRepoOps envelope: {e}")))?;
-            let Some(commit) = &minimal_page.commit else {
-                return Err(SpacesError::MacMismatch(
-                    "listRepoOps page omitted required commit".into(),
-                ));
-            };
-            let data: [u8; 32] = commit
-                .data
-                .0
-                .as_slice()
-                .try_into()
-                .map_err(|_| SpacesError::MacMismatch("commit.data must be 32 bytes".into()))?;
-            if commit.space != canonical_space || commit.repo != writer_did || commit.ver != 1 {
-                return Err(SpacesError::MacMismatch(
-                    "commit space/repo/ver mismatch on listRepoOps".into(),
-                ));
-            }
-            // CRITICAL: Verify commit MAC BEFORE parsing or applying ops!
-            verify_commit_mac(
-                &encap.shared_secret,
-                &encap.key_share_did_key,
-                &resp.headers,
-                canonical_space,
-                writer_did,
-                &commit.rev,
-                &data,
-            )?;
-            let verified_head_commit = (commit.rev.clone(), data);
-
-            let out = decode_ops_page(&resp.body)?;
-
-            for op in out.ops {
-                let collection = op.collection.as_str().to_string();
-                let rkey = op.rkey.as_str().to_string();
-                let path = format!("{collection}/{rkey}");
-
-                if let Some(prev_cid_str) = &op.prev {
-                    let prev_cid: Cid = prev_cid_str.as_str().parse().map_err(|e| {
-                        SpacesError::SetHashMismatch(format!("invalid op.prev CID: {e}"))
-                    })?;
-                    staged_lt.remove(&compute_record_element_hash(&collection, &rkey, &prev_cid));
-                    staged_cids.remove(&path);
-                }
-
-                if let Some(new_cid_str) = &op.cid {
-                    let new_cid: Cid = new_cid_str.as_str().parse().map_err(|e| {
-                        SpacesError::SetHashMismatch(format!("invalid op.cid CID: {e}"))
-                    })?;
-                    if let Some(val) = &op.value {
-                        let dagcbor = encode_validated_canonical_dagcbor_record(val)?;
-                        let computed_cid = compute_dagcbor_cid(&dagcbor);
-                        if computed_cid != new_cid {
-                            return Err(SpacesError::SetHashMismatch(format!(
-                                "tampered op.value for {path}: computed CID {computed_cid} != op.cid {new_cid}"
-                            )));
-                        }
-                        deletes_by_path.remove(&path);
-                        unresolved_paths.remove(&path);
-                        upserts_by_path.insert(
-                            path.clone(),
-                            VerifiedSpaceRecord {
-                                uri: space.record_uri(writer_did, &collection, &rkey)?,
-                                collection: collection.clone(),
-                                rkey: rkey.clone(),
-                                cid: computed_cid,
-                                record_dagcbor: dagcbor,
-                            },
-                        );
-                    } else {
-                        deletes_by_path.remove(&path);
-                        upserts_by_path.remove(&path);
-                        unresolved_paths.insert(path.clone());
+                loop {
+                    page_count += 1;
+                    if page_count > 50 {
+                        return Err(SpacesError::Sync(
+                            "listRepoOps pagination exceeded 50 pages".into(),
+                        ));
                     }
-                    staged_lt.add(&compute_record_element_hash(&collection, &rkey, &new_cid));
-                    staged_cids.insert(path, new_cid);
-                } else {
-                    upserts_by_path.remove(&path);
-                    unresolved_paths.remove(&path);
-                    deletes_by_path.insert(path, (collection, rkey));
+                    let encap = encapsulate_p256(&writer.kem_did_key)?;
+                    let accept_sig =
+                        format_accept_signature(MacProfile::Commit, &encap.key_share_did_key)?;
+
+                    let mut url = Url::parse(&format!(
+                        "{}/xrpc/com.atproto.space.listRepoOps",
+                        writer.pds_endpoint
+                    ))
+                    .map_err(|e| SpacesError::Sync(format!("bad listRepoOps URL: {e}")))?;
+                    {
+                        let mut qp = url.query_pairs_mut();
+                        qp.append_pair("space", canonical_space);
+                        qp.append_pair("repo", writer_did);
+                        if let Some(since) = &initial_state.latest_rev {
+                            qp.append_pair("since", since);
+                        }
+                        if let Some(c) = &cursor {
+                            qp.append_pair("cursor", c);
+                        }
+                    }
+
+                    let resp = self
+                        .send_authenticated_get(
+                            canonical_space,
+                            writer_did,
+                            url.as_str(),
+                            Some(&accept_sig),
+                            now_sec,
+                        )
+                        .await?;
+
+                    // November 12 contract: every listRepoOps page MUST carry a commit authenticated by MAC
+                    // BEFORE deserializing ops or applying anything to staged_lt!
+                    let minimal_page: MinimalOpsPage = serde_json::from_slice(&resp.body)
+                        .map_err(|e| {
+                            SpacesError::Sync(format!("decode listRepoOps envelope: {e}"))
+                        })?;
+                    let Some(commit) = &minimal_page.commit else {
+                        return Err(SpacesError::MacMismatch(
+                            "listRepoOps page omitted required commit".into(),
+                        ));
+                    };
+                    let data: [u8; 32] = commit
+                        .data
+                        .0
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| {
+                            SpacesError::MacMismatch("commit.data must be 32 bytes".into())
+                        })?;
+                    if commit.space != canonical_space
+                        || commit.repo != writer_did
+                        || commit.ver != 1
+                    {
+                        return Err(SpacesError::MacMismatch(
+                            "commit space/repo/ver mismatch on listRepoOps".into(),
+                        ));
+                    }
+                    // CRITICAL: Verify commit MAC BEFORE parsing or applying ops!
+                    verify_commit_mac(
+                        &encap.shared_secret,
+                        &encap.key_share_did_key,
+                        &resp.headers,
+                        canonical_space,
+                        writer_did,
+                        &commit.rev,
+                        &data,
+                    )?;
+                    let verified_head_commit = (commit.rev.clone(), data);
+
+                    let out = decode_ops_page(&resp.body)?;
+
+                    for op in out.ops {
+                        let collection = op.collection.as_str().to_string();
+                        let rkey = op.rkey.as_str().to_string();
+                        let path = format!("{collection}/{rkey}");
+
+                        if let Some(prev_cid_str) = &op.prev {
+                            let prev_cid: Cid = prev_cid_str.as_str().parse().map_err(|e| {
+                                SpacesError::SetHashMismatch(format!("invalid op.prev CID: {e}"))
+                            })?;
+                            staged_lt.remove(&compute_record_element_hash(
+                                &collection,
+                                &rkey,
+                                &prev_cid,
+                            ));
+                            staged_cids.remove(&path);
+                        }
+
+                        if let Some(new_cid_str) = &op.cid {
+                            let new_cid: Cid = new_cid_str.as_str().parse().map_err(|e| {
+                                SpacesError::SetHashMismatch(format!("invalid op.cid CID: {e}"))
+                            })?;
+                            if let Some(val) = &op.value {
+                                let dagcbor = encode_validated_canonical_dagcbor_record(val)?;
+                                let computed_cid = compute_dagcbor_cid(&dagcbor);
+                                if computed_cid != new_cid {
+                                    return Err(SpacesError::SetHashMismatch(format!(
+                                        "tampered op.value for {path}: computed CID {computed_cid} != op.cid {new_cid}"
+                                    )));
+                                }
+                                deletes_by_path.remove(&path);
+                                unresolved_paths.remove(&path);
+                                upserts_by_path.insert(
+                                    path.clone(),
+                                    VerifiedSpaceRecord {
+                                        uri: space_ref
+                                            .record_uri(writer_did, &collection, &rkey)?,
+                                        collection: collection.clone(),
+                                        rkey: rkey.clone(),
+                                        cid: computed_cid,
+                                        record_dagcbor: dagcbor,
+                                    },
+                                );
+                            } else {
+                                deletes_by_path.remove(&path);
+                                upserts_by_path.remove(&path);
+                                unresolved_paths.insert(path.clone());
+                            }
+                            staged_lt.add(&compute_record_element_hash(
+                                &collection,
+                                &rkey,
+                                &new_cid,
+                            ));
+                            staged_cids.insert(path, new_cid);
+                        } else {
+                            upserts_by_path.remove(&path);
+                            unresolved_paths.remove(&path);
+                            deletes_by_path.insert(path, (collection, rkey));
+                        }
+                    }
+
+                    if let Some(next_cursor) = out.cursor {
+                        cursor = Some(next_cursor.as_str().to_string());
+                        continue;
+                    }
+
+                    let (head_rev, expected_commitment) = verified_head_commit;
+                    let actual_commitment = staged_lt.commitment();
+                    if actual_commitment != expected_commitment {
+                        return Err(SpacesError::SetHashMismatch(
+                            "staged LtHash commitment does not match authenticated commit.data"
+                                .into(),
+                        ));
+                    }
+                    if !unresolved_paths.is_empty() {
+                        let missing: Vec<&str> =
+                            unresolved_paths.iter().map(String::as_str).collect();
+                        return Err(SpacesError::Sync(format!(
+                            "incremental sync omitted record payload for live path(s): {}",
+                            missing.join(", ")
+                        )));
+                    }
+
+                    let outcome = SyncOutcome {
+                        mode: SyncMode::Incremental,
+                        latest_rev: head_rev.clone(),
+                        commitment: actual_commitment,
+                        upserts: upserts_by_path.into_values().collect(),
+                        deletes: deletes_by_path.into_values().collect(),
+                    };
+                    return Ok((head_rev, staged_lt, staged_cids, outcome));
                 }
-            }
+            })
+            .await?;
 
-            if let Some(next_cursor) = out.cursor {
-                cursor = Some(next_cursor.as_str().to_string());
-                continue;
-            }
+        // Atomically commit verified state
+        state.latest_rev = Some(head_rev);
+        state.lt_hash = staged_lt;
+        state.cid_by_path = staged_cids;
 
-            let (head_rev, expected_commitment) = verified_head_commit;
-            let actual_commitment = staged_lt.commitment();
-            if actual_commitment != expected_commitment {
-                return Err(SpacesError::SetHashMismatch(
-                    "staged LtHash commitment does not match authenticated commit.data".into(),
-                ));
-            }
-            if !unresolved_paths.is_empty() {
-                let missing: Vec<&str> = unresolved_paths.iter().map(String::as_str).collect();
-                return Err(SpacesError::Sync(format!(
-                    "incremental sync omitted record payload for live path(s): {}",
-                    missing.join(", ")
-                )));
-            }
-
-            // Atomically commit verified state
-            state.latest_rev = Some(head_rev.clone());
-            state.lt_hash = staged_lt;
-            state.cid_by_path = staged_cids;
-
-            return Ok(SyncOutcome {
-                mode: SyncMode::Incremental,
-                latest_rev: head_rev,
-                commitment: actual_commitment,
-                upserts: upserts_by_path.into_values().collect(),
-                deletes: deletes_by_path.into_values().collect(),
-            });
-        }
+        Ok(outcome)
     }
 
     /// Full repository recovery via `com.atproto.space.getRepo` (`STAR` v0.2),
@@ -657,46 +680,48 @@ where
     ) -> Result<SyncOutcome> {
         let space = SpaceUri::parse(space_uri)?;
         let canonical_space = space.as_str();
-        let writer_doc = self.did_resolver.resolve_did(writer_did, false).await?;
-        let pds_endpoint = writer_doc.pds_endpoint()?.to_string();
-        let kem_did_key = writer_doc.atproto_kem_did_key.ok_or_else(|| {
-            SpacesError::Kem(format!("writer DID {writer_did} has no #atproto_kem key"))
-        })?;
 
-        let encap = encapsulate_p256(&kem_did_key)?;
-        let accept_sig = format_accept_signature(MacProfile::Commit, &encap.key_share_did_key)?;
+        let parsed = self
+            .with_writer_mac_retry(writer_did, |writer| async move {
+                let encap = encapsulate_p256(&writer.kem_did_key)?;
+                let accept_sig =
+                    format_accept_signature(MacProfile::Commit, &encap.key_share_did_key)?;
 
-        let mut url = Url::parse(&format!("{pds_endpoint}/xrpc/com.atproto.space.getRepo"))
-            .map_err(|e| SpacesError::Sync(format!("bad getRepo URL: {e}")))?;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("space", canonical_space);
-            qp.append_pair("repo", writer_did);
-        }
+                let mut url = Url::parse(&format!(
+                    "{}/xrpc/com.atproto.space.getRepo",
+                    writer.pds_endpoint
+                ))
+                .map_err(|e| SpacesError::Sync(format!("bad getRepo URL: {e}")))?;
+                {
+                    let mut qp = url.query_pairs_mut();
+                    qp.append_pair("space", canonical_space);
+                    qp.append_pair("repo", writer_did);
+                }
 
-        let resp = self
-            .send_authenticated_get(
-                canonical_space,
-                writer_did,
-                url.as_str(),
-                Some(&accept_sig),
-                now_sec,
-            )
+                let resp = self
+                    .send_authenticated_get(
+                        canonical_space,
+                        writer_did,
+                        url.as_str(),
+                        Some(&accept_sig),
+                        now_sec,
+                    )
+                    .await?;
+
+                // Verify commit MAC BEFORE deserializing record frames, and verify LtHash before returning!
+                read_star_repo_authenticated(&resp.body, canonical_space, writer_did, |meta| {
+                    verify_commit_mac(
+                        &encap.shared_secret,
+                        &encap.key_share_did_key,
+                        &resp.headers,
+                        canonical_space,
+                        writer_did,
+                        &meta.rev,
+                        &meta.data,
+                    )
+                })
+            })
             .await?;
-
-        // Verify commit MAC BEFORE deserializing record frames, and verify LtHash before returning!
-        let parsed =
-            read_star_repo_authenticated(&resp.body, canonical_space, writer_did, |meta| {
-                verify_commit_mac(
-                    &encap.shared_secret,
-                    &encap.key_share_did_key,
-                    &resp.headers,
-                    canonical_space,
-                    writer_did,
-                    &meta.rev,
-                    &meta.data,
-                )
-            })?;
 
         let mut rebuilt_lt = LtHash::empty();
         let mut rebuilt_cids = BTreeMap::new();
@@ -742,6 +767,47 @@ where
         })
     }
 
+    async fn resolve_writer(
+        &self,
+        writer_did: &str,
+        force_refresh: bool,
+    ) -> Result<ResolvedWriter> {
+        let writer_doc = self
+            .did_resolver
+            .resolve_did(writer_did, force_refresh)
+            .await?;
+        let pds_endpoint = writer_doc.pds_endpoint()?.to_string();
+        let kem_did_key = writer_doc.atproto_kem_did_key.ok_or_else(|| {
+            SpacesError::Kem(format!("writer DID {writer_did} has no #atproto_kem key"))
+        })?;
+        Ok(ResolvedWriter {
+            pds_endpoint,
+            kem_did_key,
+        })
+    }
+
+    /// Resolve `writer_did`'s PDS endpoint and `#atproto_kem` key, run `op`, and if `op` fails
+    /// with `SpacesError::MacMismatch`, force-refresh the writer's DID document once and retry
+    /// `op` only when `#atproto_kem` or `#atproto_pds` changed.
+    async fn with_writer_mac_retry<O, F, Fut>(&self, writer_did: &str, mut op: F) -> Result<O>
+    where
+        F: FnMut(ResolvedWriter) -> Fut,
+        Fut: Future<Output = Result<O>>,
+    {
+        let writer = self.resolve_writer(writer_did, false).await?;
+        match op(writer.clone()).await {
+            Ok(out) => Ok(out),
+            Err(err @ SpacesError::MacMismatch(_)) => {
+                let refreshed = self.resolve_writer(writer_did, true).await?;
+                if refreshed == writer {
+                    return Err(err);
+                }
+                op(refreshed).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn send_authenticated_get(
         &self,
         space_uri: &str,
@@ -773,7 +839,7 @@ where
                 return Ok(resp);
             }
             let err = parse_xrpc_error(resp.status, &resp.body);
-            if matches!(err, SpacesError::CredentialRevoked) && attempt == 0 {
+            if is_retryable_credential_error(&err) && attempt == 0 {
                 self.credential_cache
                     .as_ref()
                     .evict_if_authorization(space_uri, &signed.authorization);
@@ -783,6 +849,24 @@ where
         }
         Err(SpacesError::CredentialRevoked)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedWriter {
+    pds_endpoint: String,
+    kem_did_key: String,
+}
+
+fn is_retryable_credential_error(err: &SpacesError) -> bool {
+    matches!(
+        err,
+        SpacesError::CredentialRevoked
+            | SpacesError::BadSpaceSignature(_)
+            | SpacesError::Transport {
+                status: Some(401),
+                ..
+            }
+    )
 }
 
 #[derive(serde::Deserialize)]
