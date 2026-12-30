@@ -18,8 +18,76 @@ env:
   IMAGE_NAME: ${{ github.repository }}/atproto-spacesd
 
 jobs:
+  test:
+    name: Test atproto-spaces & atproto-spacesd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_NET_RETRY: '10'
+      GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+      GIT_HTTP_LOW_SPEED_TIME: '60'
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare empty isolated workspace and check out pinned Petrel sibling
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-release-test.XXXXXX")"
+          cp -a . "${ws}/catbird-atproto"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel
+          echo "CI_REPO=${ws}/catbird-atproto" >> "${GITHUB_ENV}"
+
+      - name: Fetch jacquard from its GitHub mirror
+        run: git config --global url."https://github.com/joshlacal/jacquard".insteadOf "https://tangled.org/nonbinary.computer/jacquard"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+          rustup default "${toolchain}"
+
+      - name: Run atproto-spaces and atproto-spacesd tests
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p atproto-spaces
+          cargo test --locked -p atproto-spacesd
+
+  security-scan-config:
+    name: Security Scanning (Dockerfile)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Trivy Dockerfile misconfiguration scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'config'
+          scan-ref: './atproto-spacesd/Dockerfile'
+          format: 'table'
+          version: 'v0.71.0'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
   build:
     name: Build & Push atproto-spacesd
+    needs: [test, security-scan-config]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -62,6 +130,40 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+
+      - name: Build Docker image for pre-push validation
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.14.0
+        with:
+          context: .
+          file: ./atproto-spacesd/Dockerfile
+          build-contexts: |
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+          tags: atproto-spacesd:release-validate
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          push: false
+          load: true
+          platforms: linux/amd64
+
+      - name: Smoke test atproto-spacesd /health endpoint before push
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d \
+            -p 127.0.0.1:4100:4100 \
+            -e SPACESD_BIND=0.0.0.0:4100 \
+            atproto-spacesd:release-validate)"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            status="$(curl --connect-timeout 1 --max-time 2 -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/health || true)"
+            if [ "${status}" = "200" ]; then
+              echo "atproto-spacesd /health returned HTTP 200"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: atproto-spacesd /health did not return HTTP 200 within 30s" >&2
+          docker logs "${cid}" >&2 || true
+          exit 1
 
       - name: Build and push Docker image
         id: build
@@ -134,11 +236,43 @@ jobs:
             release/atproto-spacesd-release-manifest.json
             release/atproto-spacesd.sbom.spdx.json
 
+  security-scan-image:
+    name: Security Scanning (Container Image)
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Trivy container image vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ needs.build.outputs.image_ref }}
+          format: 'table'
+          version: 'v0.71.0'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [build, security-scan-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: read

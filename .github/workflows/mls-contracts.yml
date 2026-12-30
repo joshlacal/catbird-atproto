@@ -4,19 +4,6 @@ on:
   push:
     branches: [main, release/mls-v2-main-validation]
   pull_request:
-    paths:
-      - 'src/**'
-      - 'atproto-spaces/**'
-      - 'atproto-spacesd/**'
-      - 'tests/**'
-      - 'Scripts/regenerate.py'
-      - 'Cargo.*'
-      - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - 'clippy.toml'
-      - '.github/sibling-pins.json'
-      - '.github/scripts/**'
-      - '.github/workflows/mls-contracts.yml'
   workflow_dispatch:
     inputs:
       use_self_hosted:
@@ -32,7 +19,50 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  contracts:
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Evaluate changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          python3 .github/scripts/check-changed-paths.py \
+            --base "origin/${BASE_REF}" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --include 'src/**' \
+            --include 'atproto-spaces/**' \
+            --include 'atproto-spacesd/**' \
+            --include 'tests/**' \
+            --include 'Cargo.*' \
+            --include 'rust-toolchain.toml' \
+            --include 'rustfmt.toml' \
+            --include 'clippy.toml' \
+            --include 'Scripts/regenerate.py' \
+            --include '.github/sibling-pins.json' \
+            --include '.github/scripts/**' \
+            --include '.github/workflows/mls-contracts.yml'
+
+  contracts-run:
+    name: Validate contracts
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     # Keep pull_request and push runs on GitHub-hosted ubuntu-24.04.
     # Optional self-hosted execution is restricted to trusted manual
     # workflow_dispatch runs on the upstream default branch when the repository
@@ -95,7 +125,7 @@ jobs:
           rustup install
           toolchain="$(rustup show active-toolchain | awk '{print $1}')"
           rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-machete@0.9.1
       - name: Check unused dependencies
@@ -142,3 +172,106 @@ jobs:
       - name: Compile the matching native client against this SDK
         working-directory: ${{ env.CI_MLS_REPO }}
         run: cargo check --lib
+
+  docker-validate:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    name: Validate atproto-spacesd Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout catbird-atproto
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Petrel sibling repository
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "${RUNNER_TEMP}/catbird-atproto-docker-siblings.XXXXXX")"
+          ./.github/scripts/checkout-siblings.sh --dest "${dest}" Petrel
+          echo "SIBLINGS_DIR=${dest}" >> "${GITHUB_ENV}"
+
+      - name: Run Trivy Dockerfile misconfiguration scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'config'
+          scan-ref: './atproto-spacesd/Dockerfile'
+          format: 'table'
+          version: 'v0.71.0'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build atproto-spacesd Docker image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.14.0
+        with:
+          context: .
+          file: ./atproto-spacesd/Dockerfile
+          build-contexts: |
+            petrel=${{ env.SIBLINGS_DIR }}/Petrel/rust
+          tags: atproto-spacesd:ci
+          push: false
+          load: true
+          platforms: linux/amd64
+
+      - name: Smoke test atproto-spacesd /health endpoint
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d \
+            -p 127.0.0.1:4100:4100 \
+            -e SPACESD_BIND=0.0.0.0:4100 \
+            atproto-spacesd:ci)"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            status="$(curl --connect-timeout 1 --max-time 2 -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/health || true)"
+            if [ "${status}" = "200" ]; then
+              echo "atproto-spacesd /health returned HTTP 200"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: atproto-spacesd /health did not return HTTP 200 within 30s" >&2
+          docker logs "${cid}" >&2 || true
+          exit 1
+
+  contracts:
+    needs: [changes, contracts-run]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require contracts validation to pass when code changed
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          CONTRACTS_RESULT: ${{ needs.contracts-run.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} contracts-run=${CONTRACTS_RESULT}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
+            exit 1
+          fi
+          case "${CODE_CHANGED}" in
+            true)
+              if [ "${CONTRACTS_RESULT}" != "success" ]; then
+                echo "Contracts validation did not succeed (${CONTRACTS_RESULT})." >&2
+                exit 1
+              fi
+              ;;
+            false)
+              if [ "${CONTRACTS_RESULT}" != "skipped" ] && [ "${CONTRACTS_RESULT}" != "success" ]; then
+                echo "Unexpected contracts-run result when code=false (${CONTRACTS_RESULT})." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Invalid or empty code output from changes job: '${CODE_CHANGED}'." >&2
+              exit 1
+              ;;
+          esac

@@ -728,20 +728,19 @@ struct PutRecordInput {
     repo: String,
     collection: String,
     rkey: String,
-    record: Value,
+    record: Box<RawValue>,
     #[serde(default)]
     rev: Option<String>,
 }
 
-fn validate_and_cid_record(record: &Value) -> Result<(String, cid::Cid), SpacesdError> {
-    if !record.is_object() {
+fn validate_and_cid_record(record: Box<RawValue>) -> Result<(String, cid::Cid), SpacesdError> {
+    if !record.get().trim_start().starts_with('{') {
         return Err(SpacesdError::bad_request(
             "InvalidRequest",
             "record must be a JSON object",
         ));
     }
-    let record_json = serde_json::to_string(record)
-        .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+    let record_json = Box::<str>::from(record).into_string();
     if record_json.len() > MAX_RECORD_BYTES {
         return Err(SpacesdError::bad_request(
             "InvalidRequest",
@@ -947,7 +946,7 @@ pub(crate) async fn put_record(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match put_record_inner(&state, &headers, &body).await {
+    match put_record_inner(&state, &headers, body).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
     }
@@ -967,48 +966,58 @@ struct ValidatedPutRecord {
 pub(crate) async fn put_record_inner(
     state: &SpacesdState,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Bytes,
 ) -> Result<Response, SpacesdError> {
     let now_i64 = now_unix_i64();
     let now_u64 = now_i64.max(0) as u64;
     let proof =
         verify_owner_request(state, headers, "com.atproto.space.putRecord", now_i64).await?;
 
-    let validated: Result<ValidatedPutRecord, SpacesdError> = (|| {
-        let input: PutRecordInput = serde_json::from_slice(body)
-            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
-        let space = SpaceRef::parse(&input.space)
-            .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
-        if space.space_did().as_str() != proof.owner_did || input.repo != proof.owner_did {
-            return Err(SpacesdError::forbidden(
-                "AccountNotAuthorized",
-                "only the Space authority owner may write records",
-            ));
-        }
-        if !is_valid_nsid(&input.collection)
-            || input.collection.starts_with("com.atproto.space.")
-            || !is_valid_rkey(&input.rkey)
-        {
-            return Err(SpacesdError::bad_request(
-                "InvalidRequest",
-                "invalid collection NSID or rkey",
-            ));
-        }
-        let record_uri =
-            space_record_uri(&space, &proof.owner_did, &input.collection, &input.rkey)?;
-        let (record_json, cid) = validate_and_cid_record(&input.record)?;
-        let cid_str = cid.to_string();
-        Ok(ValidatedPutRecord {
-            space_str: space.as_str().to_string(),
-            collection: input.collection,
-            rkey: input.rkey,
-            explicit_rev: input.rev,
-            record_uri,
-            record_json,
-            cid,
-            cid_str,
+    let owner_did_for_validation = proof.owner_did.clone();
+    let validated: Result<ValidatedPutRecord, SpacesdError> =
+        tokio::task::spawn_blocking(move || {
+            let input: PutRecordInput = serde_json::from_slice(&body)
+                .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+            let space = SpaceRef::parse(&input.space)
+                .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
+            if space.space_did().as_str() != owner_did_for_validation
+                || input.repo != owner_did_for_validation
+            {
+                return Err(SpacesdError::forbidden(
+                    "AccountNotAuthorized",
+                    "only the Space authority owner may write records",
+                ));
+            }
+            if !is_valid_nsid(&input.collection)
+                || input.collection.starts_with("com.atproto.space.")
+                || !is_valid_rkey(&input.rkey)
+            {
+                return Err(SpacesdError::bad_request(
+                    "InvalidRequest",
+                    "invalid collection NSID or rkey",
+                ));
+            }
+            let record_uri = space_record_uri(
+                &space,
+                &owner_did_for_validation,
+                &input.collection,
+                &input.rkey,
+            )?;
+            let (record_json, cid) = validate_and_cid_record(input.record)?;
+            let cid_str = cid.to_string();
+            Ok(ValidatedPutRecord {
+                space_str: space.as_str().to_string(),
+                collection: input.collection,
+                rkey: input.rkey,
+                explicit_rev: input.rev,
+                record_uri,
+                record_json,
+                cid,
+                cid_str,
+            })
         })
-    })();
+        .await
+        .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))?;
 
     let owner_did = proof.owner_did.clone();
     let (record_uri, cid_str, rev) = owner_write(
@@ -1369,8 +1378,8 @@ async fn get_record_inner(
 
     let cid_str =
         cid_opt.ok_or_else(|| SpacesdError::Internal("stored live record missing cid".into()))?;
-    let value: Value = tokio::task::spawn_blocking(move || {
-        serde_json::from_str(&record_json)
+    let value: Box<RawValue> = tokio::task::spawn_blocking(move || {
+        RawValue::from_string(record_json)
             .map_err(|e| SpacesdError::Internal(format!("stored record JSON invalid: {e}")))
     })
     .await
@@ -1380,12 +1389,12 @@ async fn get_record_inner(
 
     let mut response = (
         StatusCode::OK,
-        Json(json!({
-            "uri": record_uri,
-            "cid": cid_str,
-            "value": value,
-            "rev": rev,
-        })),
+        Json(GetRecordResponse {
+            uri: record_uri.clone(),
+            cid: cid_str.clone(),
+            value,
+            rev,
+        }),
     )
         .into_response();
 
@@ -1529,6 +1538,14 @@ async fn list_records_inner(
     .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))??;
 
     Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+#[derive(Serialize)]
+struct GetRecordResponse {
+    uri: String,
+    cid: String,
+    value: Box<RawValue>,
+    rev: String,
 }
 
 #[derive(Serialize)]
@@ -2251,7 +2268,8 @@ mod tests {
                    rkey: &str,
                    val: Value,
                    t: u64| {
-            let (json, cid) = validate_and_cid_record(&val).unwrap();
+            let (json, cid) =
+                validate_and_cid_record(RawValue::from_string(val.to_string()).unwrap()).unwrap();
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
@@ -2383,7 +2401,10 @@ mod tests {
             "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-1";
         let alice = "did:plc:alice00000000000000000000";
 
-        let (record_json, cid) = validate_and_cid_record(&json!({"msg": "hello"})).unwrap();
+        let (record_json, cid) = validate_and_cid_record(
+            RawValue::from_string(json!({"msg": "hello"}).to_string()).unwrap(),
+        )
+        .unwrap();
         let expected_cid = cid.to_string();
         {
             let mut db = state.db.writer_lock();
@@ -2578,20 +2599,22 @@ mod tests {
         // 2. putRecord -> exactly 1 DbPool::write, replay rejected.
         state.db.reset_write_count();
         let put_headers = mint_owner_headers("com.atproto.space.putRecord", "jti-put-1");
-        let put_body = serde_json::to_vec(&json!({
-            "space": space,
-            "repo": alice,
-            "collection": "blue.catbird.partridge.batch",
-            "rkey": "rec-1",
-            "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
-        }))
-        .unwrap();
-        let resp = put_record_inner(&state, &put_headers, &put_body)
+        let put_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": space,
+                "repo": alice,
+                "collection": "blue.catbird.partridge.batch",
+                "rkey": "rec-1",
+                "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+            }))
+            .unwrap(),
+        );
+        let resp = put_record_inner(&state, &put_headers, put_body.clone())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(state.db.write_count(), 1);
-        let replay = put_record_inner(&state, &put_headers, &put_body).await;
+        let replay = put_record_inner(&state, &put_headers, put_body).await;
         assert!(matches!(
             replay,
             Err(SpacesdError::Http {
@@ -2700,8 +2723,10 @@ mod tests {
             let mut db = state.db.writer_lock();
             for i in 1..=5u64 {
                 let rkey = format!("3l2aaaaaaaaa{i}");
-                let (record_json, cid) =
-                    validate_and_cid_record(&json!({ "seq": i, "pad": payload })).unwrap();
+                let (record_json, cid) = validate_and_cid_record(
+                    RawValue::from_string(json!({ "seq": i, "pad": payload }).to_string()).unwrap(),
+                )
+                .unwrap();
                 expected_rkeys.push(rkey.clone());
                 expected_cids.push(cid.to_string());
                 let tx = db
@@ -2863,8 +2888,10 @@ mod tests {
             let mut db = state.db.writer_lock();
             for i in 1..=2u64 {
                 let rkey = format!("3l2bbbbbbbbb{i}");
-                let (record_json, cid) =
-                    validate_and_cid_record(&json!({ "seq": i, "p": pad })).unwrap();
+                let (record_json, cid) = validate_and_cid_record(
+                    RawValue::from_string(json!({ "seq": i, "p": pad }).to_string()).unwrap(),
+                )
+                .unwrap();
                 assert!(record_json.len() <= MAX_RECORD_BYTES);
                 assert!(record_json.len() > MAX_RECORD_BYTES - 64);
                 let tx = db
@@ -2948,7 +2975,10 @@ mod tests {
             "at:space/did:plc:alice00000000000000000000/blue.catbird.partridge.conversation/conv-corrupt";
         let alice = "did:plc:alice00000000000000000000";
 
-        let (record_json, cid) = validate_and_cid_record(&json!({"msg": "ok"})).unwrap();
+        let (record_json, cid) = validate_and_cid_record(
+            RawValue::from_string(json!({"msg": "ok"}).to_string()).unwrap(),
+        )
+        .unwrap();
         {
             let mut db = state.db.writer_lock();
             let tx = db
@@ -3177,15 +3207,17 @@ mod tests {
         //    replayed JTI with invalid body returns 401 before 400.
         let put_bad_nsid_hdrs =
             mint_owner_headers("com.atproto.space.putRecord", "jti-put-bad-nsid");
-        let bad_nsid_body = serde_json::to_vec(&json!({
-            "space": alice_space,
-            "repo": alice,
-            "collection": "com.atproto.space.reserved",
-            "rkey": "rec-1",
-            "record": { "hello": "world" },
-        }))
-        .unwrap();
-        let err = put_record_inner(&state, &put_bad_nsid_hdrs, &bad_nsid_body)
+        let bad_nsid_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": alice_space,
+                "repo": alice,
+                "collection": "com.atproto.space.reserved",
+                "rkey": "rec-1",
+                "record": { "hello": "world" },
+            }))
+            .unwrap(),
+        );
+        let err = put_record_inner(&state, &put_bad_nsid_hdrs, bad_nsid_body.clone())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3196,22 +3228,24 @@ mod tests {
                 ..
             }
         ));
-        let valid_put_body = serde_json::to_vec(&json!({
-            "space": alice_space,
-            "repo": alice,
-            "collection": "blue.catbird.partridge.batch",
-            "rkey": "rec-1",
-            "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
-        }))
-        .unwrap();
+        let valid_put_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": alice_space,
+                "repo": alice,
+                "collection": "blue.catbird.partridge.batch",
+                "rkey": "rec-1",
+                "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+            }))
+            .unwrap(),
+        );
         assert_replayed_owner_jti(
-            put_record_inner(&state, &put_bad_nsid_hdrs, &valid_put_body)
+            put_record_inner(&state, &put_bad_nsid_hdrs, valid_put_body)
                 .await
                 .unwrap_err(),
             "putRecord replay with valid body after 400 bad NSID",
         );
         assert_replayed_owner_jti(
-            put_record_inner(&state, &put_bad_nsid_hdrs, &bad_nsid_body)
+            put_record_inner(&state, &put_bad_nsid_hdrs, bad_nsid_body)
                 .await
                 .unwrap_err(),
             "putRecord replay with invalid body must fail with 401 before 400",
@@ -3289,16 +3323,18 @@ mod tests {
 
         // Seed an initial record at explicit rev `3l2aaaaaaaaa5`.
         let seed_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-rb-seed");
-        let seed_body = serde_json::to_vec(&json!({
-            "space": space,
-            "repo": alice,
-            "collection": "blue.catbird.partridge.batch",
-            "rkey": "rec-1",
-            "rev": "3l2aaaaaaaaa5",
-            "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
-        }))
-        .unwrap();
-        let resp = put_record_inner(&state, &seed_hdrs, &seed_body)
+        let seed_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": space,
+                "repo": alice,
+                "collection": "blue.catbird.partridge.batch",
+                "rkey": "rec-1",
+                "rev": "3l2aaaaaaaaa5",
+                "record": { "$type": "blue.catbird.partridge.batch", "seq": 1 },
+            }))
+            .unwrap(),
+        );
+        let resp = put_record_inner(&state, &seed_hdrs, seed_body)
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -3307,16 +3343,18 @@ mod tests {
         //    and JTI MUST remain consumed.
         let future_rev_put_hdrs =
             mint_owner_headers("com.atproto.space.putRecord", "jti-rb-put-future-rev");
-        let future_rev_put_body = serde_json::to_vec(&json!({
-            "space": space,
-            "repo": alice,
-            "collection": "blue.catbird.partridge.batch",
-            "rkey": "rec-1",
-            "rev": "3l2aaaaaaaaa4",
-            "record": { "$type": "blue.catbird.partridge.batch", "seq": 999 },
-        }))
-        .unwrap();
-        let err = put_record_inner(&state, &future_rev_put_hdrs, &future_rev_put_body)
+        let future_rev_put_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": space,
+                "repo": alice,
+                "collection": "blue.catbird.partridge.batch",
+                "rkey": "rec-1",
+                "rev": "3l2aaaaaaaaa4",
+                "record": { "$type": "blue.catbird.partridge.batch", "seq": 999 },
+            }))
+            .unwrap(),
+        );
+        let err = put_record_inner(&state, &future_rev_put_hdrs, future_rev_put_body)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3327,16 +3365,18 @@ mod tests {
                 ..
             }
         ));
-        let valid_put_body = serde_json::to_vec(&json!({
-            "space": space,
-            "repo": alice,
-            "collection": "blue.catbird.partridge.batch",
-            "rkey": "rec-1",
-            "rev": "3l2aaaaaaaaa6",
-            "record": { "$type": "blue.catbird.partridge.batch", "seq": 2 },
-        }))
-        .unwrap();
-        let replay = put_record_inner(&state, &future_rev_put_hdrs, &valid_put_body)
+        let valid_put_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": space,
+                "repo": alice,
+                "collection": "blue.catbird.partridge.batch",
+                "rkey": "rec-1",
+                "rev": "3l2aaaaaaaaa6",
+                "record": { "$type": "blue.catbird.partridge.batch", "seq": 2 },
+            }))
+            .unwrap(),
+        );
+        let replay = put_record_inner(&state, &future_rev_put_hdrs, valid_put_body.clone())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3417,7 +3457,7 @@ mod tests {
         };
         let mid_tx_fail_hdrs =
             mint_owner_headers("com.atproto.space.putRecord", "jti-rb-mid-tx-fail");
-        let err = put_record_inner(&state, &mid_tx_fail_hdrs, &valid_put_body)
+        let err = put_record_inner(&state, &mid_tx_fail_hdrs, valid_put_body.clone())
             .await
             .unwrap_err();
         assert!(
@@ -3468,7 +3508,7 @@ mod tests {
             )
             .unwrap();
         }
-        let replay = put_record_inner(&state, &mid_tx_fail_hdrs, &valid_put_body)
+        let replay = put_record_inner(&state, &mid_tx_fail_hdrs, valid_put_body)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3571,5 +3611,221 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn validate_and_cid_record_rejects_non_object_and_oversized_and_accepts_whitespace() {
+        for raw in ["[1, 2, 3]", "\"hello\"", "42", "true", "null", "  [1]  "] {
+            let err = validate_and_cid_record(RawValue::from_string(raw.to_string()).unwrap())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    SpacesdError::Http {
+                        status: StatusCode::BAD_REQUEST,
+                        code: "InvalidRequest",
+                        ref message,
+                    } if message == "record must be a JSON object"
+                ),
+                "expected InvalidRequest for non-object `{raw}`, got {err:?}"
+            );
+        }
+
+        // Oversized raw JSON object (> MAX_RECORD_BYTES) must be rejected before IPLD parsing.
+        let prefix = r#"{"p":""#;
+        let suffix = r#""}"#;
+        let oversized = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(MAX_RECORD_BYTES - prefix.len() - suffix.len() + 1)
+        );
+        assert_eq!(oversized.len(), MAX_RECORD_BYTES + 1);
+        let err = validate_and_cid_record(RawValue::from_string(oversized).unwrap()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SpacesdError::Http {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "InvalidRequest",
+                    ref message,
+                } if message.contains(&MAX_RECORD_BYTES.to_string())
+            ),
+            "expected oversized InvalidRequest, got {err:?}"
+        );
+
+        // Whitespace-padded JSON object produces the exact same CID as compact JSON.
+        let compact = r#"{"msg":"hello","seq":1}"#;
+        let padded = "  \n\t { \"msg\": \"hello\", \"seq\": 1 } \r\n ";
+        let (compact_json, compact_cid) =
+            validate_and_cid_record(RawValue::from_string(compact.to_string()).unwrap()).unwrap();
+        let (padded_json, padded_cid) =
+            validate_and_cid_record(RawValue::from_string(padded.to_string()).unwrap()).unwrap();
+        assert_eq!(compact_json, compact);
+        assert_eq!(padded_json, padded.trim());
+        assert_eq!(padded_cid, compact_cid);
+    }
+
+    #[tokio::test]
+    async fn put_and_get_record_raw_value_edge_cases_and_json_parity() {
+        use axum::body::to_bytes;
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let state = SpacesdState::new("did:web:rawvalue.example", SpacesdDb::Memory).unwrap();
+        let alice = "did:plc:alice00000000000000000000";
+        let owner_sk = SigningKey::from_bytes(&[0x66; 32]);
+        state.register_owner_ed25519_key(alice, owner_sk.verifying_key());
+        let space = format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-raw");
+        let collection = "blue.catbird.partridge.batch";
+
+        let mint_owner_headers = |lxm: &str, jti: &str| {
+            let now = now_unix_i64();
+            let hdr = BASE64URL
+                .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "at+jwt" })).unwrap());
+            let claims = BASE64URL.encode(
+                serde_json::to_vec(&json!({
+                    "iss": alice,
+                    "aud": &state.service_did,
+                    "lxm": lxm,
+                    "iat": now,
+                    "exp": now + 60,
+                    "jti": jti,
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{hdr}.{claims}");
+            let sig = owner_sk.sign(signing_input.as_bytes()).to_bytes();
+            let jwt = format!("{signing_input}.{}", BASE64URL.encode(sig));
+            let mut h = HeaderMap::new();
+            h.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+            );
+            h
+        };
+
+        // 1. Non-object record rejected with 400 InvalidRequest and still consumes owner JTI.
+        let non_obj_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-raw-non-obj");
+        let non_obj_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": space,
+                "repo": alice,
+                "collection": collection,
+                "rkey": "rec-non-obj",
+                "record": ["not", "an", "object"],
+            }))
+            .unwrap(),
+        );
+        let err = put_record_inner(&state, &non_obj_hdrs, non_obj_body.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::BAD_REQUEST,
+                code: "InvalidRequest",
+                ..
+            }
+        ));
+        let replay = put_record_inner(&state, &non_obj_hdrs, non_obj_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            SpacesdError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                code: "InvalidToken",
+                ..
+            }
+        ));
+
+        // 2. Oversized raw JSON record rejected with 400 InvalidRequest.
+        let oversize_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-raw-oversize");
+        let oversize_body = Bytes::from(format!(
+            r#"{{"space":"{space}","repo":"{alice}","collection":"{collection}","rkey":"rec-big","record":{{"p":"{}"}}}}"#,
+            "a".repeat(MAX_RECORD_BYTES)
+        ));
+        let err = put_record_inner(&state, &oversize_hdrs, oversize_body)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SpacesdError::Http {
+                status: StatusCode::BAD_REQUEST,
+                code: "InvalidRequest",
+                ..
+            }
+        ));
+
+        // 3. Whitespace-padded record accepted and round-trips with exact JSON parity via getRecord.
+        let padded_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-raw-padded");
+        let padded_body = Bytes::from(format!(
+            r#"{{"space":"{space}","repo":"{alice}","collection":"{collection}","rkey":"rec-padded","record":   {{ "$type": "{collection}", "nested": {{ "k": "v" }}, "seq": 7 }}   }}"#
+        ));
+        let put_resp = put_record_inner(&state, &padded_hdrs, padded_body)
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_json: Value =
+            serde_json::from_slice(&to_bytes(put_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+
+        let (_, expected_cid) = validate_and_cid_record(
+            RawValue::from_string(
+                json!({ "$type": collection, "nested": { "k": "v" }, "seq": 7 }).to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(put_json["cid"], expected_cid.to_string());
+
+        // Mint a read credential and fetch the record via get_record_inner.
+        let now = now_unix_u64();
+        let eph = SigningKeyPair::generate_p256().unwrap();
+        let cred_key = eph.did_key().unwrap();
+        let iss_did = Did::parse(&state.service_did).unwrap();
+        let space_ref = SpaceRef::parse(&space).unwrap();
+        let cred = mint_credential_token(
+            &state.signing_key,
+            &iss_did,
+            &space_ref,
+            &cred_key,
+            now as i64,
+            (now + 300) as i64,
+            Some("rawvalue-cred-1"),
+            Some("#atproto"),
+        )
+        .unwrap();
+        state
+            .record_credential_binding("rawvalue-cred-1", &space, None, now + 300, now)
+            .await
+            .unwrap();
+        let mut read_hdrs = HeaderMap::new();
+        sign_credential_request_minimal(&cred, &eph, &state.service_did)
+            .unwrap()
+            .apply_to_header_map(&mut read_hdrs)
+            .unwrap();
+        let mut q = BTreeMap::new();
+        q.insert("space".into(), space.clone());
+        q.insert("repo".into(), alice.into());
+        q.insert("collection".into(), collection.into());
+        q.insert("rkey".into(), "rec-padded".into());
+
+        let get_resp = get_record_inner(&state, &read_hdrs, &q).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_json: Value =
+            serde_json::from_slice(&to_bytes(get_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let obj = get_json.as_object().unwrap();
+        assert_eq!(
+            obj.len(),
+            4,
+            "getRecord must emit exactly uri, cid, value, rev"
+        );
+        assert_eq!(get_json["uri"], put_json["uri"]);
+        assert_eq!(get_json["cid"], put_json["cid"]);
+        assert_eq!(get_json["rev"], put_json["rev"]);
+        assert_eq!(
+            get_json["value"],
+            json!({ "$type": collection, "nested": { "k": "v" }, "seq": 7 })
+        );
     }
 }
