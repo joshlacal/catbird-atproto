@@ -243,7 +243,7 @@ pub struct SpacesdState {
     pub(crate) http_client: reqwest::Client,
     pub(crate) allow_insecure_http_did_web: bool,
     pub(crate) allow_loopback_dns: Arc<AtomicBool>,
-    pub(crate) pending_deletion_recovery_started: AtomicBool,
+    pub(crate) deletion_drainer: Arc<storage::AccountDeletionDrainer>,
 }
 
 impl SpacesdState {
@@ -287,6 +287,7 @@ impl SpacesdState {
 
         let remote_owner_keys =
             did_cache::RemoteOwnerKeyResolver::new(RemoteOwnerKeyResolverConfig::default());
+        let deletion_drainer = storage::AccountDeletionDrainer::new(db.clone());
 
         Ok(Self {
             service_did,
@@ -303,39 +304,22 @@ impl SpacesdState {
             http_client,
             allow_insecure_http_did_web: false,
             allow_loopback_dns,
-            pending_deletion_recovery_started: AtomicBool::new(false),
+            deletion_drainer,
         })
     }
 
     /// Resume any account deletions that were interrupted before process restart, draining them in
     /// bounded write transactions so unrelated accounts stay writable.
     pub async fn resume_pending_account_deletions(&self) -> Result<usize, SpacesdError> {
-        storage::resume_pending_account_deletions(&self.db, storage::DELETE_ACCOUNT_BATCH_SIZE)
+        storage::resume_pending_account_deletions(&self.db, self.deletion_drainer.batch_size())
             .await
     }
 
-    /// Spawn background recovery for any account deletions left in progress before a restart.
-    /// Idempotent: calling more than once on the same `SpacesdState` only spawns one task.
+    /// Ensure an in-process background worker is draining any committed pending account deletions.
+    /// Safe to call multiple times: if no Tokio runtime is currently active, spawning stays armed
+    /// and is retried on the next call or request inside a runtime.
     pub fn spawn_pending_account_deletions(&self) {
-        if self
-            .pending_deletion_recovery_started
-            .swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-        let db = self.db.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(err) = storage::resume_pending_account_deletions(
-                    &db,
-                    storage::DELETE_ACCOUNT_BATCH_SIZE,
-                )
-                .await
-                {
-                    eprintln!("atproto-spacesd pending account deletion recovery failed: {err}");
-                }
-            });
-        }
+        self.deletion_drainer.trigger();
     }
 
     pub fn set_storage_limits(&mut self, limits: StorageLimits) {
@@ -511,6 +495,12 @@ impl SpacesdState {
     }
 }
 
+impl Drop for SpacesdState {
+    fn drop(&mut self) {
+        self.deletion_drainer.close();
+    }
+}
+
 fn try_claim_prune_slot(last_prune: &AtomicI64, now_secs: i64, interval_secs: i64) -> bool {
     let mut current = last_prune.load(Ordering::Relaxed);
     loop {
@@ -565,6 +555,7 @@ fn derive_default_endpoint(service_did: &str) -> String {
 
 pub fn router(state: Arc<SpacesdState>) -> Router {
     state.spawn_pending_account_deletions();
+    let drainer = Arc::clone(&state.deletion_drainer);
     Router::new()
         .route("/health", get(service::health))
         .route("/.well-known/did.json", get(handlers::did_document))
@@ -610,6 +601,12 @@ pub fn router(state: Arc<SpacesdState>) -> Router {
         )
         .route("/xrpc/com.atproto.space.getSpace", get(handlers::get_space))
         .with_state(state)
+        .layer(axum::middleware::from_fn(
+            move |req, next: axum::middleware::Next| {
+                drainer.trigger_if_needed();
+                next.run(req)
+            },
+        ))
 }
 
 pub struct SpacesdServer {

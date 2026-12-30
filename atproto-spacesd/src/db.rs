@@ -996,8 +996,9 @@ mod tests {
             "DELETE FROM space_records WHERE rowid IN (SELECT rowid FROM space_records WHERE space_uri >= 'a' AND space_uri < 'b' LIMIT 500)",
             "DELETE FROM space_inventory_state WHERE rowid IN (SELECT rowid FROM space_inventory_state WHERE space_uri >= 'a' AND space_uri < 'b' LIMIT 500)",
             "DELETE FROM space_writers WHERE rowid IN (SELECT rowid FROM space_writers WHERE space_uri >= 'a' AND space_uri < 'b' LIMIT 500)",
-            // per-Space deletion tombstone lookup
+            // per-Space deletion tombstone lookup and bounded range cleanup
             "SELECT request_iat FROM space_deletions WHERE space_uri = 's'",
+            "DELETE FROM space_deletions WHERE space_uri IN (SELECT space_uri FROM space_deletions WHERE space_uri >= 'a' AND space_uri < 'b' AND request_iat <= 100 LIMIT 500)",
         ];
 
         for sql in queries {

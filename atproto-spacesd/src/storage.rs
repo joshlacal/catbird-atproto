@@ -8,10 +8,19 @@ use crate::db::DbPool;
 use crate::SpacesdError;
 use axum::http::StatusCode;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{watch, Notify};
 
 /// Maximum rows deleted per write transaction during whole-account deletion so the single writer
 /// semaphore yields to other tenants between chunks.
 pub(crate) const DELETE_ACCOUNT_BATCH_SIZE: usize = 500;
+
+/// Initial backoff before the in-process deletion drainer retries after a transient failure.
+const DEFAULT_DRAINER_RETRY_DELAY_MS: u64 = 100;
+/// Maximum backoff between transient failure retries in the in-process deletion drainer.
+const MAX_DRAINER_RETRY_DELAY_MS: u64 = 2_000;
 
 /// What one account may store when `SPACESD_ACCOUNT_STORAGE_LIMIT_BYTES` is unset: 1 GiB.
 pub(crate) const DEFAULT_ACCOUNT_STORAGE_LIMIT_BYTES: u64 = 1 << 30;
@@ -248,6 +257,25 @@ pub(crate) fn within_storage_limits<T>(
     Ok(changed)
 }
 
+fn delete_superseded_space_deletions_chunk(
+    conn: &Connection,
+    first: &str,
+    end: &str,
+    max_request_iat: i64,
+    limit: usize,
+) -> Result<usize, SpacesdError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    Ok(conn.execute(
+        "DELETE FROM space_deletions
+          WHERE space_uri IN (
+              SELECT space_uri FROM space_deletions
+               WHERE space_uri >= ?1 AND space_uri < ?2 AND request_iat <= ?3
+               LIMIT ?4
+          )",
+        params![first, end, max_request_iat, limit_i64],
+    )?)
+}
+
 /// Record the deletion tombstone and durable in-progress marker for `owner_did` before removing
 /// its rows in batches.
 ///
@@ -256,18 +284,25 @@ pub(crate) fn within_storage_limits<T>(
 /// write cannot bring data back. `space_pending_account_deletions` is kept until every Space row
 /// for `owner_did` has been deleted, preventing newer writes from succeeding between chunks and
 /// then being silently removed, and enabling resumption across process restarts.
+#[cfg(test)]
 pub(crate) fn begin_account_deletion(
     conn: &Connection,
     owner_did: &str,
     request_iat: i64,
 ) -> Result<(), SpacesdError> {
+    begin_account_deletion_with_limit(conn, owner_did, request_iat, DELETE_ACCOUNT_BATCH_SIZE)
+}
+
+pub(crate) fn begin_account_deletion_with_limit(
+    conn: &Connection,
+    owner_did: &str,
+    request_iat: i64,
+    batch_size: usize,
+) -> Result<(), SpacesdError> {
     let first = format!("at:space/{owner_did}/");
     let end = format!("at:space/{owner_did}0");
-    conn.execute(
-        "DELETE FROM space_deletions
-          WHERE space_uri >= ?1 AND space_uri < ?2 AND request_iat <= ?3",
-        params![first, end, request_iat],
-    )?;
+    let limit = batch_size.max(1);
+    delete_superseded_space_deletions_chunk(conn, &first, &end, request_iat, limit)?;
     conn.execute(
         "INSERT INTO space_account_deletions (owner_did, request_iat) VALUES (?1, ?2)
              ON CONFLICT (owner_did) DO UPDATE
@@ -428,6 +463,12 @@ pub(crate) fn delete_account_data_chunk(
         remaining = remaining.saturating_sub(deleted);
     }
 
+    if remaining > 0 {
+        let deleted =
+            delete_superseded_space_deletions_chunk(conn, &first, &end, pending_iat, remaining)?;
+        remaining = remaining.saturating_sub(deleted);
+    }
+
     if chunk_charge != 0 {
         conn.execute(
             "UPDATE space_account_usage SET stored_bytes = stored_bytes - ?1 WHERE owner_did = ?2",
@@ -447,11 +488,6 @@ pub(crate) fn delete_account_data_chunk(
     }
 
     if remaining > 0 {
-        conn.execute(
-            "DELETE FROM space_deletions
-              WHERE space_uri >= ?1 AND space_uri < ?2 AND request_iat <= ?3",
-            params![first, end, pending_iat],
-        )?;
         conn.execute(
             "DELETE FROM space_account_usage WHERE owner_did = ?1 AND stored_bytes <= 0",
             params![owner_did],
@@ -500,6 +536,23 @@ pub(crate) fn pending_account_deletions(conn: &Connection) -> Result<Vec<String>
     Ok(owners)
 }
 
+fn first_pending_account_deletion(conn: &Connection) -> Result<Option<String>, SpacesdError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT owner_did FROM space_pending_account_deletions ORDER BY owner_did ASC LIMIT 1",
+        )?
+        .query_row([], |row| row.get(0))
+        .optional()?)
+}
+
+fn is_account_deletion_pending(conn: &Connection, owner_did: &str) -> Result<bool, SpacesdError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM space_pending_account_deletions WHERE owner_did = ?1)",
+        )?
+        .query_row(params![owner_did], |row| row.get(0))?)
+}
+
 /// Resume and finish every interrupted account deletion in bounded write transactions so unrelated
 /// accounts remain writable during recovery. Returns the number of pending accounts processed.
 pub(crate) async fn resume_pending_account_deletions(
@@ -512,6 +565,340 @@ pub(crate) async fn resume_pending_account_deletions(
         delete_account_data_in_batches(db, &owner_did, batch_size).await?;
     }
     Ok(count)
+}
+
+struct DrainerState {
+    worker_running: bool,
+    dirty: bool,
+    closed: bool,
+}
+
+enum DrainStep {
+    DrainedAll,
+    MadeProgress { owner_finished: bool },
+}
+
+/// In-process background drainer for committed `space_pending_account_deletions` markers.
+///
+/// Decouples the bounded chunk deletion loop from any individual HTTP request future so dropping
+/// a request after Transaction 1 commits never leaves an account blocked on `409
+/// AccountDeletionInProgress`. Handles unavailable Tokio runtimes (leaving `needs_spawn` armed
+/// for retry once a runtime is active) and transient worker failures (retrying with bounded
+/// backoff until drained).
+pub(crate) struct AccountDeletionDrainer {
+    db: DbPool,
+    batch_size: AtomicUsize,
+    retry_delay_ms: AtomicU64,
+    needs_spawn: AtomicBool,
+    state: Mutex<DrainerState>,
+    close_notify: Notify,
+    progress_tx: watch::Sender<u64>,
+    #[cfg(test)]
+    fail_next_chunks: AtomicUsize,
+    #[cfg(test)]
+    chunks_paused: AtomicBool,
+    #[cfg(test)]
+    resume_chunks_notify: Notify,
+    #[cfg(test)]
+    on_triggered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+struct WorkerGuard {
+    drainer: Arc<AccountDeletionDrainer>,
+    clean_exit: bool,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if !self.clean_exit {
+            let mut state = self.drainer.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.worker_running = false;
+            if !state.closed {
+                state.dirty = true;
+                self.drainer.needs_spawn.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl AccountDeletionDrainer {
+    pub(crate) fn new(db: DbPool) -> Arc<Self> {
+        let (progress_tx, _) = watch::channel(0u64);
+        Arc::new(Self {
+            db,
+            batch_size: AtomicUsize::new(DELETE_ACCOUNT_BATCH_SIZE),
+            retry_delay_ms: AtomicU64::new(DEFAULT_DRAINER_RETRY_DELAY_MS),
+            needs_spawn: AtomicBool::new(false),
+            state: Mutex::new(DrainerState {
+                worker_running: false,
+                dirty: false,
+                closed: false,
+            }),
+            close_notify: Notify::new(),
+            progress_tx,
+            #[cfg(test)]
+            fail_next_chunks: AtomicUsize::new(0),
+            #[cfg(test)]
+            chunks_paused: AtomicBool::new(false),
+            #[cfg(test)]
+            resume_chunks_notify: Notify::new(),
+            #[cfg(test)]
+            on_triggered: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn batch_size(&self) -> usize {
+        self.batch_size.load(Ordering::Relaxed).max(1)
+    }
+
+    pub(crate) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.needs_spawn.store(false, Ordering::Release);
+        self.close_notify.notify_waiters();
+    }
+
+    /// Cheap fast-path check used on request entry to retry spawning the drainer if an earlier
+    /// trigger ran when no Tokio runtime was available (or a worker unwound unexpectedly).
+    pub(crate) fn trigger_if_needed(self: &Arc<Self>) -> bool {
+        if self.needs_spawn.load(Ordering::Acquire) {
+            self.trigger()
+        } else {
+            true
+        }
+    }
+
+    /// Ensure an in-process background worker is draining `space_pending_account_deletions`.
+    /// Returns `true` if a worker is running or was spawned, or `false` if no Tokio runtime is
+    /// currently available (leaving `needs_spawn` armed for retry) or the drainer is closed.
+    pub(crate) fn trigger(self: &Arc<Self>) -> bool {
+        #[cfg(test)]
+        if let Some(tx) = self
+            .on_triggered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return false;
+            }
+            state.dirty = true;
+            if state.worker_running {
+                return true;
+            }
+        }
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.needs_spawn.store(true, Ordering::Release);
+            return false;
+        };
+
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return false;
+            }
+            state.dirty = true;
+            if state.worker_running {
+                return true;
+            }
+            state.worker_running = true;
+        }
+
+        self.needs_spawn.store(false, Ordering::Release);
+        let drainer = Arc::clone(self);
+        handle.spawn(async move {
+            drainer.run_worker().await;
+        });
+        true
+    }
+
+    /// Wait until `owner_did` is no longer present in `space_pending_account_deletions`.
+    ///
+    /// Dropping this future cancels only the caller's wait; the background worker continues
+    /// draining the committed marker in-process independently.
+    pub(crate) async fn wait_for_owner(
+        self: &Arc<Self>,
+        owner_did: &str,
+    ) -> Result<(), SpacesdError> {
+        let mut progress_rx = self.progress_tx.subscribe();
+        self.trigger();
+        loop {
+            let _ = *progress_rx.borrow_and_update();
+            let owner = owner_did.to_string();
+            let still_pending = self
+                .db
+                .read(move |conn| is_account_deletion_pending(conn, &owner))
+                .await?;
+            if !still_pending {
+                return Ok(());
+            }
+            if !self.trigger() {
+                return Err(SpacesdError::Internal(
+                    "account deletion drainer unavailable".into(),
+                ));
+            }
+            if progress_rx.changed().await.is_err() {
+                return Err(SpacesdError::Internal(
+                    "account deletion drainer stopped".into(),
+                ));
+            }
+        }
+    }
+
+    fn notify_progress(&self) {
+        self.progress_tx.send_modify(|gen| {
+            *gen = gen.wrapping_add(1);
+        });
+    }
+
+    async fn drain_step(&self) -> Result<DrainStep, SpacesdError> {
+        #[cfg(test)]
+        while self.chunks_paused.load(Ordering::Acquire) {
+            let notified = self.resume_chunks_notify.notified();
+            if !self.chunks_paused.load(Ordering::Acquire) {
+                break;
+            }
+            let closed = self.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+            if closed {
+                return Ok(DrainStep::DrainedAll);
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = self.close_notify.notified() => return Ok(DrainStep::DrainedAll),
+            }
+        }
+
+        let Some(owner_did) = self.db.read(first_pending_account_deletion).await? else {
+            return Ok(DrainStep::DrainedAll);
+        };
+
+        #[cfg(test)]
+        if self
+            .fail_next_chunks
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(SpacesdError::Internal(
+                "injected transient account deletion worker failure".into(),
+            ));
+        }
+
+        let batch_size = self.batch_size();
+        let owner = owner_did.clone();
+        let done = self
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let done = delete_account_data_chunk(&tx, &owner, batch_size)?;
+                tx.commit()?;
+                Ok(done)
+            })
+            .await?;
+
+        Ok(DrainStep::MadeProgress {
+            owner_finished: done,
+        })
+    }
+
+    async fn run_worker(self: Arc<Self>) {
+        let mut guard = WorkerGuard {
+            drainer: Arc::clone(&self),
+            clean_exit: false,
+        };
+        let mut consecutive_failures: u32 = 0;
+
+        loop {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed {
+                    state.worker_running = false;
+                    guard.clean_exit = true;
+                    return;
+                }
+                state.dirty = false;
+            }
+
+            match self.drain_step().await {
+                Ok(DrainStep::DrainedAll) => {
+                    consecutive_failures = 0;
+                    self.notify_progress();
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.closed || !state.dirty {
+                        state.worker_running = false;
+                        guard.clean_exit = true;
+                        return;
+                    }
+                }
+                Ok(DrainStep::MadeProgress { owner_finished }) => {
+                    consecutive_failures = 0;
+                    if owner_finished {
+                        self.notify_progress();
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Err(err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    eprintln!(
+                        "atproto-spacesd pending account deletion worker failed (attempt {consecutive_failures}): {err}"
+                    );
+                    let base_ms = self.retry_delay_ms.load(Ordering::Relaxed).max(1);
+                    let shift = consecutive_failures.saturating_sub(1).min(4);
+                    let delay = Duration::from_millis(
+                        base_ms
+                            .saturating_mul(1u64 << shift)
+                            .min(MAX_DRAINER_RETRY_DELAY_MS),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = self.close_notify.notified() => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_batch_size(&self, batch_size: usize) {
+        self.batch_size.store(batch_size.max(1), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_retry_delay(&self, delay: Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.retry_delay_ms.store(ms, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_transient_failures(&self, count: usize) {
+        self.fail_next_chunks.store(count, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_chunks(&self) {
+        self.chunks_paused.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resume_chunks(&self) {
+        self.chunks_paused.store(false, Ordering::Release);
+        self.resume_chunks_notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_triggered(&self, tx: tokio::sync::oneshot::Sender<()>) {
+        *self.on_triggered.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needs_spawn(&self) -> bool {
+        self.needs_spawn.load(Ordering::Acquire)
+    }
 }
 
 /// Refuse writes for an account whose whole-account deletion is still draining in batches.
@@ -2256,5 +2643,358 @@ mod tests {
             )
             .unwrap();
         assert!(applied);
+    }
+
+    #[tokio::test]
+    async fn dropping_delete_request_after_first_commit_drains_in_process_while_other_tenant_writes(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drop-after-first-commit.sqlite");
+        let state = Arc::new(state_on(path, NO_LIMITS));
+        let now = now_unix_i64();
+
+        // Populate Alice across all 5 tables plus 12 superseded space_deletions markers (> batch_size 5).
+        put(&state, ALICE, "s1", "r0", 256).await.unwrap();
+        capability(&state, ALICE, "s1", 3, true).await.unwrap();
+        credential(&state, ALICE, "s1", 3).await.unwrap();
+        seed_records(&state, ALICE, "s1", 120).await;
+        for i in 0..12 {
+            let del_space_headers = signed_at(&state, ALICE, "deleteSpace", now - 20);
+            let body =
+                serde_json::to_vec(&json!({ "space": space(ALICE, &format!("old-{i:02}")) }))
+                    .unwrap();
+            outcome(delete_space_inner(&state, &del_space_headers, &body).await).unwrap();
+        }
+        // Bob has data and a per-Space deletion marker that must remain untouched.
+        put(&state, BOB, "b0", "r0", 128).await.unwrap();
+        let bob_del_space = signed_at(&state, BOB, "deleteSpace", now - 20);
+        let bob_del_body =
+            serde_json::to_vec(&json!({ "space": space(BOB, "b-deleted") })).unwrap();
+        outcome(delete_space_inner(&state, &bob_del_space, &bob_del_body).await).unwrap();
+
+        // Configure small chunk size, pause chunks, and arm a notification right after Transaction 1 commits.
+        state.deletion_drainer.set_batch_size(5);
+        state.deletion_drainer.pause_chunks();
+        let (first_commit_tx, first_commit_rx) = tokio::sync::oneshot::channel();
+        state.deletion_drainer.set_on_triggered(first_commit_tx);
+
+        // Start a real deleteAccountData request, then drop/abort it immediately after Transaction 1 commits.
+        let req_state = Arc::clone(&state);
+        let alice_del_headers = signed_at(&state, ALICE, "deleteAccountData", now - 5);
+        let req_handle = tokio::spawn(async move {
+            let _ = delete_account_data_inner(&req_state, &alice_del_headers).await;
+        });
+        first_commit_rx.await.unwrap();
+        req_handle.abort();
+        let _ = req_handle.await;
+
+        // Transaction 1 committed the durable pending marker, blocked Alice's writes, and deleted
+        // at most `batch_size` (5) of Alice's 12 superseded space_deletions markers.
+        assert_eq!(
+            state.db.read(pending_account_deletions).await.unwrap(),
+            vec![ALICE.to_string()]
+        );
+        let alice_blocked = signed_at(&state, ALICE, "putRecord", now);
+        assert_eq!(
+            outcome(
+                put_record_inner(&state, &alice_blocked, put_body(ALICE, "s1", "blocked", 64))
+                    .await
+            ),
+            Err((StatusCode::CONFLICT, "AccountDeletionInProgress"))
+        );
+        let markers_after_tx1 = space_deletion_markers(&state).await;
+        let alice_markers_after_tx1 = markers_after_tx1
+            .iter()
+            .filter(|(uri, _)| uri.starts_with(&format!("at:space/{ALICE}/")))
+            .count();
+        assert_eq!(
+            alice_markers_after_tx1, 7,
+            "Transaction 1 must bound space_deletions cleanup by the chunk limit (12 - 5 = 7)"
+        );
+
+        // Unpause the in-process worker and concurrently run Bob's writes — no restart and no second delete.
+        let drain_finished = Arc::new(AtomicBool::new(false));
+        let interleaved_bob_writes = Arc::new(AtomicUsize::new(0));
+        state.deletion_drainer.resume_chunks();
+
+        let bob_state = Arc::clone(&state);
+        let bob_done_flag = Arc::clone(&drain_finished);
+        let bob_interleaved = Arc::clone(&interleaved_bob_writes);
+        let bob_task = tokio::spawn(async move {
+            for i in 0..20 {
+                put(&bob_state, BOB, "b0", &format!("concurrent-{i}"), 64)
+                    .await
+                    .unwrap();
+                if !bob_done_flag.load(Ordering::SeqCst) {
+                    bob_interleaved.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        // Wait for the in-process drainer to finish Alice without any restart.
+        let mut drained = false;
+        for _ in 0..500 {
+            if state
+                .db
+                .read(pending_account_deletions)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drain_finished.store(true, Ordering::SeqCst);
+        bob_task.await.unwrap();
+
+        assert!(
+            drained,
+            "committed deletion marker must drain in-process after request cancellation"
+        );
+        assert!(
+            interleaved_bob_writes.load(Ordering::SeqCst) > 0,
+            "expected Bob's concurrent writes to interleave while Alice's cancelled deletion drained"
+        );
+        assert_eq!(rows(&state, ALICE).await, [0; 5]);
+        assert_eq!(usage(&state, ALICE).await, 0);
+        assert!(!has_account_usage_row(&state, ALICE).await);
+        assert_eq!(bulk_delete_owners_count(&state).await, 0);
+        assert_eq!(
+            space_deletion_markers(&state).await,
+            vec![(space(BOB, "b-deleted"), now - 20)]
+        );
+        assert_eq!(rows(&state, BOB).await[0], 21);
+        assert_usage_matches_rows(&state).await;
+
+        // Alice is unblocked without restart and can write again with a newer timestamp.
+        let alice_after = signed_at(&state, ALICE, "putRecord", now);
+        outcome(put_record_inner(&state, &alice_after, put_body(ALICE, "s1", "after", 64)).await)
+            .unwrap();
+        assert_eq!(rows(&state, ALICE).await, [1, 1, 1, 0, 0]);
+        assert_usage_matches_rows(&state).await;
+    }
+
+    #[tokio::test]
+    async fn drainer_retries_after_unavailable_runtime_and_transient_worker_failure() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry-drainer.sqlite");
+        let now = now_unix_i64();
+
+        // Part A: Seed a committed pending deletion before restart, then build `router(state)` on
+        // a plain OS thread where no Tokio runtime is active.
+        {
+            let state = state_on(path.clone(), NO_LIMITS);
+            put(&state, ALICE, "a", "r0", 128).await.unwrap();
+            seed_records(&state, ALICE, "a", 25).await;
+            put(&state, BOB, "b", "r0", 128).await.unwrap();
+            state
+                .db
+                .write(move |conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    begin_account_deletion(&tx, ALICE, now - 5)?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        let path_for_thread = path.clone();
+        let (restarted, app) = std::thread::spawn(move || {
+            let state = Arc::new(state_on(path_for_thread, NO_LIMITS));
+            let app = crate::router(Arc::clone(&state));
+            assert!(
+                state.deletion_drainer.needs_spawn(),
+                "triggering outside a Tokio runtime must stay armed for retry"
+            );
+            (state, app)
+        })
+        .join()
+        .unwrap();
+
+        // Serving a request on the router inside a Tokio runtime retries spawning the drainer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut drained = false;
+        for _ in 0..200 {
+            if restarted
+                .db
+                .read(pending_account_deletions)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server_task.abort();
+        let _ = server_task.await;
+
+        assert!(
+            drained,
+            "pending deletion must drain once a Tokio runtime becomes available"
+        );
+        assert_eq!(rows(&restarted, ALICE).await, [0; 5]);
+        assert_eq!(usage(&restarted, ALICE).await, 0);
+        assert_eq!(rows(&restarted, BOB).await, [1, 1, 1, 0, 0]);
+        assert_usage_matches_rows(&restarted).await;
+
+        // Part B: Transient worker failures are retried automatically in-process without restart.
+        let alice_put = signed_at(&restarted, ALICE, "putRecord", now);
+        outcome(put_record_inner(&restarted, &alice_put, put_body(ALICE, "a2", "r0", 128)).await)
+            .unwrap();
+        seed_records(&restarted, ALICE, "a2", 20).await;
+
+        restarted.deletion_drainer.set_batch_size(5);
+        restarted
+            .deletion_drainer
+            .set_retry_delay(Duration::from_millis(10));
+        restarted.deletion_drainer.inject_transient_failures(2);
+        let (first_commit_tx, first_commit_rx) = tokio::sync::oneshot::channel();
+        restarted.deletion_drainer.set_on_triggered(first_commit_tx);
+
+        let req_state = Arc::clone(&restarted);
+        let del_headers = signed_at(&restarted, ALICE, "deleteAccountData", now + 1);
+        let req_handle = tokio::spawn(async move {
+            let _ = delete_account_data_inner(&req_state, &del_headers).await;
+        });
+        first_commit_rx.await.unwrap();
+        req_handle.abort();
+        let _ = req_handle.await;
+
+        let mut recovered = false;
+        for _ in 0..200 {
+            if restarted
+                .db
+                .read(pending_account_deletions)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            recovered,
+            "worker must retry after transient failures and finish draining in-process"
+        );
+        assert_eq!(rows(&restarted, ALICE).await, [0; 5]);
+        assert_eq!(usage(&restarted, ALICE).await, 0);
+        assert_eq!(rows(&restarted, BOB).await, [1, 1, 1, 0, 0]);
+        assert_usage_matches_rows(&restarted).await;
+
+        // Alice can write again after recovery without restart.
+        let alice_after = signed_at(&restarted, ALICE, "putRecord", now + 2);
+        outcome(
+            put_record_inner(&restarted, &alice_after, put_body(ALICE, "a2", "after", 64)).await,
+        )
+        .unwrap();
+        assert_eq!(rows(&restarted, ALICE).await, [1, 1, 1, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn space_deletions_cleanup_is_bounded_by_chunk_limit_in_begin_and_chunk() {
+        let state = state(NO_LIMITS);
+        let now = now_unix_i64();
+
+        state
+            .db
+            .write(move |conn| {
+                for i in 0..12 {
+                    conn.execute(
+                        "INSERT INTO space_deletions (space_uri, request_iat) VALUES (?1, ?2)",
+                        params![space(ALICE, &format!("old-{i:02}")), now - 20],
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO space_deletions (space_uri, request_iat) VALUES (?1, ?2)",
+                    params![space(ALICE, "newer"), now + 50],
+                )?;
+                conn.execute(
+                    "INSERT INTO space_deletions (space_uri, request_iat) VALUES (?1, ?2)",
+                    params![space(BOB, "bob-old"), now - 20],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // begin_account_deletion_with_limit deletes at most `batch_size` (5) superseded markers.
+        state
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                begin_account_deletion_with_limit(&tx, ALICE, now - 5, 5)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(space_deletion_markers(&state).await.len(), 9);
+
+        // First chunk deletes 5 more superseded markers and keeps pending active (done == false).
+        let done1 = state
+            .db
+            .write(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let done = delete_account_data_chunk(&tx, ALICE, 5)?;
+                tx.commit()?;
+                Ok(done)
+            })
+            .await
+            .unwrap();
+        assert!(!done1);
+        assert_eq!(space_deletion_markers(&state).await.len(), 4);
+        assert_eq!(
+            state.db.read(pending_account_deletions).await.unwrap(),
+            vec![ALICE.to_string()]
+        );
+
+        // Second chunk deletes the final 2 superseded markers and finishes (done == true).
+        let done2 = state
+            .db
+            .write(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let done = delete_account_data_chunk(&tx, ALICE, 5)?;
+                tx.commit()?;
+                Ok(done)
+            })
+            .await
+            .unwrap();
+        assert!(done2);
+        assert!(state
+            .db
+            .read(pending_account_deletions)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            space_deletion_markers(&state).await,
+            vec![
+                (space(ALICE, "newer"), now + 50),
+                (space(BOB, "bob-old"), now - 20),
+            ]
+        );
     }
 }
