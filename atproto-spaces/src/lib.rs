@@ -93,6 +93,12 @@ pub enum SpacesError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("storage limit exceeded: {0}")]
+    StorageLimitExceeded(String),
+
+    #[error("host storage full: {0}")]
+    HostStorageFull(String),
+
     #[error("STAR archive error: {0}")]
     StarFormat(String),
 
@@ -125,6 +131,8 @@ impl SpacesError {
             Self::RegistrationNotConfirmed(_) => "RegistrationNotConfirmed",
             Self::FutureRev(_) => "FutureRev",
             Self::InvalidCursor(_) => "InvalidCursor",
+            Self::StorageLimitExceeded(_) => "StorageLimitExceeded",
+            Self::HostStorageFull(_) => "HostStorageFull",
             Self::InvalidSpaceUri(_)
             | Self::InvalidBlobLocator(_)
             | Self::InvalidDid(_)

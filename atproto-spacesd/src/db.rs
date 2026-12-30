@@ -13,7 +13,11 @@ pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
+
+/// Named migration identifier for PR #84 so concurrent v3 schema migrations (e.g. PR #86) can
+/// each run exactly once regardless of merge order or existing `user_version`.
+pub(crate) const RECLAIM_DELETED_SPACE_STORAGE_MIGRATION: &str = "v3_reclaim_deleted_space_storage";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
@@ -313,15 +317,34 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
     Ok(conn)
 }
 
+fn has_applied_migration(conn: &Connection, name: &str) -> Result<bool, SpacesdError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM space_schema_migrations WHERE name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )?)
+}
+
 fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= CURRENT_SCHEMA_VERSION {
+    if version >= CURRENT_SCHEMA_VERSION
+        && has_applied_migration(conn, RECLAIM_DELETED_SPACE_STORAGE_MIGRATION)?
+    {
         return Ok(());
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let tx_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if tx_version >= CURRENT_SCHEMA_VERSION {
+    let reclaim_applied = has_applied_migration(&tx, RECLAIM_DELETED_SPACE_STORAGE_MIGRATION)?;
+    if tx_version >= CURRENT_SCHEMA_VERSION && reclaim_applied {
         tx.commit()?;
         return Ok(());
     }
@@ -329,9 +352,25 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     if tx_version < 1 {
         create_space_tables(&tx)?;
     }
-    storage::create_storage_accounting(&tx)?;
+    if tx_version < 2 {
+        storage::create_storage_accounting(&tx)?;
+    }
+    if !reclaim_applied {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS space_schema_migrations (
+                 name TEXT PRIMARY KEY
+             ) WITHOUT ROWID;",
+        )?;
+        storage::migrate_reclaim_deleted_space_storage(&tx)?;
+        tx.execute(
+            "INSERT INTO space_schema_migrations (name) VALUES (?1)",
+            params![RECLAIM_DELETED_SPACE_STORAGE_MIGRATION],
+        )?;
+    }
 
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    if tx_version < CURRENT_SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -800,7 +839,7 @@ mod tests {
             assert!(exists, "expected index {expected_idx} to exist");
         }
 
-        // Verify CIDs backfilled on live records and NULL on deleted records.
+        // Verify CIDs backfilled on live records and pre-existing deleted tombstones purged by v3.
         let live_null_cids: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM space_records WHERE deleted = 0 AND cid IS NULL",
@@ -809,18 +848,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(live_null_cids, 0);
-        let deleted_non_null_cids: i64 = conn
+        let deleted_rows: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM space_records WHERE deleted != 0 AND cid IS NOT NULL",
+                "SELECT COUNT(*) FROM space_records WHERE deleted != 0",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(deleted_non_null_cids, 0);
+        assert_eq!(
+            deleted_rows, 0,
+            "v3 migration must purge deleted tombstones"
+        );
 
-        // Verify materialized commitments match full recomputation for both spaces.
+        // Verify materialized commitments match full recomputation of live records, while
+        // retaining writer latest_rev from pre-purge tombstones (Alice=3l2aaaaaaaaa5, Carol=3l2aaaaaaaaa6).
         for space in [space_a, space_b] {
-            let (expected_writers, expected_inv) = full_recompute_commitments(&conn, space);
+            let (live_writers, _) = full_recompute_commitments(&conn, space);
             let mut stmt = conn
                 .prepare(
                     "SELECT writer_did, latest_rev, lthash_state, commitment
@@ -842,8 +885,29 @@ mod tests {
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
-            assert_eq!(actual_writers, expected_writers);
+            for (did, (actual_rev, actual_commit)) in &actual_writers {
+                if let Some((live_rev, live_commit)) = live_writers.get(did) {
+                    assert_eq!(actual_commit, live_commit);
+                    assert!(actual_rev >= live_rev);
+                } else {
+                    // Carol had only a tombstone; commitment is empty LtHash.
+                    assert_eq!(actual_commit, &LtHash::empty().commitment());
+                }
+            }
+            if space == space_a {
+                assert_eq!(actual_writers[alice].0, "3l2aaaaaaaaa5");
+                assert_eq!(actual_writers[carol].0, "3l2aaaaaaaaa6");
+            }
 
+            let mut expected_inv_lt = LtHash::empty();
+            let mut expected_inv_rev = String::new();
+            for (did, (rev, commit)) in &actual_writers {
+                if rev > &expected_inv_rev {
+                    expected_inv_rev = rev.clone();
+                }
+                let elem = compute_inventory_element_hash(did, rev, rev, commit).unwrap();
+                expected_inv_lt.add(&elem);
+            }
             let (inv_rev, inv_count, inv_state, inv_commit): (String, i64, Vec<u8>, Vec<u8>) = conn
                 .query_row(
                     "SELECT latest_rev, writer_count, lthash_state, commitment
@@ -855,7 +919,14 @@ mod tests {
                 .unwrap();
             assert_eq!(inv_state.len(), LTHASH_BYTES);
             let inv_arr: [u8; LTHASH_COMMITMENT_BYTES] = inv_commit.try_into().unwrap();
-            assert_eq!(Some((inv_rev, inv_count, inv_arr)), expected_inv);
+            assert_eq!(
+                (inv_rev, inv_count, inv_arr),
+                (
+                    expected_inv_rev,
+                    actual_writers.len() as i64,
+                    expected_inv_lt.commitment()
+                )
+            );
         }
         drop(conn);
 
@@ -891,6 +962,8 @@ mod tests {
             "SELECT latest_rev FROM space_inventory_state WHERE space_uri = 's'",
             // (space_uri, rev) index check
             "SELECT MAX(rev) FROM space_records WHERE space_uri = 's'",
+            // per-Space deletion tombstone lookup
+            "SELECT request_iat FROM space_deletions WHERE space_uri = 's'",
         ];
 
         for sql in queries {

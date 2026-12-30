@@ -121,9 +121,14 @@ pub(crate) fn consume_used_jti_in_tx(
             params![now_secs],
         )?;
         // Every request signed before one of these deletions has expired by now.
+        let deletion_cutoff = now_secs.saturating_sub(OWNER_JWT_MAX_LIFETIME_SECS);
         tx.execute(
             "DELETE FROM space_account_deletions WHERE request_iat <= ?1",
-            params![now_secs.saturating_sub(OWNER_JWT_MAX_LIFETIME_SECS)],
+            params![deletion_cutoff],
+        )?;
+        tx.execute(
+            "DELETE FROM space_deletions WHERE request_iat <= ?1",
+            params![deletion_cutoff],
         )?;
     }
     match tx.execute(
