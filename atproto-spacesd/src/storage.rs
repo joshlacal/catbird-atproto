@@ -1181,11 +1181,11 @@ mod tests {
         // leave rows and account quota completely unchanged.
         let delayed_put_body = put_body(ALICE, "doomed", "late", 500);
         assert_eq!(
-            outcome(put_record_inner(&state, &delayed_put_before, &delayed_put_body).await),
+            outcome(put_record_inner(&state, &delayed_put_before, delayed_put_body.clone()).await),
             refused
         );
         assert_eq!(
-            outcome(put_record_inner(&state, &delayed_put_same_iat, &delayed_put_body).await),
+            outcome(put_record_inner(&state, &delayed_put_same_iat, delayed_put_body).await),
             refused
         );
         let cap_body = serde_json::to_vec(&json!({
@@ -1220,8 +1220,7 @@ mod tests {
         // before "doomed" was deleted still succeeds against "surviving".
         credential(&state, ALICE, "surviving", 7).await.unwrap();
         let surviving_put_body = put_body(ALICE, "surviving", "r2", 5_000);
-        outcome(put_record_inner(&state, &surviving_put_before, &surviving_put_body).await)
-            .unwrap();
+        outcome(put_record_inner(&state, &surviving_put_before, surviving_put_body).await).unwrap();
         assert_eq!(rows(&state, ALICE).await[0], 2);
         assert_eq!(rows(&state, ALICE).await[1], 1);
         assert_eq!(surviving_rows_before[1], 2);
@@ -1245,7 +1244,7 @@ mod tests {
         // A fresh write signed AFTER the deletion (iat > deletion_iat) can recreate "doomed".
         let fresh_put = signed_at(&state, ALICE, "putRecord", now);
         let fresh_body = put_body(ALICE, "doomed", "reborn", 100);
-        outcome(put_record_inner(&state, &fresh_put, &fresh_body).await).unwrap();
+        outcome(put_record_inner(&state, &fresh_put, fresh_body).await).unwrap();
         assert_eq!(rows(&state, ALICE).await[0], 3);
         assert_eq!(rows(&state, ALICE).await[1], 2);
         assert_usage_matches_rows(&state).await;
