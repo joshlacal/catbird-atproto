@@ -7,7 +7,9 @@ use crate::db::{decode_tid_raw, next_monotonic_tid};
 use crate::lthash::{
     compute_dagcbor_cid, compute_inventory_element_hash, LtHash, LTHASH_COMMITMENT_BYTES,
 };
-use crate::storage::{self, ensure_signed_after_deletion, within_storage_limits};
+use crate::storage::{
+    self, ensure_signed_after_deletion, ensure_space_signed_after_deletion, within_storage_limits,
+};
 use crate::{
     is_atproto_did, now_unix_i64, now_unix_u64, record_credential_binding_in_tx, SpacesdError,
     SpacesdState,
@@ -240,17 +242,19 @@ where
 }
 
 /// Run one signed owner request against the database: consume its `jti`, refuse it if the account
-/// deleted its data after signing it, and hold `mutation` to the storage limits.
-async fn owner_write<I, T, F>(
+/// or target Space was deleted after it was signed, and hold `mutation` to the storage limits.
+async fn owner_write<I, T, S, F>(
     state: &SpacesdState,
     proof: VerifiedOwnerProof,
     validated_input: Result<I, SpacesdError>,
+    space_uri: S,
     now_secs: i64,
     mutation: F,
 ) -> Result<T, SpacesdError>
 where
     I: Send + 'static,
     T: Send + 'static,
+    S: FnOnce(&I) -> &str + Send + 'static,
     F: FnOnce(&Connection, I) -> Result<T, SpacesdError> + Send + 'static,
 {
     let limits = state.storage_limits;
@@ -270,6 +274,7 @@ where
                 validated_input,
                 |conn, input| {
                     ensure_signed_after_deletion(conn, &proof.owner_did, proof.iat)?;
+                    ensure_space_signed_after_deletion(conn, space_uri(&input), proof.iat)?;
                     within_storage_limits(conn, &proof.owner_did, limits, || mutation(conn, input))
                 },
             )
@@ -312,6 +317,7 @@ pub(crate) async fn register_capability_inner(
         state,
         proof,
         validated,
+        |(space_str, _)| space_str.as_str(),
         now_i64,
         move |conn, (space_str, cap_pubkey_hex)| {
             conn.execute(
@@ -385,6 +391,7 @@ pub(crate) async fn revoke_capability_inner(
         state,
         proof,
         validated,
+        |(space_str, _)| space_str.as_str(),
         now_i64,
         move |conn, (space_str, cap_pubkey_hex)| {
             let n = conn.execute(
@@ -809,8 +816,9 @@ fn apply_materialized_record_mutation(
         )
         .optional()?;
 
-    if let Some((0, old_cid_opt)) = existing_record {
+    if let Some((0, ref old_cid_opt)) = existing_record {
         let old_cid_str = old_cid_opt
+            .as_deref()
             .ok_or_else(|| SpacesdError::Internal("live record missing persisted cid".into()))?;
         let old_cid: cid::Cid = old_cid_str.parse().map_err(|e| {
             SpacesdError::Internal(format!("invalid persisted cid {old_cid_str}: {e}"))
@@ -843,16 +851,13 @@ fn apply_materialized_record_mutation(
             )?;
         }
         RecordMutation::Delete => {
+            if existing_record.is_none() {
+                return Ok(rev);
+            }
             tx.execute(
-                "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, '{}', NULL, ?5, 1, ?6)
-                 ON CONFLICT (space_uri, writer_did, collection, rkey) DO UPDATE SET
-                     record_json = '{}',
-                     cid = NULL,
-                     rev = excluded.rev,
-                     deleted = 1,
-                     updated_at = excluded.updated_at",
-                params![space_uri, writer_did, collection, rkey, rev, now_i64],
+                "DELETE FROM space_records
+                  WHERE space_uri = ?1 AND writer_did = ?2 AND collection = ?3 AND rkey = ?4",
+                params![space_uri, writer_did, collection, rkey],
             )?;
         }
     }
@@ -1017,8 +1022,13 @@ pub(crate) async fn put_record_inner(
         .map_err(|e| SpacesdError::Internal(format!("blocking compute task failed: {e}")))?;
 
     let owner_did = proof.owner_did.clone();
-    let (record_uri, cid_str, rev) =
-        owner_write(state, proof, validated, now_i64, move |conn, v| {
+    let (record_uri, cid_str, rev) = owner_write(
+        state,
+        proof,
+        validated,
+        |v| v.space_str.as_str(),
+        now_i64,
+        move |conn, v| {
             let rev = apply_materialized_record_mutation(
                 conn,
                 &v.space_str,
@@ -1034,8 +1044,9 @@ pub(crate) async fn put_record_inner(
                 },
             )?;
             Ok((v.record_uri, v.cid_str, rev))
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     Ok((
         StatusCode::OK,
@@ -1114,21 +1125,96 @@ pub(crate) async fn delete_record_inner(
     })();
 
     let owner_did = proof.owner_did.clone();
-    owner_write(state, proof, validated, now_i64, move |conn, v| {
-        apply_materialized_record_mutation(
-            conn,
-            &v.space_str,
-            &owner_did,
-            &v.collection,
-            &v.rkey,
-            now_i64,
-            now_u64,
-            v.explicit_rev.as_deref(),
-            RecordMutation::Delete,
-        )?;
-        Ok(())
-    })
+    owner_write(
+        state,
+        proof,
+        validated,
+        |v| v.space_str.as_str(),
+        now_i64,
+        move |conn, v| {
+            apply_materialized_record_mutation(
+                conn,
+                &v.space_str,
+                &owner_did,
+                &v.collection,
+                &v.rkey,
+                now_i64,
+                now_u64,
+                v.explicit_rev.as_deref(),
+                RecordMutation::Delete,
+            )?;
+            Ok(())
+        },
+    )
     .await?;
+
+    Ok((StatusCode::OK, Json(json!({}))).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteSpaceInput {
+    space: String,
+}
+
+pub(crate) async fn delete_space(
+    State(state): State<Arc<SpacesdState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match delete_space_inner(&state, &headers, &body).await {
+        Ok(resp) => resp,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Delete a single Space owned by the signing account across all Space tables and refund its
+/// storage charges. Succeeds idempotently if the Space is already absent.
+pub(crate) async fn delete_space_inner(
+    state: &SpacesdState,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response, SpacesdError> {
+    let now_i64 = now_unix_i64();
+    let proof =
+        verify_owner_request(state, headers, "com.atproto.space.deleteSpace", now_i64).await?;
+
+    let validated: Result<String, SpacesdError> = (|| {
+        let input: DeleteSpaceInput = serde_json::from_slice(body)
+            .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
+        let space = SpaceRef::parse(&input.space)
+            .map_err(|e| SpacesdError::bad_request("InvalidSpaceUri", e.to_string()))?;
+        if space.space_did().as_str() != proof.owner_did {
+            return Err(SpacesdError::forbidden(
+                "NotAuthorized",
+                "only the Space authority owner may delete a Space",
+            ));
+        }
+        Ok(space.as_str().to_string())
+    })();
+
+    let prune_jtis = state.should_prune_used_jtis(now_i64);
+    state
+        .db
+        .write(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            commit_with_consumed_jti(
+                tx,
+                &proof.jti,
+                proof.exp,
+                now_i64,
+                prune_jtis,
+                "InvalidToken",
+                "replayed owner JWT jti",
+                validated,
+                |conn, space_str| {
+                    ensure_signed_after_deletion(conn, &proof.owner_did, proof.iat)?;
+                    ensure_space_signed_after_deletion(conn, &space_str, proof.iat)?;
+                    storage::delete_space_data(conn, &space_str, &proof.owner_did, proof.iat)
+                },
+            )
+        })
+        .await?;
 
     Ok((StatusCode::OK, Json(json!({}))).into_response())
 }
@@ -2103,7 +2189,7 @@ mod tests {
     }
 
     fn assert_materialized_matches_recompute(db: &rusqlite::Connection, space_uri: &str) {
-        let (expected_writers, expected_inv) = recompute_all_from_space_records(db, space_uri);
+        let (live_writers, _) = recompute_all_from_space_records(db, space_uri);
 
         let mut stmt = db
             .prepare(
@@ -2123,7 +2209,42 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(actual_writers, expected_writers);
+
+        // Every writer with live records must be in space_writers with matching LtHash commitment
+        // and latest_rev >= max live record rev. Writers whose records were all deleted keep an
+        // empty LtHash commitment and monotonic latest_rev.
+        for (did, (live_rev, live_commit)) in &live_writers {
+            let (actual_rev, actual_commit) = actual_writers
+                .get(did)
+                .expect("writer with live records missing from space_writers");
+            assert_eq!(actual_commit, live_commit);
+            assert!(actual_rev >= live_rev);
+        }
+        for (did, (_, actual_commit)) in &actual_writers {
+            if !live_writers.contains_key(did) {
+                assert_eq!(actual_commit, &LtHash::empty().commitment());
+            }
+        }
+
+        // Inventory state must equal the LtHash over all materialized space_writers.
+        let mut expected_inv_lt = LtHash::empty();
+        let mut expected_inv_rev = String::new();
+        for (did, (rev, commit)) in &actual_writers {
+            if rev > &expected_inv_rev {
+                expected_inv_rev = rev.clone();
+            }
+            let elem = compute_inventory_element_hash(did, rev, rev, commit).unwrap();
+            expected_inv_lt.add(&elem);
+        }
+        let expected_inv = if actual_writers.is_empty() {
+            None
+        } else {
+            Some((
+                expected_inv_rev,
+                actual_writers.len() as i64,
+                expected_inv_lt.commitment(),
+            ))
+        };
 
         let actual_inv: Option<(String, i64, [u8; 32])> = db
             .query_row(

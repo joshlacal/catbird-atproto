@@ -15,6 +15,10 @@ const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
 pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
 
+/// Named migration identifier for PR #84 so concurrent v3 schema migrations (e.g. PR #86) can
+/// each run exactly once regardless of merge order or existing `user_version`.
+pub(crate) const RECLAIM_DELETED_SPACE_STORAGE_MIGRATION: &str = "v3_reclaim_deleted_space_storage";
+
 /// Named migration identifier for PR #86 so concurrent v3 schema migrations (e.g. PR #84) can
 /// each run exactly once regardless of merge order or existing `user_version`.
 pub(crate) const CHUNKED_ACCOUNT_DELETION_MIGRATION: &str = "v3_chunked_account_deletion";
@@ -336,6 +340,7 @@ fn has_applied_migration(conn: &Connection, name: &str) -> Result<bool, SpacesdE
 fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version >= CURRENT_SCHEMA_VERSION
+        && has_applied_migration(conn, RECLAIM_DELETED_SPACE_STORAGE_MIGRATION)?
         && has_applied_migration(conn, CHUNKED_ACCOUNT_DELETION_MIGRATION)?
     {
         return Ok(());
@@ -343,8 +348,9 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let tx_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let reclaim_applied = has_applied_migration(&tx, RECLAIM_DELETED_SPACE_STORAGE_MIGRATION)?;
     let chunked_deletion_applied = has_applied_migration(&tx, CHUNKED_ACCOUNT_DELETION_MIGRATION)?;
-    if tx_version >= CURRENT_SCHEMA_VERSION && chunked_deletion_applied {
+    if tx_version >= CURRENT_SCHEMA_VERSION && reclaim_applied && chunked_deletion_applied {
         tx.commit()?;
         return Ok(());
     }
@@ -355,12 +361,21 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     if tx_version < 2 {
         storage::create_storage_accounting(&tx)?;
     }
-    if !chunked_deletion_applied {
+    if !reclaim_applied || !chunked_deletion_applied {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS space_schema_migrations (
                  name TEXT PRIMARY KEY
              ) WITHOUT ROWID;",
         )?;
+    }
+    if !reclaim_applied {
+        storage::migrate_reclaim_deleted_space_storage(&tx)?;
+        tx.execute(
+            "INSERT INTO space_schema_migrations (name) VALUES (?1)",
+            params![RECLAIM_DELETED_SPACE_STORAGE_MIGRATION],
+        )?;
+    }
+    if !chunked_deletion_applied {
         migrate_chunked_account_deletion(&tx)?;
         tx.execute(
             "INSERT INTO space_schema_migrations (name) VALUES (?1)",
@@ -851,7 +866,7 @@ mod tests {
             assert!(exists, "expected index {expected_idx} to exist");
         }
 
-        // Verify CIDs backfilled on live records and NULL on deleted records.
+        // Verify CIDs backfilled on live records and pre-existing deleted tombstones purged by v3.
         let live_null_cids: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM space_records WHERE deleted = 0 AND cid IS NULL",
@@ -860,18 +875,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(live_null_cids, 0);
-        let deleted_non_null_cids: i64 = conn
+        let deleted_rows: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM space_records WHERE deleted != 0 AND cid IS NOT NULL",
+                "SELECT COUNT(*) FROM space_records WHERE deleted != 0",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(deleted_non_null_cids, 0);
+        assert_eq!(
+            deleted_rows, 0,
+            "v3 migration must purge deleted tombstones"
+        );
 
-        // Verify materialized commitments match full recomputation for both spaces.
+        // Verify materialized commitments match full recomputation of live records, while
+        // retaining writer latest_rev from pre-purge tombstones (Alice=3l2aaaaaaaaa5, Carol=3l2aaaaaaaaa6).
         for space in [space_a, space_b] {
-            let (expected_writers, expected_inv) = full_recompute_commitments(&conn, space);
+            let (live_writers, _) = full_recompute_commitments(&conn, space);
             let mut stmt = conn
                 .prepare(
                     "SELECT writer_did, latest_rev, lthash_state, commitment
@@ -893,8 +912,29 @@ mod tests {
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
-            assert_eq!(actual_writers, expected_writers);
+            for (did, (actual_rev, actual_commit)) in &actual_writers {
+                if let Some((live_rev, live_commit)) = live_writers.get(did) {
+                    assert_eq!(actual_commit, live_commit);
+                    assert!(actual_rev >= live_rev);
+                } else {
+                    // Carol had only a tombstone; commitment is empty LtHash.
+                    assert_eq!(actual_commit, &LtHash::empty().commitment());
+                }
+            }
+            if space == space_a {
+                assert_eq!(actual_writers[alice].0, "3l2aaaaaaaaa5");
+                assert_eq!(actual_writers[carol].0, "3l2aaaaaaaaa6");
+            }
 
+            let mut expected_inv_lt = LtHash::empty();
+            let mut expected_inv_rev = String::new();
+            for (did, (rev, commit)) in &actual_writers {
+                if rev > &expected_inv_rev {
+                    expected_inv_rev = rev.clone();
+                }
+                let elem = compute_inventory_element_hash(did, rev, rev, commit).unwrap();
+                expected_inv_lt.add(&elem);
+            }
             let (inv_rev, inv_count, inv_state, inv_commit): (String, i64, Vec<u8>, Vec<u8>) = conn
                 .query_row(
                     "SELECT latest_rev, writer_count, lthash_state, commitment
@@ -906,7 +946,14 @@ mod tests {
                 .unwrap();
             assert_eq!(inv_state.len(), LTHASH_BYTES);
             let inv_arr: [u8; LTHASH_COMMITMENT_BYTES] = inv_commit.try_into().unwrap();
-            assert_eq!(Some((inv_rev, inv_count, inv_arr)), expected_inv);
+            assert_eq!(
+                (inv_rev, inv_count, inv_arr),
+                (
+                    expected_inv_rev,
+                    actual_writers.len() as i64,
+                    expected_inv_lt.commitment()
+                )
+            );
         }
         drop(conn);
 
@@ -949,6 +996,8 @@ mod tests {
             "DELETE FROM space_records WHERE rowid IN (SELECT rowid FROM space_records WHERE space_uri >= 'a' AND space_uri < 'b' LIMIT 500)",
             "DELETE FROM space_inventory_state WHERE rowid IN (SELECT rowid FROM space_inventory_state WHERE space_uri >= 'a' AND space_uri < 'b' LIMIT 500)",
             "DELETE FROM space_writers WHERE rowid IN (SELECT rowid FROM space_writers WHERE space_uri >= 'a' AND space_uri < 'b' LIMIT 500)",
+            // per-Space deletion tombstone lookup
+            "SELECT request_iat FROM space_deletions WHERE space_uri = 's'",
         ];
 
         for sql in queries {
@@ -972,8 +1021,6 @@ mod tests {
     #[test]
     fn migration_from_v2_and_v3_adds_binding_index_and_resumable_bulk_delete_with_combined_schema()
     {
-        const RECLAIM_MIGRATION: &str = "v3_reclaim_deleted_space_storage";
-
         for (starting_version, has_pr84_schema) in [(2i32, false), (3i32, true)] {
             let tmp = tempfile::NamedTempFile::new().unwrap();
             let path = tmp.path().to_path_buf();
@@ -1013,11 +1060,13 @@ mod tests {
                     )
                     .unwrap();
 
-                // Revert PR #86's schema additions to simulate an existing v2 or v3 (#84) database.
+                // Revert PR #86's (and for v2, PR #84's) schema additions to simulate an existing
+                // v2 or v3 (#84) database.
                 conn.execute_batch(&format!(
                     "DROP INDEX idx_space_credential_bindings_space_uri;
                      DROP TABLE space_bulk_delete_owners;
                      DROP TABLE space_pending_account_deletions;
+                     DROP TABLE space_deletions;
                      DROP TABLE space_schema_migrations;
                      DROP TRIGGER space_records_refund;
                      DROP TRIGGER space_writers_refund;
@@ -1054,7 +1103,7 @@ mod tests {
                     .unwrap();
                     conn.execute(
                         "INSERT INTO space_schema_migrations (name) VALUES (?1)",
-                        params![RECLAIM_MIGRATION],
+                        params![RECLAIM_DELETED_SPACE_STORAGE_MIGRATION],
                     )
                     .unwrap();
                     conn.execute(
@@ -1067,14 +1116,14 @@ mod tests {
                 usage
             };
 
-            // Re-open to trigger PR #86's named migration.
+            // Re-open to trigger any missing v3 named migrations.
             let conn = init_connection(&SpacesdDb::File(path.clone())).unwrap();
             let version: i32 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
             assert_eq!(version, CURRENT_SCHEMA_VERSION);
 
-            // Named migration marker is recorded and preserves PR #84's marker when present.
+            // Both named migration markers are recorded.
             let migrations: Vec<String> = {
                 let mut stmt = conn
                     .prepare("SELECT name FROM space_schema_migrations ORDER BY name")
@@ -1084,15 +1133,13 @@ mod tests {
                     .map(|r| r.unwrap())
                     .collect()
             };
-            let expected_migrations = if has_pr84_schema {
+            assert_eq!(
+                migrations,
                 vec![
                     CHUNKED_ACCOUNT_DELETION_MIGRATION.to_string(),
-                    RECLAIM_MIGRATION.to_string(),
+                    RECLAIM_DELETED_SPACE_STORAGE_MIGRATION.to_string(),
                 ]
-            } else {
-                vec![CHUNKED_ACCOUNT_DELETION_MIGRATION.to_string()]
-            };
-            assert_eq!(migrations, expected_migrations);
+            );
 
             // Index on space_credential_bindings(space_uri) exists and is used by range deletes.
             let idx_exists: bool = conn

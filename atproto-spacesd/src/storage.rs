@@ -38,8 +38,8 @@ impl Default for StorageLimits {
 }
 
 /// Bytes charged for one `space_records` row: its JSON, its key (which the table, the primary key
-/// and both `rev` indexes each hold a copy of), and a flat amount for everything else. A deleted
-/// record keeps a row, so it keeps a charge.
+/// and both `rev` indexes each hold a copy of), and a flat amount for everything else. Deleting a
+/// record removes its row and refunds its full charge via the `space_records_refund` trigger.
 fn record_charge(row: &str) -> String {
     format!(
         "(256 + length(CAST({row}.record_json AS BLOB)) \
@@ -261,20 +261,13 @@ pub(crate) fn begin_account_deletion(
     owner_did: &str,
     request_iat: i64,
 ) -> Result<(), SpacesdError> {
-    let has_space_deletions: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_deletions')",
-        [],
-        |row| row.get(0),
+    let first = format!("at:space/{owner_did}/");
+    let end = format!("at:space/{owner_did}0");
+    conn.execute(
+        "DELETE FROM space_deletions
+          WHERE space_uri >= ?1 AND space_uri < ?2 AND request_iat <= ?3",
+        params![first, end, request_iat],
     )?;
-    if has_space_deletions {
-        let first = format!("at:space/{owner_did}/");
-        let end = format!("at:space/{owner_did}0");
-        conn.execute(
-            "DELETE FROM space_deletions
-              WHERE space_uri >= ?1 AND space_uri < ?2 AND request_iat <= ?3",
-            params![first, end, request_iat],
-        )?;
-    }
     conn.execute(
         "INSERT INTO space_account_deletions (owner_did, request_iat) VALUES (?1, ?2)
              ON CONFLICT (owner_did) DO UPDATE
@@ -347,21 +340,23 @@ fn delete_charged_chunk(
 ///
 /// Only runs while `owner_did` is durably marked in `space_pending_account_deletions`, preventing
 /// a trailing concurrent deletion task from removing post-deletion writes. Returns `Ok(true)` once
-/// all five tables have zero matching rows, `space_account_usage` has been cleaned up (when
-/// `stored_bytes <= 0`), and `owner_did` has been removed from `space_pending_account_deletions`.
+/// all five tables have zero matching rows, any superseded per-Space deletion markers and
+/// `space_account_usage` (when `stored_bytes <= 0`) have been cleaned up, and `owner_did` has been
+/// removed from `space_pending_account_deletions`.
 pub(crate) fn delete_account_data_chunk(
     conn: &Connection,
     owner_did: &str,
     batch_size: usize,
 ) -> Result<bool, SpacesdError> {
-    let is_pending: bool = conn
+    let pending_iat: Option<i64> = conn
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM space_pending_account_deletions WHERE owner_did = ?1)",
+            "SELECT request_iat FROM space_pending_account_deletions WHERE owner_did = ?1",
         )?
-        .query_row(params![owner_did], |row| row.get(0))?;
-    if !is_pending {
+        .query_row(params![owner_did], |row| row.get(0))
+        .optional()?;
+    let Some(pending_iat) = pending_iat else {
         return Ok(true);
-    }
+    };
 
     // Every Space URI of this account starts with `at:space/{did}/`, and `0` is the character after
     // `/`, so this range holds the account's Spaces and nobody else's.
@@ -453,6 +448,11 @@ pub(crate) fn delete_account_data_chunk(
 
     if remaining > 0 {
         conn.execute(
+            "DELETE FROM space_deletions
+              WHERE space_uri >= ?1 AND space_uri < ?2 AND request_iat <= ?3",
+            params![first, end, pending_iat],
+        )?;
+        conn.execute(
             "DELETE FROM space_account_usage WHERE owner_did = ?1 AND stored_bytes <= 0",
             params![owner_did],
         )?;
@@ -536,6 +536,151 @@ pub(crate) fn ensure_no_account_deletion_in_progress(
     Ok(())
 }
 
+/// Schema migration for PR #84: install `space_deletions` for per-Space deletion ordering,
+/// purge pre-existing `deleted != 0` tombstone rows from `space_records`, and reconcile
+/// `space_account_usage` and `space_total_usage` against the remaining stored rows.
+pub(crate) fn migrate_reclaim_deleted_space_storage(conn: &Connection) -> Result<(), SpacesdError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS space_deletions (
+             space_uri TEXT PRIMARY KEY,
+             request_iat INTEGER NOT NULL
+         ) WITHOUT ROWID;",
+    )?;
+    conn.execute("DELETE FROM space_records WHERE deleted != 0", [])?;
+    conn.execute("DELETE FROM space_account_usage", [])?;
+    conn.execute(
+        &format!(
+            "INSERT INTO space_account_usage (owner_did, stored_bytes)
+                 SELECT owner_did, SUM(bytes) FROM (
+                     SELECT writer_did AS owner_did, {rec} AS bytes FROM space_records AS r
+                     UNION ALL
+                     SELECT writer_did AS owner_did, {spc} AS bytes FROM space_writers AS r
+                     UNION ALL
+                     SELECT owner_did AS owner_did, {cap} AS bytes FROM space_capabilities AS r
+                 )
+                 GROUP BY owner_did",
+            rec = record_charge("r"),
+            spc = space_charge("r"),
+            cap = capability_charge("r"),
+        ),
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO space_total_usage (id, stored_bytes)
+             SELECT 1, COALESCE(SUM(stored_bytes), 0) FROM space_account_usage",
+        [],
+    )?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpaceStorageUsage {
+    space: String,
+    stored_bytes: u64,
+    record_count: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountStorageUsage {
+    stored_bytes: u64,
+    limit_bytes: u64,
+    remaining_bytes: u64,
+    spaces: Vec<SpaceStorageUsage>,
+}
+
+/// Service-private storage usage, quota limits, and per-Space breakdown for `owner_did`.
+#[allow(dead_code)]
+fn get_storage_usage(
+    conn: &Connection,
+    owner_did: &str,
+    limits: StorageLimits,
+) -> Result<AccountStorageUsage, SpacesdError> {
+    let stored_bytes = u64::try_from(account_usage(conn, owner_did)?).unwrap_or(0);
+    let limit_bytes = limits.account_bytes;
+    let remaining_bytes = limit_bytes.saturating_sub(stored_bytes);
+
+    let sql = format!(
+        "SELECT space_uri, SUM(bytes) AS total_bytes, SUM(live_records) AS record_count
+           FROM (
+               SELECT space_uri, {rec} AS bytes,
+                      CASE WHEN deleted = 0 THEN 1 ELSE 0 END AS live_records
+                 FROM space_records AS r
+                WHERE r.writer_did = ?1
+               UNION ALL
+               SELECT space_uri, {spc} AS bytes, 0 AS live_records
+                 FROM space_writers AS r
+                WHERE r.writer_did = ?1
+               UNION ALL
+               SELECT space_uri, {cap} AS bytes, 0 AS live_records
+                 FROM space_capabilities AS r
+                WHERE r.owner_did = ?1
+           )
+          GROUP BY space_uri
+          ORDER BY total_bytes DESC, space_uri ASC",
+        rec = record_charge("r"),
+        spc = space_charge("r"),
+        cap = capability_charge("r"),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let spaces = stmt
+        .query_map(params![owner_did], |row| {
+            let space: String = row.get(0)?;
+            let bytes: i64 = row.get(1)?;
+            let count: i64 = row.get(2)?;
+            Ok(SpaceStorageUsage {
+                space,
+                stored_bytes: u64::try_from(bytes).unwrap_or(0),
+                record_count: u64::try_from(count).unwrap_or(0),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(AccountStorageUsage {
+        stored_bytes,
+        limit_bytes,
+        remaining_bytes,
+        spaces,
+    })
+}
+
+/// Delete all rows for a single `space_uri` across all five Space tables, refund its charges, and
+/// record a per-Space deletion tombstone at `request_iat` so delayed writes signed earlier cannot
+/// resurrect the Space.
+///
+/// Succeeds idempotently if the Space is already absent.
+pub(crate) fn delete_space_data(
+    conn: &Connection,
+    space_uri: &str,
+    owner_did: &str,
+    request_iat: i64,
+) -> Result<(), SpacesdError> {
+    for table in [
+        "space_credential_bindings",
+        "space_capabilities",
+        "space_records",
+        "space_inventory_state",
+        "space_writers",
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE space_uri = ?1"),
+            params![space_uri],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM space_account_usage WHERE owner_did = ?1 AND stored_bytes <= 0",
+        params![owner_did],
+    )?;
+    conn.execute(
+        "INSERT INTO space_deletions (space_uri, request_iat) VALUES (?1, ?2)
+             ON CONFLICT (space_uri) DO UPDATE
+                 SET request_iat = max(request_iat, excluded.request_iat)",
+        params![space_uri, request_iat],
+    )?;
+    Ok(())
+}
+
 /// Refuse a request that was signed no later than the account's last deletion, or while a
 /// whole-account deletion for `owner_did` is still in progress.
 pub(crate) fn ensure_signed_after_deletion(
@@ -556,12 +701,31 @@ pub(crate) fn ensure_signed_after_deletion(
     ensure_no_account_deletion_in_progress(conn, owner_did)
 }
 
+/// Refuse a Space-scoped request that was signed no later than the Space's last deletion.
+pub(crate) fn ensure_space_signed_after_deletion(
+    conn: &Connection,
+    space_uri: &str,
+    request_iat: i64,
+) -> Result<(), SpacesdError> {
+    let deleted: Option<i64> = conn
+        .prepare_cached("SELECT request_iat FROM space_deletions WHERE space_uri = ?1")?
+        .query_row(params![space_uri], |row| row.get(0))
+        .optional()?;
+    if deleted.is_some_and(|deletion_iat| request_iat <= deletion_iat) {
+        return Err(SpacesdError::unauthorized(
+            "InvalidToken",
+            "owner JWT was issued before this Space was deleted",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::handlers::{
         authorize_space_sync_inner, delete_account_data_inner, delete_record_inner,
-        put_record_inner, register_capability_inner, revoke_capability_inner,
+        delete_space_inner, put_record_inner, register_capability_inner, revoke_capability_inner,
     };
     use crate::{
         derive_space_read_capability_keypair, mint_space_read_cap_jwt, now_unix_i64,
@@ -840,11 +1004,13 @@ mod tests {
         assert_eq!(usage(&state, ALICE).await, with_one - 990);
         assert_usage_matches_rows(&state).await;
 
-        // A deleted record keeps a row, and so does deleting one that was never stored.
+        // Deleting an existing record removes its row and refunds its full record_charge;
+        // deleting a missing record is a zero-byte no-op.
         delete(&state, ALICE, "a", "r1").await.unwrap();
-        let tombstone = usage(&state, ALICE).await;
+        let after_delete = usage(&state, ALICE).await;
+        assert!(after_delete < with_one - 1000);
         delete(&state, ALICE, "a", "never").await.unwrap();
-        assert!(usage(&state, ALICE).await > tombstone);
+        assert_eq!(usage(&state, ALICE).await, after_delete);
         assert_usage_matches_rows(&state).await;
 
         capability(&state, ALICE, "a", 7, true).await.unwrap();
@@ -877,8 +1043,9 @@ mod tests {
         assert_eq!(put(&state, ALICE, "a", "r3", 9_000).await, refused);
         assert_eq!(put(&state, ALICE, "a", "r1", 18_000).await, refused);
         assert_eq!(put(&state, ALICE, "b", "r1", 1).await, refused);
-        assert_eq!(delete(&state, ALICE, "b", "never").await, refused);
-        // A refused write leaves nothing behind.
+        // Deleting a non-existent record at quota succeeds as a zero-byte no-op.
+        delete(&state, ALICE, "b", "never").await.unwrap();
+        // A refused write (and a no-op missing delete) leaves nothing behind.
         assert_eq!(
             before,
             (usage(&state, ALICE).await, rows(&state, ALICE).await)
@@ -892,6 +1059,36 @@ mod tests {
         put(&state, ALICE, "a", "r1", 5_000).await.unwrap();
         delete(&state, ALICE, "a", "r2").await.unwrap();
         put(&state, ALICE, "a", "r3", 9_000).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_record_at_exact_quota_refunds_full_charge_for_equal_replacement() {
+        let probe = state(NO_LIMITS);
+        put(&probe, ALICE, "a", "r1", 4_000).await.unwrap();
+        let exact_limit = usage(&probe, ALICE).await as u64;
+
+        let state = state(StorageLimits {
+            account_bytes: exact_limit,
+            total_bytes: u64::MAX,
+        });
+        put(&state, ALICE, "a", "r1", 4_000).await.unwrap();
+        assert_eq!(usage(&state, ALICE).await as u64, exact_limit);
+
+        // At exact quota, another write is refused, but deleting a missing key is a 200 OK no-op.
+        assert_eq!(
+            put(&state, ALICE, "a", "r2", 1).await,
+            Err((StatusCode::BAD_REQUEST, "StorageLimitExceeded"))
+        );
+        delete(&state, ALICE, "a", "missing").await.unwrap();
+        assert_eq!(usage(&state, ALICE).await as u64, exact_limit);
+        assert_eq!(rows(&state, ALICE).await[0], 1);
+
+        // Deleting r1 refunds 100% of its record_charge, allowing an equal-sized record r2.
+        delete(&state, ALICE, "a", "r1").await.unwrap();
+        assert_eq!(rows(&state, ALICE).await[0], 0);
+        put(&state, ALICE, "a", "r2", 4_000).await.unwrap();
+        assert_eq!(usage(&state, ALICE).await as u64, exact_limit);
+        assert_usage_matches_rows(&state).await;
     }
 
     #[tokio::test]
@@ -911,7 +1108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capabilities_and_deletions_of_missing_records_fill_an_account_too() {
+    async fn capabilities_fill_an_account_while_missing_deletes_do_not() {
         let state = state(StorageLimits {
             account_bytes: 12_000,
             total_bytes: u64::MAX,
@@ -931,15 +1128,14 @@ mod tests {
         );
 
         put(&state, BOB, "b", "r1", 1).await.unwrap();
-        let mut deletions = 0;
-        while delete(&state, BOB, "b", &format!("never{deletions}"))
-            .await
-            .is_ok()
-        {
-            deletions += 1;
-            assert!(deletions < 100);
+        let before = usage(&state, BOB).await;
+        for i in 0..20 {
+            delete(&state, BOB, "b", &format!("never{i}"))
+                .await
+                .unwrap();
         }
-        assert_eq!(delete(&state, BOB, "b", "never").await, refused);
+        assert_eq!(usage(&state, BOB).await, before);
+        assert_eq!(rows(&state, BOB).await[0], 1);
         assert_usage_matches_rows(&state).await;
     }
 
@@ -974,13 +1170,13 @@ mod tests {
             }
             // A Space that has a capability and no records.
             capability(&state, did, "empty", seed, true).await.unwrap();
-            assert_eq!(rows(&state, did).await, [4, 2, 2, 3, 2]);
+            assert_eq!(rows(&state, did).await, [2, 2, 2, 3, 2]);
         }
 
         delete_all(&state, ALICE).await.unwrap();
         assert_eq!(rows(&state, ALICE).await, [0; 5]);
         for did in [BOB, ALICE_LONGER] {
-            assert_eq!(rows(&state, did).await, [4, 2, 2, 3, 2]);
+            assert_eq!(rows(&state, did).await, [2, 2, 2, 3, 2]);
         }
         assert_usage_matches_rows(&state).await;
 
@@ -1124,6 +1320,7 @@ mod tests {
              DROP TABLE space_account_usage;
              DROP TABLE space_total_usage;
              DROP TABLE space_account_deletions;
+             DROP TABLE IF EXISTS space_deletions;
              DROP TABLE IF EXISTS space_schema_migrations;
              PRAGMA user_version = 1;",
         )
@@ -1200,6 +1397,41 @@ mod tests {
             .unwrap()
     }
 
+    async fn space_deletion_markers(state: &SpacesdState) -> Vec<(String, i64)> {
+        state
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT space_uri, request_iat FROM space_deletions ORDER BY space_uri ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn delete_space_req(
+        state: &SpacesdState,
+        signer_did: &str,
+        space_uri: &str,
+    ) -> Result<(), Refusal> {
+        let headers = signed(state, signer_did, "deleteSpace");
+        let body = serde_json::to_vec(&json!({ "space": space_uri })).unwrap();
+        outcome(delete_space_inner(state, &headers, &body).await)
+    }
+
+    async fn private_usage_report(state: &SpacesdState, did: &'static str) -> AccountStorageUsage {
+        let limits = state.storage_limits;
+        state
+            .db
+            .read(move |conn| get_storage_usage(conn, did, limits))
+            .await
+            .unwrap()
+    }
+
     /// Seed `count` records for `did` directly in one transaction so multi-chunk tests stay fast.
     async fn seed_records(state: &SpacesdState, did: &str, space_name: &str, count: usize) {
         let space_uri = space(did, space_name);
@@ -1262,6 +1494,55 @@ mod tests {
 
         assert_eq!(rows(&state, BOB).await, bob_rows_before);
         assert_eq!(usage(&state, BOB).await, bob_usage_before);
+        assert_usage_matches_rows(&state).await;
+    }
+
+    #[tokio::test]
+    async fn delete_space_removes_only_target_space_and_refunds_all_charges() {
+        let state = state(NO_LIMITS);
+        for name in ["one", "two"] {
+            put(&state, ALICE, name, "r1", 500).await.unwrap();
+            put(&state, ALICE, name, "r2", 300).await.unwrap();
+            capability(&state, ALICE, name, 11, true).await.unwrap();
+            credential(&state, ALICE, name, 11).await.unwrap();
+        }
+        put(&state, BOB, "one", "r1", 500).await.unwrap();
+        assert_eq!(rows(&state, ALICE).await, [4, 2, 2, 2, 2]);
+
+        // Bob cannot delete Alice's Space (Lexicon error: NotAuthorized).
+        assert_eq!(
+            delete_space_req(&state, BOB, &space(ALICE, "one")).await,
+            Err((StatusCode::FORBIDDEN, "NotAuthorized"))
+        );
+        assert_eq!(rows(&state, ALICE).await, [4, 2, 2, 2, 2]);
+
+        // Alice deletes Space "one"; Space "two" and Bob's Space stay intact.
+        delete_space_req(&state, ALICE, &space(ALICE, "one"))
+            .await
+            .unwrap();
+        assert_eq!(rows(&state, ALICE).await, [2, 1, 1, 1, 1]);
+        assert_eq!(rows(&state, BOB).await, [1, 1, 1, 0, 0]);
+        assert_usage_matches_rows(&state).await;
+
+        // Capability for deleted Space "one" is gone, while Space "two" still works.
+        assert!(credential(&state, ALICE, "one", 11).await.is_err());
+        credential(&state, ALICE, "two", 11).await.unwrap();
+
+        // Deleting an already-absent Space is idempotent when signed after the prior deletion.
+        let later = signed_at(&state, ALICE, "deleteSpace", now_unix_i64() + 1);
+        let body_one = serde_json::to_vec(&json!({ "space": space(ALICE, "one") })).unwrap();
+        outcome(delete_space_inner(&state, &later, &body_one).await).unwrap();
+        delete_space_req(&state, ALICE, &space(ALICE, "never-existed"))
+            .await
+            .unwrap();
+        assert_usage_matches_rows(&state).await;
+
+        // Deleting Alice's remaining Space brings her usage to zero.
+        delete_space_req(&state, ALICE, &space(ALICE, "two"))
+            .await
+            .unwrap();
+        assert_eq!(rows(&state, ALICE).await, [0; 5]);
+        assert_eq!(usage(&state, ALICE).await, 0);
         assert_usage_matches_rows(&state).await;
     }
 
@@ -1412,6 +1693,26 @@ mod tests {
             }
             seed_records(&state, ALICE, "s1", 40).await;
             put(&state, BOB, "b", "r0", 256).await.unwrap();
+            // Record pre-existing per-Space deletion markers for both Alice and Bob.
+            let alice_del_space_headers = signed_at(&state, ALICE, "deleteSpace", now - 10);
+            let alice_del_space_body =
+                serde_json::to_vec(&json!({ "space": space(ALICE, "s-deleted") })).unwrap();
+            outcome(
+                delete_space_inner(&state, &alice_del_space_headers, &alice_del_space_body).await,
+            )
+            .unwrap();
+            let bob_del_space_headers = signed_at(&state, BOB, "deleteSpace", now - 10);
+            let bob_del_space_body =
+                serde_json::to_vec(&json!({ "space": space(BOB, "b-deleted") })).unwrap();
+            outcome(delete_space_inner(&state, &bob_del_space_headers, &bob_del_space_body).await)
+                .unwrap();
+            assert_eq!(
+                space_deletion_markers(&state).await,
+                vec![
+                    (space(ALICE, "s-deleted"), now - 10),
+                    (space(BOB, "b-deleted"), now - 10),
+                ]
+            );
             bob_usage_initial = usage(&state, BOB).await;
             let alice_usage_initial = usage(&state, ALICE).await;
             assert!(alice_usage_initial > 10_000);
@@ -1468,6 +1769,13 @@ mod tests {
             ),
             Err((StatusCode::CONFLICT, "AccountDeletionInProgress"))
         );
+        let alice_del_space = signed_at(&restarted, ALICE, "deleteSpace", now);
+        let alice_del_space_body =
+            serde_json::to_vec(&json!({ "space": space(ALICE, "s1") })).unwrap();
+        assert_eq!(
+            outcome(delete_space_inner(&restarted, &alice_del_space, &alice_del_space_body).await),
+            Err((StatusCode::CONFLICT, "AccountDeletionInProgress"))
+        );
         let auth_sync_headers = signed_at(&restarted, ALICE, "authorizeSpaceSync", now);
         let auth_sync_body = serde_json::to_vec(&json!({
             "space": space(ALICE, "s2"),
@@ -1505,11 +1813,16 @@ mod tests {
             .unwrap();
         assert_eq!(resumed, 1);
 
-        // Alice is fully deleted, pending marker is cleared, and final quota total is recovered.
+        // Alice is fully deleted, pending marker is cleared, no per-Space deletion markers for
+        // Alice are retained (Bob's survives), and final quota total is recovered.
         assert_eq!(rows(&restarted, ALICE).await, [0; 5]);
         assert_eq!(usage(&restarted, ALICE).await, 0);
         assert!(!has_account_usage_row(&restarted, ALICE).await);
         assert_eq!(bulk_delete_owners_count(&restarted).await, 0);
+        assert_eq!(
+            space_deletion_markers(&restarted).await,
+            vec![(space(BOB, "b-deleted"), now - 10)]
+        );
         assert!(restarted
             .db
             .read(pending_account_deletions)
@@ -1646,5 +1959,302 @@ mod tests {
         assert_eq!(rows(&state, BOB).await[0], 20);
         assert_eq!(bulk_delete_owners_count(&state).await, 0);
         assert_usage_matches_rows(&state).await;
+    }
+
+    #[tokio::test]
+    async fn per_space_deletion_rejects_delayed_writes_while_keeping_quotas_and_surviving_spaces_intact(
+    ) {
+        let limit = 40_000;
+        let state = state(StorageLimits {
+            account_bytes: limit,
+            total_bytes: u64::MAX,
+        });
+        let refused = Err((StatusCode::UNAUTHORIZED, "InvalidToken"));
+        let now = now_unix_i64();
+
+        // Populate two Spaces for Alice ("doomed" and "surviving") and one for Bob.
+        put(&state, ALICE, "doomed", "r1", 5_000).await.unwrap();
+        put(&state, ALICE, "surviving", "r1", 5_000).await.unwrap();
+        capability(&state, ALICE, "surviving", 7, true)
+            .await
+            .unwrap();
+        credential(&state, ALICE, "surviving", 7).await.unwrap();
+        put(&state, BOB, "b1", "r1", 1_000).await.unwrap();
+
+        let surviving_rows_before = rows(&state, ALICE).await;
+        let bob_usage_before = usage(&state, BOB).await;
+
+        // Pre-sign writes issued before Space "doomed" is deleted.
+        let delayed_put_before = signed_at(&state, ALICE, "putRecord", now - 10);
+        let delayed_put_same_iat = signed_at(&state, ALICE, "putRecord", now - 5);
+        let delayed_cap_before = signed_at(&state, ALICE, "registerCapability", now - 10);
+        let delayed_del_rec_before = signed_at(&state, ALICE, "deleteRecord", now - 10);
+        let delayed_del_space_before = signed_at(&state, ALICE, "deleteSpace", now - 10);
+        // Also pre-sign a write to the surviving Space at the same earlier timestamp.
+        let surviving_put_before = signed_at(&state, ALICE, "putRecord", now - 10);
+
+        // Delete Space "doomed" at iat = now - 5.
+        let delete_doomed = signed_at(&state, ALICE, "deleteSpace", now - 5);
+        let doomed_body = serde_json::to_vec(&json!({ "space": space(ALICE, "doomed") })).unwrap();
+        outcome(delete_space_inner(&state, &delete_doomed, &doomed_body).await).unwrap();
+        // Replaying the same deleteSpace JWT is rejected.
+        assert_eq!(
+            outcome(delete_space_inner(&state, &delete_doomed, &doomed_body).await),
+            refused
+        );
+
+        let usage_after_delete = usage(&state, ALICE).await;
+        assert!(usage_after_delete > 0);
+        assert_eq!(rows(&state, ALICE).await, [1, 1, 1, 1, 1]);
+        assert_usage_matches_rows(&state).await;
+
+        // Delayed writes to the deleted Space (iat <= deletion_iat) are all rejected and
+        // leave rows and account quota completely unchanged.
+        let delayed_put_body = put_body(ALICE, "doomed", "late", 500);
+        assert_eq!(
+            outcome(put_record_inner(&state, &delayed_put_before, delayed_put_body.clone()).await),
+            refused
+        );
+        assert_eq!(
+            outcome(put_record_inner(&state, &delayed_put_same_iat, delayed_put_body).await),
+            refused
+        );
+        let cap_body = serde_json::to_vec(&json!({
+            "space": space(ALICE, "doomed"),
+            "capPubkeyHex": hex::encode(SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes()),
+        }))
+        .unwrap();
+        assert_eq!(
+            outcome(register_capability_inner(&state, &delayed_cap_before, &cap_body).await),
+            refused
+        );
+        let del_rec_body = serde_json::to_vec(&json!({
+            "space": space(ALICE, "doomed"),
+            "repo": ALICE,
+            "collection": COLLECTION,
+            "rkey": "r1",
+        }))
+        .unwrap();
+        assert_eq!(
+            outcome(delete_record_inner(&state, &delayed_del_rec_before, &del_rec_body).await),
+            refused
+        );
+        assert_eq!(
+            outcome(delete_space_inner(&state, &delayed_del_space_before, &doomed_body).await),
+            refused
+        );
+        assert_eq!(rows(&state, ALICE).await, [1, 1, 1, 1, 1]);
+        assert_eq!(usage(&state, ALICE).await, usage_after_delete);
+        assert_usage_matches_rows(&state).await;
+
+        // Surviving Space is unaffected: its capability still works, and even a write signed
+        // before "doomed" was deleted still succeeds against "surviving".
+        credential(&state, ALICE, "surviving", 7).await.unwrap();
+        let surviving_put_body = put_body(ALICE, "surviving", "r2", 5_000);
+        outcome(put_record_inner(&state, &surviving_put_before, surviving_put_body).await).unwrap();
+        assert_eq!(rows(&state, ALICE).await[0], 2);
+        assert_eq!(rows(&state, ALICE).await[1], 1);
+        assert_eq!(surviving_rows_before[1], 2);
+        assert_eq!(usage(&state, BOB).await, bob_usage_before);
+        assert_usage_matches_rows(&state).await;
+
+        // Account quota is still enforced accurately after reclaiming "doomed".
+        let remaining = limit - u64::try_from(usage(&state, ALICE).await).unwrap();
+        assert_eq!(
+            put(
+                &state,
+                ALICE,
+                "surviving",
+                "too-big",
+                (remaining + 1_000) as usize
+            )
+            .await,
+            Err((StatusCode::BAD_REQUEST, "StorageLimitExceeded"))
+        );
+
+        // A fresh write signed AFTER the deletion (iat > deletion_iat) can recreate "doomed".
+        let fresh_put = signed_at(&state, ALICE, "putRecord", now);
+        let fresh_body = put_body(ALICE, "doomed", "reborn", 100);
+        outcome(put_record_inner(&state, &fresh_put, fresh_body).await).unwrap();
+        assert_eq!(rows(&state, ALICE).await[0], 3);
+        assert_eq!(rows(&state, ALICE).await[1], 2);
+        assert_usage_matches_rows(&state).await;
+
+        // Per-Space deletion tombstones are pruned once older JWTs have expired.
+        let kept_at = |prune_now: i64| {
+            state.db.write(move |conn| {
+                let tx = conn.transaction()?;
+                let jti = format!("prune-space-del-{prune_now}");
+                crate::auth::consume_used_jti_in_tx(
+                    &tx,
+                    &jti,
+                    prune_now + 60,
+                    prune_now,
+                    true,
+                    "InvalidToken",
+                    "replayed",
+                )?;
+                let kept: i64 =
+                    tx.query_row("SELECT count(*) FROM space_deletions", [], |r| r.get(0))?;
+                tx.commit()?;
+                Ok(kept)
+            })
+        };
+        assert_eq!(kept_at(now + 50).await.unwrap(), 1);
+        assert_eq!(kept_at(now + 61).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn private_storage_usage_reports_exact_totals_and_per_space_breakdown() {
+        let limit = 100_000;
+        let state = state(StorageLimits {
+            account_bytes: limit,
+            total_bytes: u64::MAX,
+        });
+
+        let empty = private_usage_report(&state, ALICE).await;
+        assert_eq!(empty.stored_bytes, 0);
+        assert_eq!(empty.limit_bytes, limit);
+        assert_eq!(empty.remaining_bytes, limit);
+        assert!(empty.spaces.is_empty());
+
+        put(&state, ALICE, "small", "r1", 100).await.unwrap();
+        put(&state, ALICE, "big", "r1", 4_000).await.unwrap();
+        put(&state, ALICE, "big", "r2", 3_000).await.unwrap();
+        capability(&state, ALICE, "cap-only", 5, true)
+            .await
+            .unwrap();
+
+        let report = private_usage_report(&state, ALICE).await;
+        let expected_total = usage(&state, ALICE).await as u64;
+        assert_eq!(report.stored_bytes, expected_total);
+        assert_eq!(report.limit_bytes, limit);
+        assert_eq!(report.remaining_bytes, limit - expected_total);
+
+        assert_eq!(report.spaces.len(), 3);
+        // Ordered by stored_bytes DESC: "big", then "small", then "cap-only".
+        assert_eq!(report.spaces[0].space, space(ALICE, "big"));
+        assert_eq!(report.spaces[0].record_count, 2);
+        assert_eq!(report.spaces[1].space, space(ALICE, "small"));
+        assert_eq!(report.spaces[1].record_count, 1);
+        assert_eq!(report.spaces[2].space, space(ALICE, "cap-only"));
+        assert_eq!(report.spaces[2].record_count, 0);
+        let sum_spaces: u64 = report.spaces.iter().map(|s| s.stored_bytes).sum();
+        assert_eq!(sum_spaces, expected_total);
+
+        // Account-level deletion still rejects earlier-signed deleteSpace requests.
+        let now = now_unix_i64();
+        let pre_del_space = signed_at(&state, ALICE, "deleteSpace", now - 10);
+        delete_all(&state, ALICE).await.unwrap();
+        let del_body = serde_json::to_vec(&json!({ "space": space(ALICE, "big") })).unwrap();
+        assert_eq!(
+            outcome(delete_space_inner(&state, &pre_del_space, &del_body).await),
+            Err((StatusCode::UNAUTHORIZED, "InvalidToken"))
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_to_v3_migration_purges_tombstones_and_reconciles_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spaces-v2.sqlite");
+        let state = state_on(path.clone(), NO_LIMITS);
+        put(&state, ALICE, "a", "live", 1_000).await.unwrap();
+        let live_usage = usage(&state, ALICE).await;
+        drop(state);
+
+        // Simulate a v2 database containing legacy deleted=1 tombstone rows with charged usage.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
+             VALUES (?1, ?2, ?3, 'tombstone-1', '{}', NULL, '3l2aaaaaaaaa9', 1, 1000)",
+            params![space(ALICE, "a"), ALICE, COLLECTION],
+        )
+        .unwrap();
+        let inflated: i64 = account_usage(&conn, ALICE).unwrap();
+        assert!(inflated > live_usage);
+        conn.execute_batch(
+            "DROP TABLE space_deletions;
+             DROP TABLE space_schema_migrations;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Re-opening runs PR #84's migration, purging tombstones and reconciling usage.
+        let state = state_on(path.clone(), NO_LIMITS);
+        assert_eq!(usage(&state, ALICE).await, live_usage);
+        assert_eq!(rows(&state, ALICE).await[0], 1);
+        assert_usage_matches_rows(&state).await;
+        drop(state);
+
+        // Simulate a DB already at user_version = 3 from PR #86 (without PR #84's migration):
+        // PR #84's migration still runs exactly once and preserves other migration markers.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO space_records (space_uri, writer_did, collection, rkey, record_json, cid, rev, deleted, updated_at)
+             VALUES (?1, ?2, ?3, 'tombstone-from-v3', '{}', NULL, '3l2aaaaaaaaaa', 1, 1000)",
+            params![space(ALICE, "a"), ALICE, COLLECTION],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DROP TABLE space_deletions;
+             DELETE FROM space_schema_migrations;
+             INSERT INTO space_schema_migrations (name) VALUES ('v3_chunked_account_deletion');
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let state = state_on(path.clone(), NO_LIMITS);
+        assert_eq!(usage(&state, ALICE).await, live_usage);
+        assert_eq!(rows(&state, ALICE).await[0], 1);
+        assert_usage_matches_rows(&state).await;
+        drop(state);
+
+        // Verify both migration markers exist and a higher user_version (e.g. 4) is never downgraded.
+        let conn = Connection::open(&path).unwrap();
+        let migrations: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM space_schema_migrations ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            migrations,
+            vec![
+                "v3_chunked_account_deletion".to_string(),
+                crate::db::RECLAIM_DELETED_SPACE_STORAGE_MIGRATION.to_string(),
+            ]
+        );
+
+        // Simulate user_version = 4 without PR #84's migration applied yet.
+        conn.execute(
+            "DELETE FROM space_schema_migrations WHERE name = ?1",
+            params![crate::db::RECLAIM_DELETED_SPACE_STORAGE_MIGRATION],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        drop(conn);
+
+        let state = state_on(path.clone(), NO_LIMITS);
+        assert_usage_matches_rows(&state).await;
+        drop(state);
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4, "must not downgrade higher user_version");
+        let applied: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM space_schema_migrations WHERE name = ?1)",
+                params![crate::db::RECLAIM_DELETED_SPACE_STORAGE_MIGRATION],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(applied);
     }
 }
