@@ -13,9 +13,11 @@ pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-// Schema v3 is reserved for #84 (deleted Space record storage reclamation).
-// Schema v4 adds `idx_space_credential_bindings_space_uri` and durable chunked account deletion.
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 3;
+
+/// Named migration identifier for PR #86 so concurrent v3 schema migrations (e.g. PR #84) can
+/// each run exactly once regardless of merge order or existing `user_version`.
+pub(crate) const CHUNKED_ACCOUNT_DELETION_MIGRATION: &str = "v3_chunked_account_deletion";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpacesdDb {
@@ -315,15 +317,34 @@ pub(crate) fn init_connection(target: &SpacesdDb) -> Result<Connection, SpacesdE
     Ok(conn)
 }
 
+fn has_applied_migration(conn: &Connection, name: &str) -> Result<bool, SpacesdError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM space_schema_migrations WHERE name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )?)
+}
+
 fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= CURRENT_SCHEMA_VERSION {
+    if version >= CURRENT_SCHEMA_VERSION
+        && has_applied_migration(conn, CHUNKED_ACCOUNT_DELETION_MIGRATION)?
+    {
         return Ok(());
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let tx_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if tx_version >= CURRENT_SCHEMA_VERSION {
+    let chunked_deletion_applied = has_applied_migration(&tx, CHUNKED_ACCOUNT_DELETION_MIGRATION)?;
+    if tx_version >= CURRENT_SCHEMA_VERSION && chunked_deletion_applied {
         tx.commit()?;
         return Ok(());
     }
@@ -334,19 +355,29 @@ fn migrate_if_needed(conn: &mut Connection) -> Result<(), SpacesdError> {
     if tx_version < 2 {
         storage::create_storage_accounting(&tx)?;
     }
-    // Schema version 3 is reserved for #84.
-    if tx_version < 4 {
-        migrate_to_v4(&tx)?;
+    if !chunked_deletion_applied {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS space_schema_migrations (
+                 name TEXT PRIMARY KEY
+             ) WITHOUT ROWID;",
+        )?;
+        migrate_chunked_account_deletion(&tx)?;
+        tx.execute(
+            "INSERT INTO space_schema_migrations (name) VALUES (?1)",
+            params![CHUNKED_ACCOUNT_DELETION_MIGRATION],
+        )?;
     }
 
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    if tx_version < CURRENT_SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    }
     tx.commit()?;
     Ok(())
 }
 
-/// Schema version 4: index `space_credential_bindings(space_uri)` and install durable, resumable
-/// chunked account deletion support (trigger suppression + pending deletion state).
-fn migrate_to_v4(tx: &Transaction<'_>) -> Result<(), SpacesdError> {
+/// Named migration for PR #86: index `space_credential_bindings(space_uri)` and install durable,
+/// resumable chunked account deletion support (trigger suppression + pending deletion state).
+fn migrate_chunked_account_deletion(tx: &Transaction<'_>) -> Result<(), SpacesdError> {
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_space_credential_bindings_space_uri
              ON space_credential_bindings (space_uri);",
@@ -939,16 +970,27 @@ mod tests {
     }
 
     #[test]
-    fn migration_to_v4_from_v2_and_v3_adds_binding_index_and_resumable_bulk_delete() {
-        for starting_version in [2i32, 3i32] {
+    fn migration_from_v2_and_v3_adds_binding_index_and_resumable_bulk_delete_with_combined_schema()
+    {
+        const RECLAIM_MIGRATION: &str = "v3_reclaim_deleted_space_storage";
+
+        for (starting_version, has_pr84_schema) in [(2i32, false), (3i32, true)] {
             let tmp = tempfile::NamedTempFile::new().unwrap();
             let path = tmp.path().to_path_buf();
 
             let owner = "did:plc:alice00000000000000000000";
+            let other_owner = "did:plc:bob0000000000000000000000";
             let space = format!("at:space/{owner}/blue.catbird.partridge.conversation/conv-1");
+            let deleted_space_old =
+                format!("at:space/{owner}/blue.catbird.partridge.conversation/conv-old");
+            let deleted_space_new =
+                format!("at:space/{owner}/blue.catbird.partridge.conversation/conv-new");
+            let other_deleted_space =
+                format!("at:space/{other_owner}/blue.catbird.partridge.conversation/conv-bob");
 
-            // Start from an initialized DB and downgrade it to `starting_version` (v2 pre-#84 or
-            // v3 post-#84).
+            // Start from an initialized DB and downgrade it to either a legacy v2 DB (pre-#84,
+            // pre-#86) or a v3 DB already migrated by #84 (with `space_schema_migrations` and
+            // `space_deletions`).
             let initial_usage: i64 = {
                 let conn = init_connection(&SpacesdDb::File(path.clone())).unwrap();
                 conn.execute(
@@ -971,11 +1013,12 @@ mod tests {
                     )
                     .unwrap();
 
-                // Revert v4 schema additions to simulate an existing v2 or v3 database.
+                // Revert PR #86's schema additions to simulate an existing v2 or v3 (#84) database.
                 conn.execute_batch(&format!(
                     "DROP INDEX idx_space_credential_bindings_space_uri;
                      DROP TABLE space_bulk_delete_owners;
                      DROP TABLE space_pending_account_deletions;
+                     DROP TABLE space_schema_migrations;
                      DROP TRIGGER space_records_refund;
                      DROP TRIGGER space_writers_refund;
                      DROP TRIGGER space_capabilities_refund;
@@ -997,15 +1040,59 @@ mod tests {
                      PRAGMA user_version = {starting_version};"
                 ))
                 .unwrap();
+
+                if has_pr84_schema {
+                    conn.execute_batch(
+                        "CREATE TABLE space_schema_migrations (
+                             name TEXT PRIMARY KEY
+                         ) WITHOUT ROWID;
+                         CREATE TABLE space_deletions (
+                             space_uri TEXT PRIMARY KEY,
+                             request_iat INTEGER NOT NULL
+                         ) WITHOUT ROWID;",
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO space_schema_migrations (name) VALUES (?1)",
+                        params![RECLAIM_MIGRATION],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO space_deletions (space_uri, request_iat) VALUES (?1, 100), (?2, 300), (?3, 100)",
+                        params![deleted_space_old, deleted_space_new, other_deleted_space],
+                    )
+                    .unwrap();
+                }
+
                 usage
             };
 
-            // Re-open to trigger migration to v4.
+            // Re-open to trigger PR #86's named migration.
             let conn = init_connection(&SpacesdDb::File(path.clone())).unwrap();
             let version: i32 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
             assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+            // Named migration marker is recorded and preserves PR #84's marker when present.
+            let migrations: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM space_schema_migrations ORDER BY name")
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            let expected_migrations = if has_pr84_schema {
+                vec![
+                    CHUNKED_ACCOUNT_DELETION_MIGRATION.to_string(),
+                    RECLAIM_MIGRATION.to_string(),
+                ]
+            } else {
+                vec![CHUNKED_ACCOUNT_DELETION_MIGRATION.to_string()]
+            };
+            assert_eq!(migrations, expected_migrations);
 
             // Index on space_credential_bindings(space_uri) exists and is used by range deletes.
             let idx_exists: bool = conn
@@ -1069,6 +1156,52 @@ mod tests {
                 .unwrap();
             assert_eq!(migrated_usage, initial_usage);
 
+            // In the combined v3 schema, per-Space deletion markers survive migration, and
+            // begin_account_deletion prunes only superseded markers (request_iat <= delete_iat)
+            // for that owner.
+            if has_pr84_schema {
+                let markers_before: Vec<(String, i64)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT space_uri, request_iat FROM space_deletions ORDER BY space_uri",
+                        )
+                        .unwrap();
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap()
+                        .map(|r| r.unwrap())
+                        .collect()
+                };
+                assert_eq!(
+                    markers_before,
+                    vec![
+                        (deleted_space_new.clone(), 300),
+                        (deleted_space_old.clone(), 100),
+                        (other_deleted_space.clone(), 100),
+                    ]
+                );
+
+                storage::begin_account_deletion(&conn, owner, 200).unwrap();
+
+                let markers_after: Vec<(String, i64)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT space_uri, request_iat FROM space_deletions ORDER BY space_uri",
+                        )
+                        .unwrap();
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap()
+                        .map(|r| r.unwrap())
+                        .collect()
+                };
+                assert_eq!(
+                    markers_after,
+                    vec![
+                        (deleted_space_new.clone(), 300),
+                        (other_deleted_space.clone(), 100),
+                    ]
+                );
+            }
+
             // While owner is in space_bulk_delete_owners, deleting a record suppresses the trigger.
             conn.execute(
                 "INSERT INTO space_bulk_delete_owners (owner_did) VALUES (?1)",
@@ -1096,11 +1229,38 @@ mod tests {
             drop(conn);
 
             // Re-opening is idempotent.
-            let conn2 = init_connection(&SpacesdDb::File(path)).unwrap();
+            let conn2 = init_connection(&SpacesdDb::File(path.clone())).unwrap();
             let version2: i32 = conn2
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
             assert_eq!(version2, CURRENT_SCHEMA_VERSION);
+
+            // Simulate a higher user_version (e.g. 4) without PR #86's named migration applied:
+            // PR #86's migration still runs once and never downgrades user_version.
+            if has_pr84_schema {
+                conn2
+                    .execute(
+                        "DELETE FROM space_schema_migrations WHERE name = ?1",
+                        params![CHUNKED_ACCOUNT_DELETION_MIGRATION],
+                    )
+                    .unwrap();
+                conn2.pragma_update(None, "user_version", 4).unwrap();
+                drop(conn2);
+
+                let conn3 = init_connection(&SpacesdDb::File(path)).unwrap();
+                let version3: i32 = conn3
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap();
+                assert_eq!(version3, 4, "must not downgrade higher user_version");
+                let applied: bool = conn3
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM space_schema_migrations WHERE name = ?1)",
+                        params![CHUNKED_ACCOUNT_DELETION_MIGRATION],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(applied);
+            }
         }
     }
 }

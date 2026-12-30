@@ -261,6 +261,20 @@ pub(crate) fn begin_account_deletion(
     owner_did: &str,
     request_iat: i64,
 ) -> Result<(), SpacesdError> {
+    let has_space_deletions: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_deletions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_space_deletions {
+        let first = format!("at:space/{owner_did}/");
+        let end = format!("at:space/{owner_did}0");
+        conn.execute(
+            "DELETE FROM space_deletions
+              WHERE space_uri >= ?1 AND space_uri < ?2 AND request_iat <= ?3",
+            params![first, end, request_iat],
+        )?;
+    }
     conn.execute(
         "INSERT INTO space_account_deletions (owner_did, request_iat) VALUES (?1, ?2)
              ON CONFLICT (owner_did) DO UPDATE
@@ -1110,6 +1124,7 @@ mod tests {
              DROP TABLE space_account_usage;
              DROP TABLE space_total_usage;
              DROP TABLE space_account_deletions;
+             DROP TABLE IF EXISTS space_schema_migrations;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1302,7 +1317,7 @@ mod tests {
         let delayed_headers = signed_at(&state, ALICE, "putRecord", delete_iat);
         assert_eq!(
             outcome(
-                put_record_inner(&state, &delayed_headers, &put_body(ALICE, "a", "late", 10)).await
+                put_record_inner(&state, &delayed_headers, put_body(ALICE, "a", "late", 10)).await
             ),
             Err((StatusCode::UNAUTHORIZED, "InvalidToken"))
         );
@@ -1313,7 +1328,7 @@ mod tests {
         let newer_put = signed_at(&state, ALICE, "putRecord", now);
         assert_eq!(
             outcome(
-                put_record_inner(&state, &newer_put, &put_body(ALICE, "fresh", "r1", 200)).await
+                put_record_inner(&state, &newer_put, put_body(ALICE, "fresh", "r1", 200)).await
             ),
             in_progress
         );
@@ -1356,7 +1371,7 @@ mod tests {
         // immune to any trailing delete_account_data_chunk call.
         let fresh_headers = signed_at(&state, ALICE, "putRecord", now);
         outcome(
-            put_record_inner(&state, &fresh_headers, &put_body(ALICE, "fresh", "r1", 200)).await,
+            put_record_inner(&state, &fresh_headers, put_body(ALICE, "fresh", "r1", 200)).await,
         )
         .unwrap();
         let fresh_usage = usage(&state, ALICE).await;
@@ -1449,7 +1464,7 @@ mod tests {
         let alice_newer = signed_at(&restarted, ALICE, "putRecord", now);
         assert_eq!(
             outcome(
-                put_record_inner(&restarted, &alice_newer, &put_body(ALICE, "s1", "new", 64)).await
+                put_record_inner(&restarted, &alice_newer, put_body(ALICE, "s1", "new", 64)).await
             ),
             Err((StatusCode::CONFLICT, "AccountDeletionInProgress"))
         );
@@ -1507,12 +1522,7 @@ mod tests {
         put(&restarted, BOB, "b", "big", big_payload).await.unwrap();
         let alice_after = signed_at(&restarted, ALICE, "putRecord", now);
         outcome(
-            put_record_inner(
-                &restarted,
-                &alice_after,
-                &put_body(ALICE, "s1", "after", 64),
-            )
-            .await,
+            put_record_inner(&restarted, &alice_after, put_body(ALICE, "s1", "after", 64)).await,
         )
         .unwrap();
         assert_eq!(rows(&restarted, ALICE).await, [1, 1, 1, 0, 0]);
