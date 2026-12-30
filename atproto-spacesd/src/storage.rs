@@ -611,12 +611,15 @@ struct WorkerGuard {
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if !self.clean_exit {
-            let mut state = self.drainer.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.worker_running = false;
-            if !state.closed {
-                state.dirty = true;
-                self.drainer.needs_spawn.store(true, Ordering::Release);
+            {
+                let mut state = self.drainer.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.worker_running = false;
+                if !state.closed {
+                    state.dirty = true;
+                    self.drainer.needs_spawn.store(true, Ordering::Release);
+                }
             }
+            self.drainer.notify_progress();
         }
     }
 }
@@ -694,7 +697,10 @@ impl AccountDeletionDrainer {
         }
 
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.needs_spawn.store(true, Ordering::Release);
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.closed && !state.worker_running {
+                self.needs_spawn.store(true, Ordering::Release);
+            }
             return false;
         };
 
@@ -708,12 +714,19 @@ impl AccountDeletionDrainer {
                 return true;
             }
             state.worker_running = true;
+            self.needs_spawn.store(false, Ordering::Release);
         }
 
-        self.needs_spawn.store(false, Ordering::Release);
+        // Construct WorkerGuard before spawning and move it into the task so that if the
+        // runtime is dropped before the spawned future is ever polled, Drop still resets
+        // `worker_running = false` and re-arms `needs_spawn = true`.
+        let guard = WorkerGuard {
+            drainer: Arc::clone(self),
+            clean_exit: false,
+        };
         let drainer = Arc::clone(self);
         handle.spawn(async move {
-            drainer.run_worker().await;
+            drainer.run_worker(guard).await;
         });
         true
     }
@@ -806,11 +819,7 @@ impl AccountDeletionDrainer {
         })
     }
 
-    async fn run_worker(self: Arc<Self>) {
-        let mut guard = WorkerGuard {
-            drainer: Arc::clone(&self),
-            clean_exit: false,
-        };
+    async fn run_worker(self: Arc<Self>, mut guard: WorkerGuard) {
         let mut consecutive_failures: u32 = 0;
 
         loop {
@@ -2996,5 +3005,186 @@ mod tests {
                 (space(BOB, "bob-old"), now - 20),
             ]
         );
+    }
+
+    #[test]
+    fn drainer_recovers_after_unpolled_runtime_drop_reusing_same_state() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unpolled-runtime-drainer.sqlite");
+        let now = now_unix_i64();
+
+        // Populate a real database with Alice + Bob, then pick a tight host quota that Bob can
+        // only fit into after Alice's pending deletion is drained.
+        let (alice_usage_before, bob_usage_before, host_limit, account_limit) = {
+            let setup_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            setup_rt.block_on(async {
+                let state = state_on(path.clone(), NO_LIMITS);
+                put(&state, ALICE, "s1", "r0", 512).await.unwrap();
+                capability(&state, ALICE, "s1", 3, true).await.unwrap();
+                credential(&state, ALICE, "s1", 3).await.unwrap();
+                seed_records(&state, ALICE, "s1", 40).await;
+                for i in 0..8 {
+                    let del_space_headers = signed_at(&state, ALICE, "deleteSpace", now - 20);
+                    let body = serde_json::to_vec(
+                        &json!({ "space": space(ALICE, &format!("old-{i:02}")) }),
+                    )
+                    .unwrap();
+                    outcome(delete_space_inner(&state, &del_space_headers, &body).await).unwrap();
+                }
+
+                put(&state, BOB, "b0", "r0", 128).await.unwrap();
+                let bob_del_space = signed_at(&state, BOB, "deleteSpace", now - 20);
+                let bob_del_body =
+                    serde_json::to_vec(&json!({ "space": space(BOB, "b-deleted") })).unwrap();
+                outcome(delete_space_inner(&state, &bob_del_space, &bob_del_body).await).unwrap();
+
+                let alice_usage = usage(&state, ALICE).await;
+                let bob_usage = usage(&state, BOB).await;
+                assert!(alice_usage > 4_000);
+
+                // Commit Alice's durable pending marker (with chunk limit 5, leaving 3 of 8
+                // superseded space_deletions markers and all of Alice's rows still in the DB).
+                state
+                    .db
+                    .write(move |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        begin_account_deletion_with_limit(&tx, ALICE, now - 5, 5)?;
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+
+                let host_limit = (alice_usage + bob_usage + 1_024) as u64;
+                let account_limit = (alice_usage + 10_000) as u64;
+                (alice_usage, bob_usage, host_limit, account_limit)
+            })
+        };
+
+        // Construct a single SpacesdState that will be reused across an unpolled runtime and its
+        // replacement.
+        let state = Arc::new(state_on(
+            path,
+            StorageLimits {
+                account_bytes: account_limit,
+                total_bytes: host_limit,
+            },
+        ));
+        state.deletion_drainer.set_batch_size(5);
+
+        // Enter a current-thread runtime, trigger the drainer, and drop the runtime without ever
+        // polling the spawned worker task.
+        {
+            let unpolled_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let enter_guard = unpolled_rt.enter();
+            assert!(
+                state.deletion_drainer.trigger(),
+                "trigger inside entered runtime must spawn the worker"
+            );
+            drop(enter_guard);
+            drop(unpolled_rt);
+        }
+
+        // WorkerGuard must have run on unpolled future drop, resetting worker_running and
+        // re-arming needs_spawn so the replacement runtime does not stall.
+        assert!(
+            state.deletion_drainer.needs_spawn(),
+            "dropping an unpolled runtime must re-arm needs_spawn via WorkerGuard"
+        );
+
+        // Reuse the exact same state on a replacement runtime and verify the marker drains,
+        // host/account quota is reclaimed, and superseded markers are removed.
+        let replacement_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        replacement_rt.block_on(async {
+            // Unpolled worker never ran, so Alice's marker and quota are still present and Bob's
+            // larger write is still blocked by the host quota.
+            assert_eq!(
+                state.db.read(pending_account_deletions).await.unwrap(),
+                vec![ALICE.to_string()]
+            );
+            assert_eq!(usage(&state, ALICE).await, alice_usage_before);
+            assert_eq!(
+                state.db.read(total_usage).await.unwrap(),
+                alice_usage_before + bob_usage_before
+            );
+            assert_eq!(
+                put(&state, BOB, "b0", "needs-freed-quota", 2_048).await,
+                Err((StatusCode::INSUFFICIENT_STORAGE, "HostStorageFull"))
+            );
+
+            // Re-trigger via the fast-path `trigger_if_needed()` on the replacement runtime.
+            assert!(state.deletion_drainer.trigger_if_needed());
+
+            let mut drained = false;
+            for _ in 0..300 {
+                if state
+                    .db
+                    .read(pending_account_deletions)
+                    .await
+                    .unwrap()
+                    .is_empty()
+                {
+                    drained = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                drained,
+                "pending deletion marker must drain on replacement runtime after unpolled runtime drop"
+            );
+
+            // Marker and row assertions.
+            assert!(state
+                .db
+                .read(pending_account_deletions)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(rows(&state, ALICE).await, [0; 5]);
+            assert_eq!(bulk_delete_owners_count(&state).await, 0);
+            assert_eq!(
+                space_deletion_markers(&state).await,
+                vec![(space(BOB, "b-deleted"), now - 20)]
+            );
+            assert_eq!(rows(&state, BOB).await, [1, 1, 1, 0, 0]);
+
+            // Quota assertions (account usage, private usage report, host total usage, and
+            // unblocking Bob's quota-constrained write).
+            assert_eq!(usage(&state, ALICE).await, 0);
+            assert!(!has_account_usage_row(&state, ALICE).await);
+            assert_eq!(usage(&state, BOB).await, bob_usage_before);
+            assert_eq!(state.db.read(total_usage).await.unwrap(), bob_usage_before);
+            let alice_report = private_usage_report(&state, ALICE).await;
+            assert_eq!(alice_report.stored_bytes, 0);
+            assert_eq!(alice_report.remaining_bytes, account_limit);
+            assert!(alice_report.spaces.is_empty());
+            assert_usage_matches_rows(&state).await;
+
+            put(&state, BOB, "b0", "needs-freed-quota", 2_048)
+                .await
+                .unwrap();
+            assert_usage_matches_rows(&state).await;
+
+            // Alice is unblocked and can write again with a newer timestamp.
+            let alice_after = signed_at(&state, ALICE, "putRecord", now);
+            outcome(
+                put_record_inner(&state, &alice_after, put_body(ALICE, "s1", "after", 64)).await,
+            )
+            .unwrap();
+            assert_eq!(rows(&state, ALICE).await, [1, 1, 1, 0, 0]);
+            assert_usage_matches_rows(&state).await;
+        });
     }
 }
