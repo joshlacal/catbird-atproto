@@ -20,6 +20,7 @@ petrel-core = { workspace = true }
 petrel-crypto = { workspace = true }
 petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }
 reqwest = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
