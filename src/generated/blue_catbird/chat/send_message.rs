@@ -16,6 +16,10 @@ pub struct SendMessage<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub acknowledge:
         core::option::Option<crate::generated::blue_catbird::chat::PiggybackedEntryAck<S>>,
+    /// Optional single-use ATProto Space delegation JWT (atproto-space-delegation+jwt) for the channel's bound channelSpaceUri under OD-1C server-side enforcement.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub delegation_token:
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
     pub signed_request: crate::generated::blue_catbird::chat::SignedApplicationSend<S>,
     #[serde(
         flatten,
@@ -46,6 +50,9 @@ pub struct SendMessageOutput<S: jacquard_common::BosStr = jacquard_common::Defau
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub sequencer_receipt:
         core::option::Option<crate::generated::blue_catbird::chat::SequencerReceipt<S>>,
+    /// True when mls-ds admitted this channel send under OD-1C Policy B bounded stale-allow while the workspace group-host was unreachable; clients surface a non-blocking outage banner.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub workspace_host_stale_allow: core::option::Option<bool>,
     #[serde(
         flatten,
         default,
@@ -194,6 +201,24 @@ pub enum SendMessageError {
     ),
     #[serde(rename = "RateLimited")]
     RateLimited(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// OD-1C membership cache is cold or expired for this channel's workspace Space; mint a fresh com.atproto.space.getDelegationToken and retry once.
+    #[serde(rename = "ChannelAuthorizationRequired")]
+    ChannelAuthorizationRequired(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// Submitted delegationToken failed validation or was already spent; retry once with a fresh token.
+    #[serde(rename = "DelegationTokenRejected")]
+    DelegationTokenRejected(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// Workspace group-host confirmed the caller is no longer authorized to read the channel Space; trigger workspace reconciliation.
+    #[serde(rename = "ChannelAccessDenied")]
+    ChannelAccessDenied(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
@@ -384,6 +409,27 @@ impl core::fmt::Display for SendMessageError {
                 }
                 Ok(())
             }
+            Self::ChannelAuthorizationRequired(msg) => {
+                write!(f, "ChannelAuthorizationRequired")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::DelegationTokenRejected(msg) => {
+                write!(f, "DelegationTokenRejected")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::ChannelAccessDenied(msg) => {
+                write!(f, "ChannelAccessDenied")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
             Self::Other { error, message } => {
                 write!(f, "{}", error)?;
                 if let Some(msg) = message {
@@ -465,6 +511,7 @@ pub struct SendMessageBuilder<
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
         core::option::Option<crate::generated::blue_catbird::chat::PiggybackedEntryAck<S>>,
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::SignedApplicationSend<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -489,7 +536,7 @@ impl SendMessageBuilder<send_message_state::Empty, jacquard_common::DefaultStr> 
     pub fn new() -> Self {
         SendMessageBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -500,7 +547,7 @@ impl<S: jacquard_common::BosStr> SendMessageBuilder<send_message_state::Empty, S
     pub fn builder() -> Self {
         SendMessageBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None, None),
+            _fields: (None, None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -525,6 +572,25 @@ impl<St: send_message_state::State, S: jacquard_common::BosStr> SendMessageBuild
     }
 }
 
+impl<St: send_message_state::State, S: jacquard_common::BosStr> SendMessageBuilder<St, S> {
+    /// Set the `delegationToken` field (optional)
+    pub fn delegation_token(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::DelegationToken<S>>>,
+    ) -> Self {
+        self._fields.1 = value.into();
+        self
+    }
+    /// Set the `delegationToken` field to an Option value (optional)
+    pub fn maybe_delegation_token(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
+    ) -> Self {
+        self._fields.1 = value;
+        self
+    }
+}
+
 impl<St, S: jacquard_common::BosStr> SendMessageBuilder<St, S>
 where
     St: send_message_state::State,
@@ -535,7 +601,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::SignedApplicationSend<S>>,
     ) -> SendMessageBuilder<send_message_state::SetSignedRequest<St>, S> {
-        self._fields.1 = ::core::option::Option::Some(value.into());
+        self._fields.2 = ::core::option::Option::Some(value.into());
         SendMessageBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -553,7 +619,8 @@ where
     pub fn build(self) -> SendMessage<S> {
         SendMessage {
             acknowledge: self._fields.0,
-            signed_request: self._fields.1.unwrap(),
+            delegation_token: self._fields.1,
+            signed_request: self._fields.2.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -567,7 +634,8 @@ where
     ) -> SendMessage<S> {
         SendMessage {
             acknowledge: self._fields.0,
-            signed_request: self._fields.1.unwrap(),
+            delegation_token: self._fields.1,
+            signed_request: self._fields.2.unwrap(),
             extra_data: Some(extra_data),
         }
     }

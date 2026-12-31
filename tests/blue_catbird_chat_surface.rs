@@ -209,6 +209,166 @@ fn invite_link_and_join_add_surface_exports_all_nine_endpoints_and_entries() {
 }
 
 #[cfg(feature = "namespace-bluecatbird")]
+#[test]
+fn atmosphere_groups_channels_phase1_to_4_surface_roundtrips() {
+    use catbird_atproto::blue_catbird::chat::channel::{
+        Channel, ChannelHistoryVisibility, ChannelJoinAccess, ChannelPostPolicy,
+    };
+    use catbird_atproto::blue_catbird::chat::get_channel_archive_token::GetChannelArchiveTokenOutput;
+    use catbird_atproto::blue_catbird::chat::get_conversation_roster::GetConversationRosterOutput;
+    use catbird_atproto::blue_catbird::chat::request_workspace_admission::RequestWorkspaceAdmissionOutput;
+    use catbird_atproto::blue_catbird::chat::send_message::{SendMessage, SendMessageError};
+    use catbird_atproto::blue_catbird::chat::submit_transition::SubmitTransitionError;
+    use catbird_atproto::blue_catbird::chat::workspace_config::WorkspaceConfig;
+    use catbird_atproto::blue_catbird::chat::{
+        InviteLinkRedemptionBody, JoinRequestView, WorkspaceBinding,
+    };
+    use catbird_atproto::blue_catbird::partridge::channel_keyring::ChannelKeyring;
+    use catbird_atproto::blue_catbird::partridge::era_link::EraLink;
+    use catbird_atproto::blue_catbird::partridge::get_channel_archive_page::GetChannelArchivePageOutput;
+    use catbird_atproto::blue_catbird::partridge::put_channel_archive_batch::PutChannelArchiveBatchOutput;
+
+    let b32 = base64_std(&[0x11; 32]);
+    let b64 = base64_std(&[0x22; 64]);
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let ts = "2026-12-28T12:00:00.000Z";
+
+    // WorkspaceConfig record
+    let cfg_wire = serde_json::json!({
+        "defaultSequencerDid": "did:web:chat.catbird.blue",
+        "archiveIndexerDid": "did:web:archive.catbird.blue",
+        "defaultChannelSpace": "at:space/did:plc:ewvi7nxzyoun6zhxrhs64oiz/blue.catbird.chat.channels/default",
+        "defaultChannelId": uuid,
+        "defaultHistoryVisibility": "shared",
+        "createdAt": ts,
+    });
+    let cfg: WorkspaceConfig = serde_json::from_value(cfg_wire).unwrap();
+    assert_eq!(
+        cfg.default_sequencer_did.as_str(),
+        "did:web:chat.catbird.blue"
+    );
+
+    // Channel record with closed historyVisibility union & optional joinAccess
+    let ch_wire = serde_json::json!({
+        "channelMode": "mls",
+        "conversationId": uuid,
+        "sequencerDid": "did:web:chat.catbird.blue",
+        "name": "general",
+        "order": 100,
+        "historyVisibility": {
+            "$type": "blue.catbird.chat.channel#historyShared",
+            "rollingDays": 90,
+        },
+        "postPolicy": "moderatorsAndAdmins",
+        "joinAccess": {
+            "$type": "blue.catbird.chat.channel#delegationAccess",
+            "approvalRequired": true,
+        },
+        "createdAt": ts,
+    });
+    let ch: Channel = serde_json::from_value(ch_wire).unwrap();
+    assert!(matches!(
+        ch.history_visibility,
+        ChannelHistoryVisibility::HistoryShared(_)
+    ));
+    assert!(matches!(
+        ch.post_policy,
+        ChannelPostPolicy::ModeratorsAndAdmins
+    ));
+    assert!(matches!(
+        ch.join_access,
+        Some(ChannelJoinAccess::DelegationAccess(_))
+    ));
+
+    // WorkspaceBinding
+    let wb_wire = serde_json::json!({
+        "groupDid": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        "channelSpaceUri": "at:space/did:plc:ewvi7nxzyoun6zhxrhs64oiz/blue.catbird.chat.channels/default",
+        "channelRkey": "3l2aaaaaaaaaa",
+        "channelMode": "mls",
+        "historyPolicy": "shared",
+        "postPolicy": "adminsOnly",
+    });
+    let wb: WorkspaceBinding = serde_json::from_value(wb_wire).unwrap();
+    assert_eq!(wb.group_did.as_str(), "did:plc:ewvi7nxzyoun6zhxrhs64oiz");
+
+    // OD-1C approvalRequired knock without inviteLinkId / linkProofSignature
+    let knock_wire = serde_json::json!({
+        "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-REDEEM\u{0000}",
+        "conversationId": uuid,
+        "sequencerDid": "did:web:chat.catbird.blue",
+        "transitionId": uuid,
+        "actorDid": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        "actorDeviceId": uuid,
+        "keyId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "authGeneration": 1,
+        "recoveryRequestId": uuid,
+        "keyPackageRef": {"$bytes": b32},
+        "idempotencyKey": uuid,
+        "signedAt": ts,
+    });
+    let knock: InviteLinkRedemptionBody = serde_json::from_value(knock_wire).unwrap();
+    assert!(knock.invite_link_id.is_none());
+    assert!(knock.link_proof_signature.is_none());
+
+    let jrv_wire = serde_json::json!({
+        "joinRequestId": uuid,
+        "conversationId": uuid,
+        "requesterDid": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+        "requesterDeviceId": uuid,
+        "recoveryRequestId": uuid,
+        "keyPackageRef": {"$bytes": b32},
+        "redemptionDigest": {"$bytes": b32},
+        "signedRedemption": {
+            "body": {
+                "$type": "blue.catbird.chat.defs#inviteLinkRedemptionBody",
+                "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-REDEEM\u{0000}",
+                "conversationId": uuid,
+                "sequencerDid": "did:web:chat.catbird.blue",
+                "transitionId": uuid,
+                "actorDid": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+                "actorDeviceId": uuid,
+                "keyId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "authGeneration": 1,
+                "recoveryRequestId": uuid,
+                "keyPackageRef": {"$bytes": b32},
+                "idempotencyKey": uuid,
+                "signedAt": ts,
+            },
+            "signature": {"$bytes": b64},
+        },
+        "status": "pending",
+        "requestedAt": ts,
+        "expiresAt": ts,
+    });
+    let jrv: JoinRequestView = serde_json::from_value(jrv_wire).unwrap();
+    assert!(jrv.invite_link_id.is_none());
+
+    // OD-1C errors & Wave 2/3 outputs
+    let send_err: SendMessageError =
+        serde_json::from_value(serde_json::json!({"error": "ChannelAuthorizationRequired"}))
+            .unwrap();
+    assert!(matches!(
+        send_err,
+        SendMessageError::ChannelAuthorizationRequired(None)
+    ));
+    let tx_err: SubmitTransitionError =
+        serde_json::from_value(serde_json::json!({"error": "BatchMixedRecoveryKinds"})).unwrap();
+    assert!(matches!(
+        tx_err,
+        SubmitTransitionError::BatchMixedRecoveryKinds(None)
+    ));
+    let _ = core::mem::size_of::<SendMessage>();
+    let _ = core::mem::size_of::<RequestWorkspaceAdmissionOutput>();
+    let _ = core::mem::size_of::<GetConversationRosterOutput>();
+    let _ = core::mem::size_of::<GetChannelArchiveTokenOutput>();
+    let _ = core::mem::size_of::<ChannelKeyring>();
+    let _ = core::mem::size_of::<EraLink>();
+    let _ = core::mem::size_of::<PutChannelArchiveBatchOutput>();
+    let _ = core::mem::size_of::<GetChannelArchivePageOutput>();
+}
+
+#[cfg(feature = "namespace-bluecatbird")]
 fn base64_std(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

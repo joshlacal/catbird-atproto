@@ -16,5 +16,6 @@ pub const COLLECTIONS: &[&str] = &[
     "blue.catbird.circle.metadata",
     "blue.catbird.circle.key",
     "blue.catbird.circle.post",
+    "blue.catbird.circle.story",
     "app.bsky.feed.like",
 ];

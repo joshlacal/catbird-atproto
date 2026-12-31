@@ -2,20 +2,29 @@
 //! Chat pruning/relay, and Push Gateway lexicon bindings are generated in `catbird-atproto`.
 
 use catbird_atproto::blue_catbird::chat::{
-    acknowledge_entries::AcknowledgeEntries, approve_device::ApproveDevice,
-    create_conversation::CreateConversationError, register_push_gateway::RegisterPushGateway,
-    relay_space_credential::RelaySpaceCredential, relay_space_read::RelaySpaceRead,
-    AccountDeletedEntry, ApplicationAad, ApplicationEntry, ConversationEntry, DeviceApprovalBody,
-    DeviceVerificationTier, DeviceView, RecoveryChainProof, SequencerReceipt, SiblingLeafApproval,
-    SignedDeviceApproval,
+    acknowledge_entries::AcknowledgeEntries, approve_device::ApproveDevice, category::Category,
+    channel::Channel, channels, create_conversation::CreateConversationError,
+    get_channel_archive_token::GetChannelArchiveToken,
+    get_conversation_roster::GetConversationRoster, get_ratchet_tree::GetRatchetTree,
+    register_push_gateway::RegisterPushGateway, relay_space_credential::RelaySpaceCredential,
+    relay_space_read::RelaySpaceRead, request_workspace_admission::RequestWorkspaceAdmission,
+    workspace, workspace_config::WorkspaceConfig, AccountDeletedEntry, ApplicationAad,
+    ApplicationEntry, BatchMembershipFulfillmentEntry, ConversationEntry, ConversationKind,
+    DeviceApprovalBody, DeviceVerificationTier, DeviceView, MemberRole, RecoveryChainProof,
+    SequencerReceipt, SetWorkspaceBindingEntry, SiblingLeafApproval,
+    SignedBatchMembershipFulfillment, SignedDeviceApproval, SignedSetWorkspaceBinding,
+    WorkspaceBinding,
 };
 use catbird_atproto::blue_catbird::circle::encrypted as circle_encrypted;
 use catbird_atproto::blue_catbird::partridge::{
     attachment_manifest::AttachmentManifest, author_redaction::AuthorRedaction, batch::Batch,
-    circle_owner_state::CircleOwnerState, conversation, conversation_policy::ConversationPolicy,
-    device::Device, epoch::Epoch, epoch_member::EpochMember, invite_link_secret::InviteLinkSecret,
-    mailbox, otc_session::OtcSession, read_state::ReadState, virtual_device::VirtualDevice,
-    DeviceRevocation, EpochPublic, OriginalSenderArchiveAttestation, SealedMessage,
+    channel_keyring::ChannelKeyring, circle_owner_state::CircleOwnerState, conversation,
+    conversation_policy::ConversationPolicy, device::Device, epoch::Epoch,
+    epoch_member::EpochMember, era_link::EraLink, get_channel_archive_page::GetChannelArchivePage,
+    invite_link_secret::InviteLinkSecret, mailbox, otc_session::OtcSession,
+    put_channel_archive_batch::PutChannelArchiveBatch, read_state::ReadState,
+    virtual_device::VirtualDevice, DeviceRevocation, EpochPublic, OriginalSenderArchiveAttestation,
+    SealedMessage,
 };
 use catbird_atproto::blue_catbird::push::{deliver::Deliver, register_key::RegisterKey};
 use catbird_atproto::com_atproto::space::{
@@ -55,6 +64,7 @@ fn atproto_space_and_partridge_space_declarations_are_present() {
             "blue.catbird.partridge.readState",
             "blue.catbird.partridge.circleOwnerState",
             "blue.catbird.partridge.inviteLinkSecret",
+            "blue.catbird.partridge.channelKeyring",
         ]
     );
 
@@ -67,8 +77,23 @@ fn atproto_space_and_partridge_space_declarations_are_present() {
             "blue.catbird.partridge.mek",
             "blue.catbird.partridge.attachmentManifest",
             "blue.catbird.partridge.authorRedaction",
+            "blue.catbird.partridge.eraLink",
         ]
     );
+
+    assert_eq!(workspace::NSID, "blue.catbird.chat.workspace");
+    assert_eq!(workspace::KEY_TYPE, "literal:self");
+    assert_eq!(
+        workspace::COLLECTIONS,
+        &[
+            "blue.catbird.chat.workspaceConfig",
+            "blue.catbird.chat.category",
+        ]
+    );
+
+    assert_eq!(channels::NSID, "blue.catbird.chat.channels");
+    assert_eq!(channels::KEY_TYPE, "any");
+    assert_eq!(channels::COLLECTIONS, &["blue.catbird.chat.channel"]);
 
     assert_eq!(circle_encrypted::NSID, "blue.catbird.circle.encrypted");
 }
@@ -138,4 +163,24 @@ fn clean_slate_partridge_chat_and_push_types_roundtrip() {
         let _ = &vd.metadata_sig;
         let _ = &vd.rp_id;
     };
+
+    // Atmosphere Groups & MLS Channels Phase 1-4 surface
+    let _ = core::mem::size_of::<WorkspaceConfig>();
+    let _ = core::mem::size_of::<Category>();
+    let _ = core::mem::size_of::<Channel>();
+    let _ = core::mem::size_of::<RequestWorkspaceAdmission>();
+    let _ = core::mem::size_of::<GetRatchetTree>();
+    let _ = core::mem::size_of::<GetConversationRoster>();
+    let _ = core::mem::size_of::<GetChannelArchiveToken>();
+    let _ = core::mem::size_of::<ChannelKeyring>();
+    let _ = core::mem::size_of::<EraLink>();
+    let _ = core::mem::size_of::<PutChannelArchiveBatch>();
+    let _ = core::mem::size_of::<GetChannelArchivePage>();
+    let _ = core::mem::size_of::<WorkspaceBinding>();
+    let _ = core::mem::size_of::<SignedBatchMembershipFulfillment>();
+    let _ = core::mem::size_of::<SignedSetWorkspaceBinding>();
+    let _ = core::mem::size_of::<BatchMembershipFulfillmentEntry>();
+    let _ = core::mem::size_of::<SetWorkspaceBindingEntry>();
+    let _ = core::mem::size_of::<ConversationKind>();
+    let _ = core::mem::size_of::<MemberRole>();
 }

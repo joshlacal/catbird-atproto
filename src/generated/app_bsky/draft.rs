@@ -303,6 +303,9 @@ pub struct DraftPost<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
     pub labels: core::option::Option<crate::generated::com_atproto::label::SelfLabels<S>>,
     /// The primary post content. It has a higher limit than post contents to allow storing a larger text that can later be refined into smaller posts.
     pub text: S,
+    /// The author-selected topic of the post.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub topic: core::option::Option<crate::generated::app_bsky::feed::post::Topic<S>>,
     #[serde(
         flatten,
         default,
@@ -1535,6 +1538,17 @@ fn lexicon_doc_app_bsky_draft_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'s
                                 ),
                                 max_length: Some(10000usize),
                                 max_graphemes: Some(1000usize),
+                                ..Default::default()
+                            }),
+                        );
+                        map.insert(
+                            ::jacquard_common::deps::smol_str::SmolStr::new_static(
+                                "topic",
+                            ),
+                            ::jacquard_lexicon::lexicon::LexObjectProperty::Ref(::jacquard_lexicon::lexicon::LexRef {
+                                r#ref: ::jacquard_common::CowStr::new_static(
+                                    "app.bsky.feed.post#topic",
+                                ),
                                 ..Default::default()
                             }),
                         );

@@ -13,6 +13,10 @@
     bound(deserialize = "S: serde::Deserialize<'de> + jacquard_common::BosStr")
 )]
 pub struct RequestLeafRecovery<S: jacquard_common::BosStr = jacquard_common::DefaultStr> {
+    /// Optional single-use ATProto Space delegation JWT (atproto-space-delegation+jwt) required for channel joinAdd requests when OD-1C server-side enforcement is active.
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub delegation_token:
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
     pub signed_request: crate::generated::blue_catbird::chat::SignedLeafRecoveryRequest<S>,
     #[serde(
         flatten,
@@ -160,6 +164,24 @@ pub enum RequestLeafRecoveryError {
     /// Caller device is pending_approval or unattested and may not request add leaf recovery into existing conversations.
     #[serde(rename = "DeviceUnattested")]
     DeviceUnattested(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// OD-1C requires a fresh com.atproto.space.getDelegationToken for this channel's bound Space.
+    #[serde(rename = "ChannelAuthorizationRequired")]
+    ChannelAuthorizationRequired(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// Submitted delegationToken failed validation or was already spent.
+    #[serde(rename = "DelegationTokenRejected")]
+    DelegationTokenRejected(
+        #[serde(skip_serializing_if = "core::option::Option::is_none")]
+        core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
+    ),
+    /// Workspace group-host denied Space read authorization for this caller.
+    #[serde(rename = "ChannelAccessDenied")]
+    ChannelAccessDenied(
         #[serde(skip_serializing_if = "core::option::Option::is_none")]
         core::option::Option<jacquard_common::deps::smol_str::SmolStr>,
     ),
@@ -315,6 +337,27 @@ impl core::fmt::Display for RequestLeafRecoveryError {
                 }
                 Ok(())
             }
+            Self::ChannelAuthorizationRequired(msg) => {
+                write!(f, "ChannelAuthorizationRequired")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::DelegationTokenRejected(msg) => {
+                write!(f, "DelegationTokenRejected")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
+            Self::ChannelAccessDenied(msg) => {
+                write!(f, "ChannelAccessDenied")?;
+                if let Some(msg) = msg {
+                    write!(f, ": {}", msg)?;
+                }
+                Ok(())
+            }
             Self::Other { error, message } => {
                 write!(f, "{}", error)?;
                 if let Some(msg) = message {
@@ -395,6 +438,7 @@ pub struct RequestLeafRecoveryBuilder<
 > {
     _state: ::core::marker::PhantomData<fn() -> St>,
     _fields: (
+        core::option::Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
         core::option::Option<crate::generated::blue_catbird::chat::SignedLeafRecoveryRequest<S>>,
     ),
     _type: ::core::marker::PhantomData<fn() -> S>,
@@ -421,7 +465,7 @@ impl RequestLeafRecoveryBuilder<request_leaf_recovery_state::Empty, jacquard_com
     pub fn new() -> Self {
         RequestLeafRecoveryBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
     }
@@ -432,9 +476,30 @@ impl<S: jacquard_common::BosStr> RequestLeafRecoveryBuilder<request_leaf_recover
     pub fn builder() -> Self {
         RequestLeafRecoveryBuilder {
             _state: ::core::marker::PhantomData,
-            _fields: (None,),
+            _fields: (None, None),
             _type: ::core::marker::PhantomData,
         }
+    }
+}
+
+impl<St: request_leaf_recovery_state::State, S: jacquard_common::BosStr>
+    RequestLeafRecoveryBuilder<St, S>
+{
+    /// Set the `delegationToken` field (optional)
+    pub fn delegation_token(
+        mut self,
+        value: impl Into<Option<crate::generated::blue_catbird::chat::DelegationToken<S>>>,
+    ) -> Self {
+        self._fields.0 = value.into();
+        self
+    }
+    /// Set the `delegationToken` field to an Option value (optional)
+    pub fn maybe_delegation_token(
+        mut self,
+        value: Option<crate::generated::blue_catbird::chat::DelegationToken<S>>,
+    ) -> Self {
+        self._fields.0 = value;
+        self
     }
 }
 
@@ -448,7 +513,7 @@ where
         mut self,
         value: impl Into<crate::generated::blue_catbird::chat::SignedLeafRecoveryRequest<S>>,
     ) -> RequestLeafRecoveryBuilder<request_leaf_recovery_state::SetSignedRequest<St>, S> {
-        self._fields.0 = ::core::option::Option::Some(value.into());
+        self._fields.1 = ::core::option::Option::Some(value.into());
         RequestLeafRecoveryBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -465,7 +530,8 @@ where
     /// Build the final struct.
     pub fn build(self) -> RequestLeafRecovery<S> {
         RequestLeafRecovery {
-            signed_request: self._fields.0.unwrap(),
+            delegation_token: self._fields.0,
+            signed_request: self._fields.1.unwrap(),
             extra_data: Default::default(),
         }
     }
@@ -478,7 +544,8 @@ where
         >,
     ) -> RequestLeafRecovery<S> {
         RequestLeafRecovery {
-            signed_request: self._fields.0.unwrap(),
+            delegation_token: self._fields.0,
+            signed_request: self._fields.1.unwrap(),
             extra_data: Some(extra_data),
         }
     }

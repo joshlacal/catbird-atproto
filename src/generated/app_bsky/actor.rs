@@ -1426,6 +1426,8 @@ pub struct ProfileView<S: jacquard_common::BosStr = jacquard_common::DefaultStr>
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub avatar: core::option::Option<jacquard_common::types::string::UriValue<S>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub banner: core::option::Option<jacquard_common::types::string::UriValue<S>>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub created_at: core::option::Option<jacquard_common::types::string::Datetime>,
     /// Debug information for internal development
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
@@ -1474,6 +1476,8 @@ pub struct ProfileViewBasic<S: jacquard_common::BosStr = jacquard_common::Defaul
     pub associated: core::option::Option<crate::generated::app_bsky::actor::ProfileAssociated<S>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub avatar: core::option::Option<jacquard_common::types::string::UriValue<S>>,
+    #[serde(skip_serializing_if = "core::option::Option::is_none")]
+    pub banner: core::option::Option<jacquard_common::types::string::UriValue<S>>,
     #[serde(skip_serializing_if = "core::option::Option::is_none")]
     pub created_at: core::option::Option<jacquard_common::types::string::Datetime>,
     /// Debug information for internal development
@@ -4607,6 +4611,17 @@ fn lexicon_doc_app_bsky_actor_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'s
                                 ),
                             );
                             map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("banner"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
+                                    ::jacquard_lexicon::lexicon::LexString {
+                                        format: Some(
+                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static("createdAt"),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::String(
                                     ::jacquard_lexicon::lexicon::LexString {
@@ -4771,6 +4786,17 @@ fn lexicon_doc_app_bsky_actor_defs() -> jacquard_lexicon::lexicon::LexiconDoc<'s
                             );
                             map.insert(
                                 ::jacquard_common::deps::smol_str::SmolStr::new_static("avatar"),
+                                ::jacquard_lexicon::lexicon::LexObjectProperty::String(
+                                    ::jacquard_lexicon::lexicon::LexString {
+                                        format: Some(
+                                            ::jacquard_lexicon::lexicon::LexStringFormat::Uri,
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                            map.insert(
+                                ::jacquard_common::deps::smol_str::SmolStr::new_static("banner"),
                                 ::jacquard_lexicon::lexicon::LexObjectProperty::String(
                                     ::jacquard_lexicon::lexicon::LexString {
                                         format: Some(
@@ -8020,6 +8046,7 @@ pub struct ProfileViewBuilder<
     _fields: (
         core::option::Option<crate::generated::app_bsky::actor::ProfileAssociated<S>>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
+        core::option::Option<jacquard_common::types::string::UriValue<S>>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<jacquard_common::types::value::Data<S>>,
         core::option::Option<S>,
@@ -8057,6 +8084,7 @@ impl ProfileViewBuilder<profile_view_state::Empty, jacquard_common::DefaultStr> 
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -8070,6 +8098,7 @@ impl<S: jacquard_common::BosStr> ProfileViewBuilder<profile_view_state::Empty, S
             _state: ::core::marker::PhantomData,
             _fields: (
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -8115,12 +8144,31 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
 }
 
 impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuilder<St, S> {
+    /// Set the `banner` field (optional)
+    pub fn banner(
+        mut self,
+        value: impl Into<Option<jacquard_common::types::string::UriValue<S>>>,
+    ) -> Self {
+        self._fields.2 = value.into();
+        self
+    }
+    /// Set the `banner` field to an Option value (optional)
+    pub fn maybe_banner(
+        mut self,
+        value: Option<jacquard_common::types::string::UriValue<S>>,
+    ) -> Self {
+        self._fields.2 = value;
+        self
+    }
+}
+
+impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuilder<St, S> {
     /// Set the `createdAt` field (optional)
     pub fn created_at(
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.2 = value.into();
+        self._fields.3 = value.into();
         self
     }
     /// Set the `createdAt` field to an Option value (optional)
@@ -8128,7 +8176,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.2 = value;
+        self._fields.3 = value;
         self
     }
 }
@@ -8139,12 +8187,12 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: impl Into<Option<jacquard_common::types::value::Data<S>>>,
     ) -> Self {
-        self._fields.3 = value.into();
+        self._fields.4 = value.into();
         self
     }
     /// Set the `debug` field to an Option value (optional)
     pub fn maybe_debug(mut self, value: Option<jacquard_common::types::value::Data<S>>) -> Self {
-        self._fields.3 = value;
+        self._fields.4 = value;
         self
     }
 }
@@ -8152,12 +8200,12 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
 impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuilder<St, S> {
     /// Set the `description` field (optional)
     pub fn description(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.4 = value.into();
+        self._fields.5 = value.into();
         self
     }
     /// Set the `description` field to an Option value (optional)
     pub fn maybe_description(mut self, value: Option<S>) -> Self {
-        self._fields.4 = value;
+        self._fields.5 = value;
         self
     }
 }
@@ -8172,7 +8220,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Did<S>>,
     ) -> ProfileViewBuilder<profile_view_state::SetDid<St>, S> {
-        self._fields.5 = ::core::option::Option::Some(value.into());
+        self._fields.6 = ::core::option::Option::Some(value.into());
         ProfileViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -8184,12 +8232,12 @@ where
 impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuilder<St, S> {
     /// Set the `displayName` field (optional)
     pub fn display_name(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.6 = value.into();
+        self._fields.7 = value.into();
         self
     }
     /// Set the `displayName` field to an Option value (optional)
     pub fn maybe_display_name(mut self, value: Option<S>) -> Self {
-        self._fields.6 = value;
+        self._fields.7 = value;
         self
     }
 }
@@ -8204,7 +8252,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Handle<S>>,
     ) -> ProfileViewBuilder<profile_view_state::SetHandle<St>, S> {
-        self._fields.7 = ::core::option::Option::Some(value.into());
+        self._fields.8 = ::core::option::Option::Some(value.into());
         ProfileViewBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -8219,7 +8267,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.8 = value.into();
+        self._fields.9 = value.into();
         self
     }
     /// Set the `indexedAt` field to an Option value (optional)
@@ -8227,7 +8275,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.8 = value;
+        self._fields.9 = value;
         self
     }
 }
@@ -8238,7 +8286,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: impl Into<Option<Vec<crate::generated::com_atproto::label::Label<S>>>>,
     ) -> Self {
-        self._fields.9 = value.into();
+        self._fields.10 = value.into();
         self
     }
     /// Set the `labels` field to an Option value (optional)
@@ -8246,7 +8294,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
     ) -> Self {
-        self._fields.9 = value;
+        self._fields.10 = value;
         self
     }
 }
@@ -8254,12 +8302,12 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
 impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuilder<St, S> {
     /// Set the `pronouns` field (optional)
     pub fn pronouns(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.10 = value.into();
+        self._fields.11 = value.into();
         self
     }
     /// Set the `pronouns` field to an Option value (optional)
     pub fn maybe_pronouns(mut self, value: Option<S>) -> Self {
-        self._fields.10 = value;
+        self._fields.11 = value;
         self
     }
 }
@@ -8270,7 +8318,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::actor::StatusView<S>>>,
     ) -> Self {
-        self._fields.11 = value.into();
+        self._fields.12 = value.into();
         self
     }
     /// Set the `status` field to an Option value (optional)
@@ -8278,7 +8326,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: Option<crate::generated::app_bsky::actor::StatusView<S>>,
     ) -> Self {
-        self._fields.11 = value;
+        self._fields.12 = value;
         self
     }
 }
@@ -8289,7 +8337,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::actor::VerificationState<S>>>,
     ) -> Self {
-        self._fields.12 = value.into();
+        self._fields.13 = value.into();
         self
     }
     /// Set the `verification` field to an Option value (optional)
@@ -8297,7 +8345,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: Option<crate::generated::app_bsky::actor::VerificationState<S>>,
     ) -> Self {
-        self._fields.12 = value;
+        self._fields.13 = value;
         self
     }
 }
@@ -8308,7 +8356,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::actor::ViewerState<S>>>,
     ) -> Self {
-        self._fields.13 = value.into();
+        self._fields.14 = value.into();
         self
     }
     /// Set the `viewer` field to an Option value (optional)
@@ -8316,7 +8364,7 @@ impl<St: profile_view_state::State, S: jacquard_common::BosStr> ProfileViewBuild
         mut self,
         value: Option<crate::generated::app_bsky::actor::ViewerState<S>>,
     ) -> Self {
-        self._fields.13 = value;
+        self._fields.14 = value;
         self
     }
 }
@@ -8332,18 +8380,19 @@ where
         ProfileView {
             associated: self._fields.0,
             avatar: self._fields.1,
-            created_at: self._fields.2,
-            debug: self._fields.3,
-            description: self._fields.4,
-            did: self._fields.5.unwrap(),
-            display_name: self._fields.6,
-            handle: self._fields.7.unwrap(),
-            indexed_at: self._fields.8,
-            labels: self._fields.9,
-            pronouns: self._fields.10,
-            status: self._fields.11,
-            verification: self._fields.12,
-            viewer: self._fields.13,
+            banner: self._fields.2,
+            created_at: self._fields.3,
+            debug: self._fields.4,
+            description: self._fields.5,
+            did: self._fields.6.unwrap(),
+            display_name: self._fields.7,
+            handle: self._fields.8.unwrap(),
+            indexed_at: self._fields.9,
+            labels: self._fields.10,
+            pronouns: self._fields.11,
+            status: self._fields.12,
+            verification: self._fields.13,
+            viewer: self._fields.14,
             extra_data: Default::default(),
         }
     }
@@ -8358,18 +8407,19 @@ where
         ProfileView {
             associated: self._fields.0,
             avatar: self._fields.1,
-            created_at: self._fields.2,
-            debug: self._fields.3,
-            description: self._fields.4,
-            did: self._fields.5.unwrap(),
-            display_name: self._fields.6,
-            handle: self._fields.7.unwrap(),
-            indexed_at: self._fields.8,
-            labels: self._fields.9,
-            pronouns: self._fields.10,
-            status: self._fields.11,
-            verification: self._fields.12,
-            viewer: self._fields.13,
+            banner: self._fields.2,
+            created_at: self._fields.3,
+            debug: self._fields.4,
+            description: self._fields.5,
+            did: self._fields.6.unwrap(),
+            display_name: self._fields.7,
+            handle: self._fields.8.unwrap(),
+            indexed_at: self._fields.9,
+            labels: self._fields.10,
+            pronouns: self._fields.11,
+            status: self._fields.12,
+            verification: self._fields.13,
+            viewer: self._fields.14,
             extra_data: Some(extra_data),
         }
     }
@@ -8452,6 +8502,7 @@ pub struct ProfileViewBasicBuilder<
     _fields: (
         core::option::Option<crate::generated::app_bsky::actor::ProfileAssociated<S>>,
         core::option::Option<jacquard_common::types::string::UriValue<S>>,
+        core::option::Option<jacquard_common::types::string::UriValue<S>>,
         core::option::Option<jacquard_common::types::string::Datetime>,
         core::option::Option<jacquard_common::types::value::Data<S>>,
         core::option::Option<jacquard_common::types::string::Did<S>>,
@@ -8487,7 +8538,7 @@ impl ProfileViewBasicBuilder<profile_view_basic_state::Empty, jacquard_common::D
         ProfileViewBasicBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -8500,7 +8551,7 @@ impl<S: jacquard_common::BosStr> ProfileViewBasicBuilder<profile_view_basic_stat
         ProfileViewBasicBuilder {
             _state: ::core::marker::PhantomData,
             _fields: (
-                None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None,
             ),
             _type: ::core::marker::PhantomData,
         }
@@ -8552,12 +8603,33 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
 impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
     ProfileViewBasicBuilder<St, S>
 {
+    /// Set the `banner` field (optional)
+    pub fn banner(
+        mut self,
+        value: impl Into<Option<jacquard_common::types::string::UriValue<S>>>,
+    ) -> Self {
+        self._fields.2 = value.into();
+        self
+    }
+    /// Set the `banner` field to an Option value (optional)
+    pub fn maybe_banner(
+        mut self,
+        value: Option<jacquard_common::types::string::UriValue<S>>,
+    ) -> Self {
+        self._fields.2 = value;
+        self
+    }
+}
+
+impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
+    ProfileViewBasicBuilder<St, S>
+{
     /// Set the `createdAt` field (optional)
     pub fn created_at(
         mut self,
         value: impl Into<Option<jacquard_common::types::string::Datetime>>,
     ) -> Self {
-        self._fields.2 = value.into();
+        self._fields.3 = value.into();
         self
     }
     /// Set the `createdAt` field to an Option value (optional)
@@ -8565,7 +8637,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<jacquard_common::types::string::Datetime>,
     ) -> Self {
-        self._fields.2 = value;
+        self._fields.3 = value;
         self
     }
 }
@@ -8578,12 +8650,12 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<jacquard_common::types::value::Data<S>>>,
     ) -> Self {
-        self._fields.3 = value.into();
+        self._fields.4 = value.into();
         self
     }
     /// Set the `debug` field to an Option value (optional)
     pub fn maybe_debug(mut self, value: Option<jacquard_common::types::value::Data<S>>) -> Self {
-        self._fields.3 = value;
+        self._fields.4 = value;
         self
     }
 }
@@ -8598,7 +8670,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Did<S>>,
     ) -> ProfileViewBasicBuilder<profile_view_basic_state::SetDid<St>, S> {
-        self._fields.4 = ::core::option::Option::Some(value.into());
+        self._fields.5 = ::core::option::Option::Some(value.into());
         ProfileViewBasicBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -8612,12 +8684,12 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
 {
     /// Set the `displayName` field (optional)
     pub fn display_name(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.5 = value.into();
+        self._fields.6 = value.into();
         self
     }
     /// Set the `displayName` field to an Option value (optional)
     pub fn maybe_display_name(mut self, value: Option<S>) -> Self {
-        self._fields.5 = value;
+        self._fields.6 = value;
         self
     }
 }
@@ -8632,7 +8704,7 @@ where
         mut self,
         value: impl Into<jacquard_common::types::string::Handle<S>>,
     ) -> ProfileViewBasicBuilder<profile_view_basic_state::SetHandle<St>, S> {
-        self._fields.6 = ::core::option::Option::Some(value.into());
+        self._fields.7 = ::core::option::Option::Some(value.into());
         ProfileViewBasicBuilder {
             _state: ::core::marker::PhantomData,
             _fields: self._fields,
@@ -8649,7 +8721,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<Vec<crate::generated::com_atproto::label::Label<S>>>>,
     ) -> Self {
-        self._fields.7 = value.into();
+        self._fields.8 = value.into();
         self
     }
     /// Set the `labels` field to an Option value (optional)
@@ -8657,7 +8729,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<Vec<crate::generated::com_atproto::label::Label<S>>>,
     ) -> Self {
-        self._fields.7 = value;
+        self._fields.8 = value;
         self
     }
 }
@@ -8667,12 +8739,12 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
 {
     /// Set the `pronouns` field (optional)
     pub fn pronouns(mut self, value: impl Into<Option<S>>) -> Self {
-        self._fields.8 = value.into();
+        self._fields.9 = value.into();
         self
     }
     /// Set the `pronouns` field to an Option value (optional)
     pub fn maybe_pronouns(mut self, value: Option<S>) -> Self {
-        self._fields.8 = value;
+        self._fields.9 = value;
         self
     }
 }
@@ -8685,7 +8757,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::actor::StatusView<S>>>,
     ) -> Self {
-        self._fields.9 = value.into();
+        self._fields.10 = value.into();
         self
     }
     /// Set the `status` field to an Option value (optional)
@@ -8693,7 +8765,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<crate::generated::app_bsky::actor::StatusView<S>>,
     ) -> Self {
-        self._fields.9 = value;
+        self._fields.10 = value;
         self
     }
 }
@@ -8706,7 +8778,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::actor::VerificationState<S>>>,
     ) -> Self {
-        self._fields.10 = value.into();
+        self._fields.11 = value.into();
         self
     }
     /// Set the `verification` field to an Option value (optional)
@@ -8714,7 +8786,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<crate::generated::app_bsky::actor::VerificationState<S>>,
     ) -> Self {
-        self._fields.10 = value;
+        self._fields.11 = value;
         self
     }
 }
@@ -8727,7 +8799,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: impl Into<Option<crate::generated::app_bsky::actor::ViewerState<S>>>,
     ) -> Self {
-        self._fields.11 = value.into();
+        self._fields.12 = value.into();
         self
     }
     /// Set the `viewer` field to an Option value (optional)
@@ -8735,7 +8807,7 @@ impl<St: profile_view_basic_state::State, S: jacquard_common::BosStr>
         mut self,
         value: Option<crate::generated::app_bsky::actor::ViewerState<S>>,
     ) -> Self {
-        self._fields.11 = value;
+        self._fields.12 = value;
         self
     }
 }
@@ -8751,16 +8823,17 @@ where
         ProfileViewBasic {
             associated: self._fields.0,
             avatar: self._fields.1,
-            created_at: self._fields.2,
-            debug: self._fields.3,
-            did: self._fields.4.unwrap(),
-            display_name: self._fields.5,
-            handle: self._fields.6.unwrap(),
-            labels: self._fields.7,
-            pronouns: self._fields.8,
-            status: self._fields.9,
-            verification: self._fields.10,
-            viewer: self._fields.11,
+            banner: self._fields.2,
+            created_at: self._fields.3,
+            debug: self._fields.4,
+            did: self._fields.5.unwrap(),
+            display_name: self._fields.6,
+            handle: self._fields.7.unwrap(),
+            labels: self._fields.8,
+            pronouns: self._fields.9,
+            status: self._fields.10,
+            verification: self._fields.11,
+            viewer: self._fields.12,
             extra_data: Default::default(),
         }
     }
@@ -8775,16 +8848,17 @@ where
         ProfileViewBasic {
             associated: self._fields.0,
             avatar: self._fields.1,
-            created_at: self._fields.2,
-            debug: self._fields.3,
-            did: self._fields.4.unwrap(),
-            display_name: self._fields.5,
-            handle: self._fields.6.unwrap(),
-            labels: self._fields.7,
-            pronouns: self._fields.8,
-            status: self._fields.9,
-            verification: self._fields.10,
-            viewer: self._fields.11,
+            banner: self._fields.2,
+            created_at: self._fields.3,
+            debug: self._fields.4,
+            did: self._fields.5.unwrap(),
+            display_name: self._fields.6,
+            handle: self._fields.7.unwrap(),
+            labels: self._fields.8,
+            pronouns: self._fields.9,
+            status: self._fields.10,
+            verification: self._fields.11,
+            viewer: self._fields.12,
             extra_data: Some(extra_data),
         }
     }

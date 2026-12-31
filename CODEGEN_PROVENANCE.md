@@ -31,7 +31,36 @@ cargo clippy --locked --all-targets --all-features
 
 `Scripts/regenerate.py` runs the generator over both `--lexdir` inputs into temporary staging so cross-namespace schema references resolve during code generation. Before formatting, it prunes staged output to the compiled allowlist (`ALLOWED_TOP_LEVEL_MODULES`: `app_bsky`, `blue_catbird`, `builder_types`, `com_atproto`, and `site_standard`), removing unwired namespace directories, their root `.rs` files, and the orphaned `lib.rs`. It then gates the `com.atproto.space`, `com.atproto.memberspace`, `com.atproto.managedspace` and `com.atproto.personalspace` modules in `com_atproto.rs` behind the `namespace-atproto-space` feature. The generator has no option to put a module behind a Cargo feature. The wrapper then formats the allowlisted files with `rustfmt --edition 2021` and marks up schema labels, quoted placeholders and example URLs in `///` comments for rustdoc. `generate` then replaces `src/generated` and keeps the previous tree in the temporary directory. `check` compares every pruned generated file, including unexpected stale files, with the committed tree and changes nothing. `verify-surface` runs standalone (and in CI without `gen-lexicons`) to assert that top-level entries in `src/generated/` match `pub mod generated` in `src/lib.rs` and `ALLOWED_TOP_LEVEL_MODULES`.
 
-## Current generation (pruned allowlist projection, 2026-12-29)
+## Current generation (Atmosphere Groups & MLS Channels Phase 1–4, 2026-12-28)
+
+This single-pass generation adds all Phase 1–4 Atmosphere Groups & MLS Channels
+lexicons from PetrelCatbird `33807be74870be675a5a9ab106bb01199f512498`
+(`agy/atgrp-w0-lexicons`, 210 overlay lexicon files) on top of Petrel `3.5.0`
+(`e3c7df15838a70c047e57b8998be92f7414e4a7b`, 489 core lexicon files), using
+`gen-lexicons` built from mls-ds `b5b2de074e4690e70e9c201bca90c55b7ab6c0dd`.
+
+New generated modules:
+- `blue_catbird/chat/`: `workspace`, `workspace_config`, `category`, `channels`,
+  `channel`, `request_workspace_admission`, `get_ratchet_tree`,
+  `get_conversation_roster`, `get_channel_archive_token`.
+- `blue_catbird/partridge/`: `channel_keyring`, `era_link`,
+  `put_channel_archive_batch`, `get_channel_archive_page`.
+
+Updated modules cover `blue.catbird.chat.{defs,sendMessage,requestLeafRecovery,getConversationState,submitTransition,redeemInviteLink,authFull}`,
+`blue.catbird.partridge.{mailbox,conversation}`, and core/circle lexicon updates
+between the prior baseline and Petrel `3.5.0` / PetrelCatbird `main` (`bc10a96e`).
+`Scripts/regenerate.py check` reproduced all 727 generated files byte for byte.
+
+| Input or output | Files | SHA-256 |
+| --- | ---: | --- |
+| Petrel `generator/lexicons` | 489 | `c33cfd600a57296544b4627c90bb30dc2c39668f298c7185f69ca5a14fd03b3b` |
+| PetrelCatbird `lexicons` | 210 | `ebc155e93f54a0ed791cada1e55c3e29fc0f53e6a2801a5e2596499fa16eb500` |
+| `blue.catbird.chat.defs.json` | 1 | `9a3511ca41697819b6000db23e674584375e180708f49f458f7269519f1a44b4` |
+| `gen-lexicons` binary | 1 | `202974809b87edbad7b997a2f3edd0cffdc2c362411b34c7c0df8410ee733add` |
+| `Scripts/regenerate.py` | 1 | `e0e77dff51dd7b4f7e4de64469583b830fa67d95e9ac3ff37397023baa1df288` |
+| Generated tree (`src/generated`) | 727 | `120591db14c71a71401c79320aa62796af2e04588c2c193dc372646fdab69692` |
+
+## Previous generation (device approval limit, 2026-12-27)
 
 Using the same Lexicon corpus and generator inputs as the 2026-12-27 device approval limit generation below, `Scripts/regenerate.py` now prunes staged output to the five compiled modules (`app_bsky`, `blue_catbird`, `builder_types`, `com_atproto`, `site_standard`), reducing `src/generated/` from 706 files to 456 compiled `.rs` files by removing the 250 uncompiled files (`tools_ozone`, `chat_bsky`, `place_stream`, `network_bsky`, `com_germnetwork`, and `src/generated/lib.rs`). All 456 kept files are byte-identical to the 2026-12-27 generation.
 
