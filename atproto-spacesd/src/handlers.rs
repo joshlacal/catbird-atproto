@@ -1308,7 +1308,7 @@ fn resolve_next_rev(
         }
         return Ok(explicit.to_string());
     }
-    Ok(next_monotonic_tid(now_u64, prev_rev))
+    next_monotonic_tid(now_u64, prev_rev)
 }
 
 type NegotiatedMac = (NamedMacRequest, zeroize::Zeroizing<[u8; 32]>);
@@ -3848,6 +3848,296 @@ mod tests {
         assert_eq!(
             get_json["value"],
             json!({ "$type": collection, "nested": { "k": "v" }, "seq": 7 })
+        );
+    }
+
+    #[tokio::test]
+    async fn write_path_monotonic_tid_rollover_max_and_legacy_head_rejection() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let state = SpacesdState::new("did:web:tid-bounds.example", SpacesdDb::Memory).unwrap();
+        let alice = "did:plc:alice00000000000000000000";
+        let owner_sk = SigningKey::from_bytes(&[0x73; 32]);
+        state.register_owner_ed25519_key(alice, owner_sk.verifying_key());
+        let collection = "blue.catbird.partridge.batch";
+
+        let mint_owner_headers = |lxm: &str, jti: &str| {
+            let now = now_unix_i64();
+            let hdr = BASE64URL
+                .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "at+jwt" })).unwrap());
+            let claims = BASE64URL.encode(
+                serde_json::to_vec(&json!({
+                    "iss": alice,
+                    "aud": &state.service_did,
+                    "lxm": lxm,
+                    "iat": now,
+                    "exp": now + 60,
+                    "jti": jti,
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{hdr}.{claims}");
+            let sig = owner_sk.sign(signing_input.as_bytes()).to_bytes();
+            let jwt = format!("{signing_input}.{}", BASE64URL.encode(sig));
+            let mut h = HeaderMap::new();
+            h.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+            );
+            h
+        };
+
+        let snapshot_state = |space_uri: &str| -> (String, String, i64, i64, i64) {
+            let db = state.db.writer_lock();
+            let writer_rev: String = db
+                .query_row(
+                    "SELECT latest_rev FROM space_writers WHERE space_uri = ?1 AND writer_did = ?2",
+                    params![space_uri, alice],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let inv_rev: String = db
+                .query_row(
+                    "SELECT latest_rev FROM space_inventory_state WHERE space_uri = ?1",
+                    params![space_uri],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let live_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM space_records WHERE space_uri = ?1 AND writer_did = ?2 AND deleted = 0",
+                    params![space_uri, alice],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let account_usage: i64 = db
+                .query_row(
+                    "SELECT stored_bytes FROM space_account_usage WHERE owner_did = ?1",
+                    params![alice],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let total_usage: i64 = db
+                .query_row("SELECT stored_bytes FROM space_total_usage", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (writer_rev, inv_rev, live_count, account_usage, total_usage)
+        };
+
+        // 1. Normal clock-ID rollover on the write path: seed a future timestamp at clock_id = 0x3ff
+        //    so automatic allocation must roll over into (timestamp_micros + 1, clock_id = 0).
+        let rollover_space =
+            format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-rollover");
+        let future_ts_micros: u64 = (now_unix_u64() + 3_600) * 1_000_000;
+        let rollover_seed_rev = crate::db::encode_tid_raw((future_ts_micros << 10) | 0x3ff);
+        let expected_rollover_rev = crate::db::encode_tid_raw((future_ts_micros + 1) << 10);
+
+        let seed_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-tid-rollover-seed");
+        let seed_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": rollover_space,
+                "repo": alice,
+                "collection": collection,
+                "rkey": "rec-1",
+                "rev": rollover_seed_rev,
+                "record": { "$type": collection, "seq": 1 },
+            }))
+            .unwrap(),
+        );
+        let resp = put_record_inner(&state, &seed_hdrs, seed_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let auto_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-tid-rollover-auto");
+        let auto_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": rollover_space,
+                "repo": alice,
+                "collection": collection,
+                "rkey": "rec-2",
+                "record": { "$type": collection, "seq": 2 },
+            }))
+            .unwrap(),
+        );
+        let resp = put_record_inner(&state, &auto_hdrs, auto_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp_json: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(resp_json["rev"], expected_rollover_rev);
+        let (writer_rev, inv_rev, live_count, _, _) = snapshot_state(&rollover_space);
+        assert_eq!(writer_rev, expected_rollover_rev);
+        assert_eq!(inv_rev, expected_rollover_rev);
+        assert_eq!(live_count, 2);
+
+        // 2. Maximum canonical TID (`bzzzzzzzzzzzz`) followed by automatic allocation must fail
+        //    explicitly on both putRecord and deleteRecord, leaving head and usage unchanged.
+        let max_space = format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-max");
+        let max_rev = "bzzzzzzzzzzzz";
+        let max_seed_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-tid-max-seed");
+        let max_seed_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": max_space,
+                "repo": alice,
+                "collection": collection,
+                "rkey": "rec-max",
+                "rev": max_rev,
+                "record": { "$type": collection, "seq": 1 },
+            }))
+            .unwrap(),
+        );
+        let resp = put_record_inner(&state, &max_seed_hdrs, max_seed_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let before_max = snapshot_state(&max_space);
+        assert_eq!(before_max.0, max_rev);
+        assert_eq!(before_max.1, max_rev);
+        assert_eq!(before_max.2, 1);
+
+        let max_put_hdrs = mint_owner_headers("com.atproto.space.putRecord", "jti-tid-max-put");
+        let max_put_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": max_space,
+                "repo": alice,
+                "collection": collection,
+                "rkey": "rec-after-max",
+                "record": { "$type": collection, "seq": 2, "pad": "extra-bytes-to-detect-usage-drift" },
+            }))
+            .unwrap(),
+        );
+        let err = put_record_inner(&state, &max_put_hdrs, max_put_body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SpacesdError::Internal(ref msg) if msg.contains("maximum rev")),
+            "expected maximum rev error on putRecord, got {err:?}"
+        );
+        assert_eq!(
+            snapshot_state(&max_space),
+            before_max,
+            "rejected putRecord at max TID must leave head, records, and usage unchanged"
+        );
+
+        let max_del_hdrs = mint_owner_headers("com.atproto.space.deleteRecord", "jti-tid-max-del");
+        let max_del_body = serde_json::to_vec(&json!({
+            "space": max_space,
+            "repo": alice,
+            "collection": collection,
+            "rkey": "rec-max",
+        }))
+        .unwrap();
+        let err = delete_record_inner(&state, &max_del_hdrs, &max_del_body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SpacesdError::Internal(ref msg) if msg.contains("maximum rev")),
+            "expected maximum rev error on deleteRecord, got {err:?}"
+        );
+        assert_eq!(
+            snapshot_state(&max_space),
+            before_max,
+            "rejected deleteRecord at max TID must leave head, records, and usage unchanged"
+        );
+
+        // 3. Previously stored legacy noncanonical head outside the canonical 53-bit range must
+        //    fail explicitly on automatic allocation instead of falling through and moving
+        //    backwards, leaving head and usage unchanged.
+        let legacy_space =
+            format!("at:space/{alice}/blue.catbird.partridge.conversation/conv-legacy");
+        let legacy_seed_hdrs =
+            mint_owner_headers("com.atproto.space.putRecord", "jti-tid-legacy-seed");
+        let legacy_seed_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": legacy_space,
+                "repo": alice,
+                "collection": collection,
+                "rkey": "rec-legacy",
+                "record": { "$type": collection, "seq": 1 },
+            }))
+            .unwrap(),
+        );
+        let resp = put_record_inner(&state, &legacy_seed_hdrs, legacy_seed_body)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let legacy_head = "c222222222222";
+        {
+            let db = state.db.writer_lock();
+            db.execute(
+                "UPDATE space_writers SET latest_rev = ?1 WHERE space_uri = ?2 AND writer_did = ?3",
+                params![legacy_head, legacy_space, alice],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE space_inventory_state SET latest_rev = ?1 WHERE space_uri = ?2",
+                params![legacy_head, legacy_space],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE space_records SET rev = ?1 WHERE space_uri = ?2 AND writer_did = ?3",
+                params![legacy_head, legacy_space, alice],
+            )
+            .unwrap();
+        }
+
+        let before_legacy = snapshot_state(&legacy_space);
+        assert_eq!(before_legacy.0, legacy_head);
+        assert_eq!(before_legacy.1, legacy_head);
+        assert_eq!(before_legacy.2, 1);
+
+        let legacy_put_hdrs =
+            mint_owner_headers("com.atproto.space.putRecord", "jti-tid-legacy-put");
+        let legacy_put_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "space": legacy_space,
+                "repo": alice,
+                "collection": collection,
+                "rkey": "rec-after-legacy",
+                "record": { "$type": collection, "seq": 2, "pad": "extra-bytes-to-detect-usage-drift" },
+            }))
+            .unwrap(),
+        );
+        let err = put_record_inner(&state, &legacy_put_hdrs, legacy_put_body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SpacesdError::Internal(ref msg) if msg.contains("canonical 13-character TID")),
+            "expected noncanonical stored head error on putRecord, got {err:?}"
+        );
+        assert_eq!(
+            snapshot_state(&legacy_space),
+            before_legacy,
+            "rejected putRecord on legacy head must leave head, records, and usage unchanged"
+        );
+
+        let legacy_del_hdrs =
+            mint_owner_headers("com.atproto.space.deleteRecord", "jti-tid-legacy-del");
+        let legacy_del_body = serde_json::to_vec(&json!({
+            "space": legacy_space,
+            "repo": alice,
+            "collection": collection,
+            "rkey": "rec-legacy",
+        }))
+        .unwrap();
+        let err = delete_record_inner(&state, &legacy_del_hdrs, &legacy_del_body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SpacesdError::Internal(ref msg) if msg.contains("canonical 13-character TID")),
+            "expected noncanonical stored head error on deleteRecord, got {err:?}"
+        );
+        assert_eq!(
+            snapshot_state(&legacy_space),
+            before_legacy,
+            "rejected deleteRecord on legacy head must leave head, records, and usage unchanged"
         );
     }
 }

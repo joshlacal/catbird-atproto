@@ -34,7 +34,7 @@ Extracted during the December 13, 2026 5-plane `mls-ds` decoupling (`CB-44`–`C
 
 ## Running It
 
-[`deploy/`](deploy/README.md) has the systemd unit and the steps to install, back up, restore and update the service.
+[`deploy/`](deploy/README.md) has the systemd unit and the steps to install, back up, restore, run the offline `preflight-revisions` check before upgrading, and update the service.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

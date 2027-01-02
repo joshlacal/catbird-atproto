@@ -628,43 +628,284 @@ fn backfill_cids_and_commitments(tx: &Transaction<'_>) -> Result<(), SpacesdErro
     Ok(())
 }
 
-const TID_CHARS: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+const MAX_TID_RAW_VALUE: u64 = (petrel_core::Tid::MAX_TIMESTAMP_MICROS << 10) | 0x3ff;
+
+/// SQLite read-only summary query matching [`preflight_revisions_connection`] for both
+/// `space_writers.latest_rev` and `space_inventory_state.latest_rev`.
+pub const REVISION_PREFLIGHT_SQL: &str = r#"WITH tables(table_name) AS (
+  VALUES ('space_inventory_state'), ('space_writers')
+),
+classified AS (
+  SELECT 'space_writers' AS table_name, latest_rev FROM space_writers
+  UNION ALL
+  SELECT 'space_inventory_state' AS table_name, latest_rev FROM space_inventory_state
+)
+SELECT
+  t.table_name,
+  COUNT(c.latest_rev) AS total_rows,
+  COALESCE(SUM(CASE
+    WHEN length(c.latest_rev) = 13
+     AND substr(c.latest_rev, 1, 1) GLOB '[234567ab]'
+     AND c.latest_rev NOT GLOB '*[^234567abcdefghijklmnopqrstuvwxyz]*'
+     AND c.latest_rev <> 'bzzzzzzzzzzzz'
+    THEN 1 ELSE 0
+  END), 0) AS canonical_ok_count,
+  COALESCE(SUM(CASE
+    WHEN length(c.latest_rev) = 13
+     AND substr(c.latest_rev, 1, 1) GLOB '[cdefghij]'
+     AND c.latest_rev NOT GLOB '*[^234567abcdefghijklmnopqrstuvwxyz]*'
+    THEN 1 ELSE 0
+  END), 0) AS legacy_c_to_j_count,
+  COALESCE(SUM(CASE
+    WHEN c.latest_rev IS NOT NULL AND NOT (
+      length(c.latest_rev) = 13
+      AND substr(c.latest_rev, 1, 1) GLOB '[234567abcdefghij]'
+      AND c.latest_rev NOT GLOB '*[^234567abcdefghijklmnopqrstuvwxyz]*'
+    )
+    THEN 1 ELSE 0
+  END), 0) AS other_noncanonical_count,
+  COALESCE(SUM(CASE
+    WHEN c.latest_rev IS NOT NULL AND NOT (
+      length(c.latest_rev) = 13
+      AND substr(c.latest_rev, 1, 1) GLOB '[234567ab]'
+      AND c.latest_rev NOT GLOB '*[^234567abcdefghijklmnopqrstuvwxyz]*'
+    )
+    THEN 1 ELSE 0
+  END), 0) AS noncanonical_count,
+  COALESCE(SUM(CASE WHEN c.latest_rev = 'bzzzzzzzzzzzz' THEN 1 ELSE 0 END), 0) AS exhausted_count,
+  COALESCE(SUM(CASE
+    WHEN c.latest_rev IS NOT NULL AND (
+      c.latest_rev = 'bzzzzzzzzzzzz'
+      OR NOT (
+        length(c.latest_rev) = 13
+        AND substr(c.latest_rev, 1, 1) GLOB '[234567ab]'
+        AND c.latest_rev NOT GLOB '*[^234567abcdefghijklmnopqrstuvwxyz]*'
+      )
+    )
+    THEN 1 ELSE 0
+  END), 0) AS affected_count
+FROM tables t
+LEFT JOIN classified c ON c.table_name = t.table_name
+GROUP BY t.table_name
+ORDER BY t.table_name;"#;
+
+/// Classification of a stored `latest_rev` value under canonical 53-bit TID rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionStatus {
+    /// Canonical 13-character TID strictly below the maximum (`bzzzzzzzzzzzz`); writable.
+    CanonicalOk,
+    /// Canonical maximum TID (`bzzzzzzzzzzzz`); neither automatic nor explicit writes can advance.
+    Exhausted,
+    /// Legacy 13-character base32-sortable TID accepted by older servers (`c`..=`j` leading char).
+    LegacyCToJ,
+    /// Any other non-canonical revision string.
+    OtherNonCanonical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AffectedWriterRevision {
+    pub space_uri: String,
+    pub writer_did: String,
+    pub latest_rev: String,
+    pub status: RevisionStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AffectedInventoryRevision {
+    pub space_uri: String,
+    pub latest_rev: String,
+    pub status: RevisionStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevisionTableSummary {
+    pub total_rows: u64,
+    pub canonical_ok_count: u64,
+    pub legacy_c_to_j_count: u64,
+    pub other_noncanonical_count: u64,
+    pub noncanonical_count: u64,
+    pub exhausted_count: u64,
+    pub affected_count: u64,
+}
+
+impl RevisionTableSummary {
+    fn record(&mut self, status: RevisionStatus) {
+        self.total_rows += 1;
+        match status {
+            RevisionStatus::CanonicalOk => self.canonical_ok_count += 1,
+            RevisionStatus::Exhausted => {
+                self.exhausted_count += 1;
+                self.affected_count += 1;
+            }
+            RevisionStatus::LegacyCToJ => {
+                self.legacy_c_to_j_count += 1;
+                self.noncanonical_count += 1;
+                self.affected_count += 1;
+            }
+            RevisionStatus::OtherNonCanonical => {
+                self.other_noncanonical_count += 1;
+                self.noncanonical_count += 1;
+                self.affected_count += 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevisionPreflightReport {
+    pub safe_to_rollout: bool,
+    pub space_writers: RevisionTableSummary,
+    pub space_inventory_state: RevisionTableSummary,
+    pub affected_writers: Vec<AffectedWriterRevision>,
+    pub affected_inventory_states: Vec<AffectedInventoryRevision>,
+}
+
+fn is_base32_sortable_byte(b: u8) -> bool {
+    matches!(b, b'2'..=b'7' | b'a'..=b'z')
+}
+
+fn is_legacy_c_to_j_tid(rev: &str) -> bool {
+    let bytes = rev.as_bytes();
+    bytes.len() == 13
+        && matches!(bytes[0], b'c'..=b'j')
+        && bytes[1..].iter().all(|&b| is_base32_sortable_byte(b))
+}
+
+/// Classify a stored `latest_rev` value without mutating any state.
+pub fn classify_stored_revision(rev: &str) -> RevisionStatus {
+    match decode_tid_raw(rev) {
+        Some(raw) if raw == MAX_TID_RAW_VALUE => RevisionStatus::Exhausted,
+        Some(_) => RevisionStatus::CanonicalOk,
+        None if is_legacy_c_to_j_tid(rev) => RevisionStatus::LegacyCToJ,
+        None => RevisionStatus::OtherNonCanonical,
+    }
+}
+
+/// Run the read-only revision preflight against an already-open SQLite connection.
+///
+/// Inspects both `space_writers.latest_rev` and `space_inventory_state.latest_rev` without
+/// performing any writes or schema migrations.
+pub fn preflight_revisions_connection(
+    conn: &Connection,
+) -> Result<RevisionPreflightReport, SpacesdError> {
+    let mut space_writers = RevisionTableSummary::default();
+    let mut affected_writers = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT space_uri, writer_did, latest_rev
+               FROM space_writers
+              ORDER BY space_uri ASC, writer_did ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let space_uri: String = row.get(0)?;
+            let writer_did: String = row.get(1)?;
+            let latest_rev: String = row.get(2)?;
+            let status = classify_stored_revision(&latest_rev);
+            space_writers.record(status);
+            if status != RevisionStatus::CanonicalOk {
+                affected_writers.push(AffectedWriterRevision {
+                    space_uri,
+                    writer_did,
+                    latest_rev,
+                    status,
+                });
+            }
+        }
+    }
+
+    let mut space_inventory_state = RevisionTableSummary::default();
+    let mut affected_inventory_states = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT space_uri, latest_rev
+               FROM space_inventory_state
+              ORDER BY space_uri ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let space_uri: String = row.get(0)?;
+            let latest_rev: String = row.get(1)?;
+            let status = classify_stored_revision(&latest_rev);
+            space_inventory_state.record(status);
+            if status != RevisionStatus::CanonicalOk {
+                affected_inventory_states.push(AffectedInventoryRevision {
+                    space_uri,
+                    latest_rev,
+                    status,
+                });
+            }
+        }
+    }
+
+    let safe_to_rollout =
+        space_writers.affected_count == 0 && space_inventory_state.affected_count == 0;
+
+    Ok(RevisionPreflightReport {
+        safe_to_rollout,
+        space_writers,
+        space_inventory_state,
+        affected_writers,
+        affected_inventory_states,
+    })
+}
+
+/// Open an existing SQLite database file strictly read-only and run the revision preflight.
+///
+/// Never creates missing files, never runs schema migrations, and never modifies existing data.
+pub fn preflight_revisions_readonly(path: &Path) -> Result<RevisionPreflightReport, SpacesdError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    preflight_revisions_connection(&conn)
+}
 
 pub(crate) fn encode_tid_raw(val: u64) -> String {
-    let masked = val & ((1u64 << 63) - 1);
-    let mut out = [b'2'; 13];
-    let mut cur = masked;
-    for i in (0..13).rev() {
-        out[i] = TID_CHARS[(cur & 0x1f) as usize];
-        cur >>= 5;
-    }
-    String::from_utf8(out.to_vec()).expect("TID_CHARS is valid ASCII")
+    let timestamp_micros = (val >> 10) & petrel_core::Tid::MAX_TIMESTAMP_MICROS;
+    let clock_id = (val & 0x3ff) as u16;
+    petrel_core::Tid::from_parts(timestamp_micros, clock_id)
+        .expect("53-bit timestamp and 10-bit clock ID always form a valid TID")
+        .into_string()
 }
 
 pub(crate) fn decode_tid_raw(tid: &str) -> Option<u64> {
-    if tid.len() != 13 {
-        return None;
-    }
-    let bytes = tid.as_bytes();
-    if !matches!(bytes[0], b'2'..=b'7' | b'a'..=b'j') {
-        return None;
-    }
-    let mut acc = 0u64;
-    for &b in bytes {
-        let digit = TID_CHARS.iter().position(|&c| c == b)? as u64;
-        acc = (acc << 5) | digit;
-    }
-    Some(acc)
+    petrel_core::Tid::parse(tid)
+        .ok()
+        .map(|parsed| parsed.value())
 }
 
-pub(crate) fn next_monotonic_tid(now_secs: u64, prev_rev: Option<&str>) -> String {
-    let now_micros = now_secs.saturating_mul(1_000_000);
-    let candidate = (now_micros << 10) & ((1u64 << 63) - 1);
-    let next = match prev_rev.and_then(decode_tid_raw) {
-        Some(prev) if prev >= candidate => prev.saturating_add(1),
-        _ => candidate,
+pub(crate) fn next_monotonic_tid(
+    now_secs: u64,
+    prev_rev: Option<&str>,
+) -> Result<String, SpacesdError> {
+    let now_micros = now_secs
+        .saturating_mul(1_000_000)
+        .min(petrel_core::Tid::MAX_TIMESTAMP_MICROS);
+    let candidate = now_micros << 10;
+    let next = match prev_rev {
+        None => candidate,
+        Some(prev_str) => {
+            let prev = decode_tid_raw(prev_str).ok_or_else(|| {
+                SpacesdError::Internal(format!(
+                    "stored writer rev {prev_str:?} is not a canonical 13-character TID"
+                ))
+            })?;
+            if prev >= candidate {
+                prev.checked_add(1)
+                    .filter(|&v| v <= MAX_TID_RAW_VALUE)
+                    .ok_or_else(|| {
+                        SpacesdError::Internal(format!(
+                            "cannot allocate monotonic TID strictly greater than maximum rev {prev_str}"
+                        ))
+                    })?
+            } else {
+                candidate
+            }
+        }
     };
-    encode_tid_raw(next)
+    Ok(encode_tid_raw(next))
 }
 
 #[cfg(test)]
@@ -1310,5 +1551,291 @@ mod tests {
                 assert!(applied);
             }
         }
+    }
+
+    #[test]
+    fn tid_codec_enforces_53_bit_timestamp_and_rejects_malformed_leading_chars() {
+        assert_eq!(encode_tid_raw(0), "2222222222222");
+        assert_eq!(decode_tid_raw("2222222222222"), Some(0));
+        assert_eq!(encode_tid_raw(MAX_TID_RAW_VALUE), "bzzzzzzzzzzzz");
+        assert_eq!(decode_tid_raw("bzzzzzzzzzzzz"), Some(MAX_TID_RAW_VALUE));
+
+        // Bit 63 (above 53-bit timestamp + 10-bit clock ID) is stripped by encode_tid_raw.
+        let with_high_bit = (1u64 << 63) | (1_700_000_000_123_456u64 << 10) | 42;
+        let encoded = encode_tid_raw(with_high_bit);
+        let parsed = petrel_core::Tid::parse(&encoded).expect("canonical TID");
+        assert_eq!(parsed.timestamp_micros(), 1_700_000_000_123_456);
+        assert_eq!(parsed.clock_id(), 42);
+        assert_eq!(decode_tid_raw(&encoded), Some(parsed.value()));
+
+        // Malformed lengths, invalid alphabet, and leading chars 'c'..'j' / 'z' are rejected.
+        assert!(decode_tid_raw("short").is_none());
+        assert!(decode_tid_raw("zzzzzzzzzzzzz").is_none());
+        assert!(decode_tid_raw("c222222222222").is_none());
+        assert!(decode_tid_raw("jzzzzzzzzzzzz").is_none());
+        assert!(decode_tid_raw("0222222222222").is_none());
+
+        // Monotonicity strictly increases even when clock stalls or moves backward.
+        let t1 = next_monotonic_tid(1_700_000_000, None).expect("initial TID");
+        let t2 = next_monotonic_tid(1_700_000_000, Some(&t1)).expect("stalled clock TID");
+        let t3 = next_monotonic_tid(1_699_999_999, Some(&t2)).expect("backward clock TID");
+        assert!(t2 > t1);
+        assert!(t3 > t2);
+        assert!(petrel_core::Tid::parse(&t1).is_ok());
+        assert!(petrel_core::Tid::parse(&t2).is_ok());
+        assert!(petrel_core::Tid::parse(&t3).is_ok());
+
+        // Normal clock-ID rollover: 0x3ff increments into the next microsecond with clock_id = 0.
+        let rollover_prev = encode_tid_raw((1_700_000_000_000_000u64 << 10) | 0x3ff);
+        let rollover_next =
+            next_monotonic_tid(1_700_000_000, Some(&rollover_prev)).expect("clock-id rollover");
+        let rollover_parsed = petrel_core::Tid::parse(&rollover_next).expect("canonical rollover");
+        assert!(rollover_next > rollover_prev);
+        assert_eq!(rollover_parsed.timestamp_micros(), 1_700_000_000_000_001);
+        assert_eq!(rollover_parsed.clock_id(), 0);
+
+        // One below the maximum advances to the maximum, and the next allocation fails explicitly.
+        let near_max = encode_tid_raw(MAX_TID_RAW_VALUE - 1);
+        let max_tid = next_monotonic_tid(1_700_000_000, Some(&near_max)).expect("advance to max");
+        assert_eq!(max_tid, "bzzzzzzzzzzzz");
+        assert!(matches!(
+            next_monotonic_tid(1_700_000_000, Some(&max_tid)),
+            Err(SpacesdError::Internal(ref msg)) if msg.contains("maximum rev")
+        ));
+        assert!(matches!(
+            next_monotonic_tid(u64::MAX, Some(&max_tid)),
+            Err(SpacesdError::Internal(ref msg)) if msg.contains("maximum rev")
+        ));
+
+        // Legacy noncanonical heads outside the 53-bit canonical range must fail explicitly rather
+        // than falling through to a smaller candidate TID.
+        for legacy in ["c222222222222", "zzzzzzzzzzzzz", "0222222222222", "short"] {
+            assert!(
+                matches!(
+                    next_monotonic_tid(1_700_000_000, Some(legacy)),
+                    Err(SpacesdError::Internal(ref msg)) if msg.contains("canonical 13-character TID")
+                ),
+                "expected legacy head {legacy:?} to fail explicitly"
+            );
+        }
+    }
+
+    fn run_sql_preflight_summary(conn: &Connection) -> BTreeMap<String, RevisionTableSummary> {
+        let mut stmt = conn.prepare(REVISION_PREFLIGHT_SQL).unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                RevisionTableSummary {
+                    total_rows: row.get::<_, i64>(1)? as u64,
+                    canonical_ok_count: row.get::<_, i64>(2)? as u64,
+                    legacy_c_to_j_count: row.get::<_, i64>(3)? as u64,
+                    other_noncanonical_count: row.get::<_, i64>(4)? as u64,
+                    noncanonical_count: row.get::<_, i64>(5)? as u64,
+                    exhausted_count: row.get::<_, i64>(6)? as u64,
+                    affected_count: row.get::<_, i64>(7)? as u64,
+                },
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    #[test]
+    fn revision_preflight_synthetic_legacy_fixture_is_read_only_and_matches_sql() {
+        // 1. Direct classifier edge cases.
+        assert_eq!(
+            classify_stored_revision("2222222222222"),
+            RevisionStatus::CanonicalOk
+        );
+        assert_eq!(
+            classify_stored_revision("3l2aaaaaaaaa2"),
+            RevisionStatus::CanonicalOk
+        );
+        assert_eq!(
+            classify_stored_revision("bzzzzzzzzzzzy"),
+            RevisionStatus::CanonicalOk
+        );
+        assert_eq!(
+            classify_stored_revision("bzzzzzzzzzzzz"),
+            RevisionStatus::Exhausted
+        );
+        assert_eq!(
+            classify_stored_revision("c222222222222"),
+            RevisionStatus::LegacyCToJ
+        );
+        assert_eq!(
+            classify_stored_revision("jzzzzzzzzzzzz"),
+            RevisionStatus::LegacyCToJ
+        );
+        assert_eq!(
+            classify_stored_revision("k222222222222"),
+            RevisionStatus::OtherNonCanonical
+        );
+        assert_eq!(
+            classify_stored_revision("zzzzzzzzzzzzz"),
+            RevisionStatus::OtherNonCanonical
+        );
+        assert_eq!(
+            classify_stored_revision("C222222222222"),
+            RevisionStatus::OtherNonCanonical
+        );
+        assert_eq!(
+            classify_stored_revision("3l2aaaaaaaaa1"),
+            RevisionStatus::OtherNonCanonical
+        );
+        assert_eq!(
+            classify_stored_revision("short"),
+            RevisionStatus::OtherNonCanonical
+        );
+
+        // 2. Empty database: safe to roll out, SQL query matches Rust preflight.
+        let empty_conn = init_connection(&SpacesdDb::Memory).unwrap();
+        let empty_report = preflight_revisions_connection(&empty_conn).unwrap();
+        assert!(empty_report.safe_to_rollout);
+        assert_eq!(empty_report.space_writers, RevisionTableSummary::default());
+        assert_eq!(
+            empty_report.space_inventory_state,
+            RevisionTableSummary::default()
+        );
+        let empty_sql = run_sql_preflight_summary(&empty_conn);
+        assert_eq!(
+            empty_sql.get("space_writers"),
+            Some(&empty_report.space_writers)
+        );
+        assert_eq!(
+            empty_sql.get("space_inventory_state"),
+            Some(&empty_report.space_inventory_state)
+        );
+
+        // 3. Synthetic legacy SQLite fixture: offline standalone file (journal_mode = DELETE)
+        //    with canonical, legacy c..j, exhausted max, and other noncanonical revisions across
+        //    both space_writers and space_inventory_state.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-fixture.sqlite");
+        {
+            let conn = init_connection(&SpacesdDb::File(db_path.clone())).unwrap();
+            let zero_state = vec![0u8; LTHASH_BYTES];
+            let zero_commit = vec![0u8; LTHASH_COMMITMENT_BYTES];
+
+            // Space 1: clean canonical writer.
+            let s1 =
+                "at:space/did:plc:clean00000000000000000000/blue.catbird.partridge.mailbox/main";
+            // Space 2: one canonical writer + one legacy 'c' writer => inventory head is legacy 'c'.
+            let s2 =
+                "at:space/did:plc:legacyc000000000000000000/blue.catbird.partridge.conversation/c1";
+            // Space 3: legacy 'j' writer => inventory head is legacy 'j'.
+            let s3 =
+                "at:space/did:plc:legacyj000000000000000000/blue.catbird.partridge.conversation/c2";
+            // Space 4: exhausted maximum canonical TID writer => inventory head is exhausted.
+            let s4 =
+                "at:space/did:plc:exhaust000000000000000000/blue.catbird.partridge.conversation/c3";
+            // Space 5: other malformed noncanonical head ('zzzzzzzzzzzzz').
+            let s5 =
+                "at:space/did:plc:malform000000000000000000/blue.catbird.partridge.conversation/c4";
+
+            let writers = [
+                (s1, "did:plc:clean00000000000000000000", "3l2aaaaaaaaa2"),
+                (s2, "did:plc:peerok0000000000000000000", "3l2aaaaaaaaa3"),
+                (s2, "did:plc:legacyc000000000000000000", "c222222222222"),
+                (s3, "did:plc:legacyj000000000000000000", "jzzzzzzzzzzzz"),
+                (s4, "did:plc:exhaust000000000000000000", "bzzzzzzzzzzzz"),
+                (s5, "did:plc:malform000000000000000000", "zzzzzzzzzzzzz"),
+            ];
+            for (space_uri, writer_did, latest_rev) in writers {
+                conn.execute(
+                    "INSERT INTO space_writers (space_uri, writer_did, latest_rev, lthash_state, commitment)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![space_uri, writer_did, latest_rev, &zero_state, &zero_commit],
+                )
+                .unwrap();
+            }
+
+            let inventories = [
+                (s1, "3l2aaaaaaaaa2", 1i64),
+                (s2, "c222222222222", 2i64),
+                (s3, "jzzzzzzzzzzzz", 1i64),
+                (s4, "bzzzzzzzzzzzz", 1i64),
+                (s5, "zzzzzzzzzzzzz", 1i64),
+            ];
+            for (space_uri, latest_rev, writer_count) in inventories {
+                conn.execute(
+                    "INSERT INTO space_inventory_state (space_uri, latest_rev, writer_count, lthash_state, commitment)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![space_uri, latest_rev, writer_count, &zero_state, &zero_commit],
+                )
+                .unwrap();
+            }
+
+            // Switch to DELETE journal mode like an offline SQLite backup copy so the file is
+            // self-contained and can be verified byte-for-byte on a read-only filesystem.
+            conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        }
+
+        let bytes_before = std::fs::read(&db_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let report = preflight_revisions_readonly(&db_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Byte-for-byte identical: no automatic rewrites or metadata changes.
+        let bytes_after = std::fs::read(&db_path).unwrap();
+        assert_eq!(bytes_before, bytes_after);
+
+        assert!(!report.safe_to_rollout);
+        assert_eq!(
+            report.space_writers,
+            RevisionTableSummary {
+                total_rows: 6,
+                canonical_ok_count: 2,
+                legacy_c_to_j_count: 2,
+                other_noncanonical_count: 1,
+                noncanonical_count: 3,
+                exhausted_count: 1,
+                affected_count: 4,
+            }
+        );
+        assert_eq!(
+            report.space_inventory_state,
+            RevisionTableSummary {
+                total_rows: 5,
+                canonical_ok_count: 1,
+                legacy_c_to_j_count: 2,
+                other_noncanonical_count: 1,
+                noncanonical_count: 3,
+                exhausted_count: 1,
+                affected_count: 4,
+            }
+        );
+        assert_eq!(report.affected_writers.len(), 4);
+        assert_eq!(report.affected_inventory_states.len(), 4);
+
+        // Verify the documented SQL query produces identical counts on the same fixture.
+        let ro_conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let sql_summary = run_sql_preflight_summary(&ro_conn);
+        assert_eq!(
+            sql_summary.get("space_writers"),
+            Some(&report.space_writers)
+        );
+        assert_eq!(
+            sql_summary.get("space_inventory_state"),
+            Some(&report.space_inventory_state)
+        );
     }
 }
