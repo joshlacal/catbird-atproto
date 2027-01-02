@@ -257,6 +257,7 @@ where
     S: FnOnce(&I) -> &str + Send + 'static,
     F: FnOnce(&Connection, I) -> Result<T, SpacesdError> + Send + 'static,
 {
+    state.deletion_drainer.trigger_if_needed();
     let limits = state.storage_limits;
     let prune_jtis = state.should_prune_used_jtis(now_secs);
     state
@@ -449,6 +450,7 @@ pub(crate) async fn authorize_space_sync_inner(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, SpacesdError> {
+    state.deletion_drainer.trigger_if_needed();
     let input: AuthorizeSpaceSyncInput = serde_json::from_slice(body)
         .map_err(|e| SpacesdError::bad_request("InvalidRequest", e.to_string()))?;
     let space = SpaceRef::parse(&input.space)
@@ -661,6 +663,7 @@ pub(crate) async fn authorize_space_sync_inner(
         });
 
     let space_uri_db = space_uri.to_string();
+    let space_authority = space.space_did().as_str().to_string();
     let prune_jtis = state.should_prune_used_jtis(now_i64);
     let prune_bindings = state.should_prune_credential_bindings(now_i64);
     let (cred_jwt, latest_rev): (String, Option<String>) = state
@@ -692,6 +695,7 @@ pub(crate) async fn authorize_space_sync_inner(
                 replay_message,
                 mint_result,
                 |conn, cred_jwt| {
+                    storage::ensure_no_account_deletion_in_progress(conn, &space_authority)?;
                     record_credential_binding_in_tx(
                         conn,
                         &cred_jti,
@@ -1173,6 +1177,7 @@ pub(crate) async fn delete_space_inner(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, SpacesdError> {
+    state.deletion_drainer.trigger_if_needed();
     let now_i64 = now_unix_i64();
     let proof =
         verify_owner_request(state, headers, "com.atproto.space.deleteSpace", now_i64).await?;
@@ -1242,7 +1247,10 @@ pub(crate) async fn delete_account_data_inner(
     )
     .await?;
 
+    let owner_did = proof.owner_did.clone();
     let prune_jtis = state.should_prune_used_jtis(now_i64);
+    let drainer = Arc::clone(&state.deletion_drainer);
+    let batch_size = drainer.batch_size();
     state
         .db
         .write(move |db| {
@@ -1256,10 +1264,24 @@ pub(crate) async fn delete_account_data_inner(
                 "InvalidToken",
                 "replayed owner JWT jti",
                 Ok(()),
-                |conn, ()| storage::delete_account_data(conn, &proof.owner_did, proof.iat),
-            )
+                |conn, ()| {
+                    storage::begin_account_deletion_with_limit(
+                        conn,
+                        &proof.owner_did,
+                        proof.iat,
+                        batch_size,
+                    )
+                },
+            )?;
+            // Trigger the in-process drainer right after Transaction 1 commits inside the blocking
+            // write task so even if the request future is cancelled before `.await` resumes, the
+            // committed marker is scheduled to drain independently of this request.
+            drainer.trigger();
+            Ok(())
         })
         .await?;
+
+    state.deletion_drainer.wait_for_owner(&owner_did).await?;
 
     Ok((StatusCode::OK, Json(json!({}))).into_response())
 }
